@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agent-mail": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/path/to/agent_mail/bin/amail-mcp"
+      ],
+      "env": {
+        "AGENT_MAIL_AGENT": "agy",
+        "AGENT_MAIL_HOME": "/path/to/.agent_mail"
+      }
+    }
+  }
+}

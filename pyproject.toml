@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-mail"
+version = "0.1.0"
+description = "Conflict-free, cross-machine mailbox and coordination layer for AI coding agents"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+amail = "agent_mail.cli:main"
+amail-mcp = "agent_mail.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_mail*"]

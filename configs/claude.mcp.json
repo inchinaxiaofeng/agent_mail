@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "agent-mail": {
+      "type": "stdio",
+      "command": "/usr/bin/python3",
+      "args": [
+        "/path/to/agent_mail/bin/amail-mcp"
+      ],
+      "env": {
+        "AGENT_MAIL_AGENT": "cc",
+        "AGENT_MAIL_HOME": "/path/to/.agent_mail"
+      }
+    }
+  }
+}

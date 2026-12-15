@@ -1,0 +1,9 @@
+# Append to ~/.codex/config.toml
+
+[mcp_servers.agent-mail]
+command = "/usr/bin/python3"
+args = ["/path/to/agent_mail/bin/amail-mcp"]
+
+[mcp_servers.agent-mail.env]
+AGENT_MAIL_AGENT = "codex"
+AGENT_MAIL_HOME = "/path/to/.agent_mail"

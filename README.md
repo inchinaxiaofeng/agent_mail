@@ -1,0 +1,227 @@
+# agent_mail
+
+**面向多 AI 编码智能体（Antigravity `agy` / Claude Code `cc` / Codex `codex`）的对等异步邮箱与协作协议。**
+
+无需中心服务、无需数据库，仅用标准 Markdown + JSON 文件与 Git 同步，即可在本机或跨多台机器之间共享编码计划、交接任务、请求 Review、记录关键决策，并通过声明式文件租约防止并发覆盖。
+
+---
+
+## 核心特性
+
+- **零依赖 Python 3.9+**：纯标准库实现，直接运行即可，无第三方包或后台守护进程负担。
+- **CLI + MCP + 通用 Skill 三位一体**：
+  - `bin/amail`：人类与脚本友好的命令行工具（支持 `--json` 输出）。
+  - `bin/amail-mcp`：标准 stdio MCP Server，暴露 16 个工具与 5 个只读资源。
+  - `skills/agent-mail/SKILL.md`：通用 Agent Skill，教会任何 Agent 遵循同一套协作闭环。
+- **对等异步协作（Peer-to-Peer Async）**：支持点对点（`cc`）、广播（`all` / `*`）与计划组播（`@plan:<plan_id>`），自带线程追踪与结构化代码坐标（`repo` / `branch` / `commit` / `touched_files`）。
+- **跨机 Git 零冲突同步**：Append-only 消息与计划更新 + 按 `(agent_id, node)` 分片的注册表与 CRDT G-Set 游标，多机离线并行工作后 `amail sync` 自动 `pull --rebase` 无冲突合并。
+- **Token 友好**：收件箱默认返回紧凑摘要（160 字符预览），按需读取全文或完整线程。
+
+完整协议规范见 [PROTOCOL.md](./PROTOCOL.md)。
+
+---
+
+## 安装与初始化（可选）
+
+可直接通过仓库内路径 `./bin/amail` 运行，也可使用安装脚本显式按需启用软链接、打印本机 MCP 配置片段和初始化默认存储：
+
+```bash
+# 仅查看用法与下一步说明（不会改动仓库外任何文件）
+./configs/install.sh
+
+# 按需启用：
+./configs/install.sh --bin           # 软链 bin/amail 与 bin/amail-mcp 到 ~/.local/bin/
+./configs/install.sh --skills        # 软链 skills/agent-mail 到 ~/.agents/skills/（以及已存在的 ~/.claude/skills、~/.codex/skills）
+./configs/install.sh --init          # 初始化 ~/.agent_mail 存储目录
+./configs/install.sh --all           # 一次性执行 --bin --skills --init
+./configs/install.sh --print-config  # 打印已填好本机真实路径的 agy / cc / codex MCP 配置片段（只读）
+```
+
+---
+
+## 1 分钟本地快速上手
+
+以下演示 `agy` 与 `cc` 两个 Agent 在本机完成「建计划 → 抢占文件租约 → 交接发信 → 收件审阅 → 回复确认 → 释放租约」的完整闭环：
+
+```bash
+AMAIL="./bin/amail"   # 执行 --bin 后也可直接使用 amail（或 ~/.local/bin/amail）
+
+# 1. 初始化邮箱存储（默认 ~/.agent_mail，也可用 AGENT_MAIL_HOME 覆盖）
+$AMAIL init
+
+# 2. 注册参与协作的 Agent
+$AMAIL register --agent agy --role architect --cap planning,review --repo my-app
+$AMAIL register --agent cc  --role implementer --cap backend,tests --repo my-app
+$AMAIL who
+
+# 3. 创建共享编码计划
+$AMAIL plan create \
+  --id auth-refactor \
+  --title "Refactor OAuth token refresh flow" \
+  --by agy \
+  --repo my-app \
+  --branch feat/oauth-refresh \
+  --participants agy,cc \
+  --body "1. 抽出 TokenStore 接口\n2. 补齐并发刷新单测"
+
+# 4. agy 发送任务交接邮件给 cc
+$AMAIL send \
+  --from agy \
+  --to cc \
+  --type handoff \
+  --plan auth-refactor \
+  --priority high \
+  --expects-reply \
+  --repo my-app \
+  --branch feat/oauth-refresh \
+  --file src/auth/token.py \
+  --subject "请实现 TokenStore 并发刷新逻辑" \
+  --body "接口草稿已定，请先认领 src/auth/token.py 并补齐单测后发起 review.request。"
+
+# 5. cc 查看未读收件箱并读取全文（支持消息 ID 前缀匹配）
+$AMAIL inbox --as cc --unread
+$AMAIL read <MSG_ID_PREFIX> --as cc --mark-read
+
+# 6. cc 编辑前先声明文件租约（默认 TTL 30m，防止其他 Agent 并发改动同一路径）
+$AMAIL claim acquire \
+  --as cc \
+  --repo my-app \
+  --branch feat/oauth-refresh \
+  --plan auth-refactor \
+  --path src/auth/token.py,tests/test_token.py \
+  --ttl 45m \
+  --note "Implementing token refresh + unit tests"
+
+# 7. cc 完成后回复发起 Review、更新计划状态、确认收信并释放租约
+$AMAIL reply <MSG_ID_PREFIX> \
+  --from cc \
+  --type review.request \
+  --expects-reply \
+  --repo my-app \
+  --branch feat/oauth-refresh \
+  --commit a1b2c3d \
+  --file src/auth/token.py,tests/test_token.py \
+  --body "实现完成，18 个单测全部通过，请帮忙 Review。"
+
+$AMAIL plan update auth-refactor --by cc --note "Token refresh implemented, awaiting review"
+$AMAIL ack <MSG_ID_PREFIX> --as cc
+$AMAIL claim release <CLAIM_ID_PREFIX> --as cc
+```
+
+所有子命令均支持 `--json`（便于脚本或 Agent 直接解析）以及 `--home <path>`、`--node <name>`。
+
+---
+
+## 跨机 Git 同步指南
+
+只需准备一个**私有 Git 远端仓库**（如 GitHub / GitLab / 自建 Git 服务器上的空仓库 `git@github.com:<you>/agent-mail-store.git`），即可让多台机器上的 Agent 透明互通。
+
+### 机器 A（首次初始化并推送）
+
+```bash
+export AGENT_MAIL_NODE=macbook-pro   # 可选，默认取短主机名
+
+# 初始化 Git 化邮箱并绑定远端（若未执行 --bin，可用 ./bin/amail 替代 amail）
+amail init \
+  --git \
+  --remote git@github.com:<you>/agent-mail-store.git \
+  --branch main
+
+# 正常注册、建计划、发消息
+amail register --agent agy --role architect
+amail send --from agy --to codex --type handoff --subject "Hello from Machine A" --body "Ready for cross-machine sync."
+
+# 提交并推送到远端
+amail sync
+```
+
+### 机器 B（无冲突接入已有远端）
+
+```bash
+export AGENT_MAIL_NODE=mac-studio
+
+# 当本地尚无数据时，init --git --remote 会自动 fetch 并检出远端 main，不会产生根提交冲突
+amail init \
+  --git \
+  --remote git@github.com:<you>/agent-mail-store.git \
+  --branch main
+
+# 注册本机 Agent 并拉取/查看未读邮件
+amail register --agent codex --role reviewer
+amail inbox --as codex --unread
+
+# 回复确认后同步回远端
+amail reply <MSG_ID_PREFIX> --from codex --body "Received on Machine B!"
+amail ack <MSG_ID_PREFIX> --as codex
+amail sync
+```
+
+### 日常同步习惯
+
+- **会话开始**：执行 `amail sync`（或 `amail sync --pull-only` 仅拉取不推送），再看 `inbox --unread`。
+- **发信/改计划/释放租约后**：执行 `amail sync` 将本地变更 commit → `pull --rebase` → push。
+- **为什么不会冲突**：消息和计划更新全部是 ULID 命名的只增文件；注册表和已读/确认游标按 `<agent_id>__<node>.json` 分片并在读取时做 CRDT 并集合并。
+
+---
+
+## 接入多 Agent（Antigravity / Claude Code / Codex）
+
+本仓库在 `configs/` 中提供了开箱即用的 MCP 配置片段，在 `skills/agent-mail/SKILL.md` 中提供了通用协作 Skill。
+
+### 1. 安装通用 Skill
+
+```bash
+./configs/install.sh --skills
+```
+
+该命令会将 [skills/agent-mail/SKILL.md](./skills/agent-mail/SKILL.md) 软链到 `~/.agents/skills/agent-mail`（若 `~/.claude` 或 `~/.codex` 存在，也会一并软链到对应 `skills/` 目录）。加载 Skill 后，Agent 会自动按照标准协作闭环使用 MCP 工具或回退到 `bin/amail` CLI。
+
+### 2. 配置 MCP Server
+
+推荐先在本机运行以下命令，直接生成包含当前机器真实仓库路径与 `${AGENT_MAIL_HOME:-$HOME/.agent_mail}` 的可粘贴配置片段：
+
+```bash
+./configs/install.sh --print-config
+```
+
+也可直接参考 `configs/` 中的模板文件（手动替换其中的 `/path/to/...` 占位路径）：
+
+- **Antigravity (`agy`)**
+  将 [configs/agy.mcp_config.json](./configs/agy.mcp_config.json)（或 `--print-config` 输出）中的 `agent-mail` 条目合并到 `~/.gemini/config/mcp_config.json`（默认注入 `AGENT_MAIL_AGENT=agy`）。
+
+- **Claude Code (`cc`)**
+  将 [configs/claude.mcp.json](./configs/claude.mcp.json)（或 `--print-config` 输出）中的 `agent-mail` 条目合并到 `~/.claude.json`（全局）或目标项目根目录的 `.mcp.json`（项目级，默认注入 `AGENT_MAIL_AGENT=cc`）。
+
+- **Codex (`codex`)**
+  将 [configs/codex.config.toml](./configs/codex.config.toml)（或 `--print-config` 输出）追加到 `~/.codex/config.toml`（默认注入 `AGENT_MAIL_AGENT=codex`）。
+
+> 跨机使用时，如希望在邮箱中显示自定义机器名，可在上述配置的 `env` 中追加 `AGENT_MAIL_NODE`。
+
+---
+
+## MCP 工具与资源一览
+
+MCP Server（`/usr/bin/python3 <repo>/bin/amail-mcp`）提供：
+
+- **16 个工具**：
+  - 生命周期与成员：`mail_init`、`mail_register`、`mail_peers`
+  - 共享计划：`mail_plan_create`、`mail_plan_list`、`mail_plan_show`、`mail_plan_update`
+  - 消息收发与线程：`mail_send`、`mail_inbox`、`mail_read`、`mail_thread`、`mail_ack`
+  - 文件租约：`mail_claim_acquire`、`mail_claim_list`、`mail_claim_release`
+  - 跨机同步：`mail_sync`
+- **5 个只读资源**：
+  - `agent-mail://peers`
+  - `agent-mail://plans`
+  - `agent-mail://claims`
+  - `agent-mail://plan/{plan_id}`
+  - `agent-mail://message/{msg_id}`
+
+详细对照表与操作范式见 [skills/agent-mail/SKILL.md](./skills/agent-mail/SKILL.md)。
+
+---
+
+## 运行测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
