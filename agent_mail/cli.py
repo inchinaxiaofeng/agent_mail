@@ -280,6 +280,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--message", "-m", dest="commit_message", default=None, help="Commit message")
     p_sync.add_argument("--pull-only", action="store_true", help="Commit and pull without pushing")
 
+    # web
+    p_web = sub.add_parser("web", parents=[common], help="Start the local Web UI & REST API server")
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
+    p_web.add_argument("--port", type=int, default=8765, help="Bind TCP port (default: 8765)")
+    p_web.add_argument(
+        "--agent",
+        "--as",
+        dest="agent_id",
+        default="human",
+        help="Default agent identity for Web UI views/actions (default: human)",
+    )
+    p_web.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        default=False,
+        help="Open the Web UI in your default browser on startup",
+    )
+    p_web.add_argument(
+        "--no-open",
+        dest="open_browser",
+        action="store_false",
+        help="Do not automatically open a browser window (default)",
+    )
+
     return parser
 
 
@@ -725,6 +750,18 @@ def _dispatch(args: argparse.Namespace) -> int:
             sha = f" ({res['commit_sha'][:8]})" if res.get("commit_sha") else ""
             print(f"Sync [{res['branch']}]{sha}: {res['summary']}")
         return 0
+
+    if cmd == "web":
+        from .web import serve
+
+        return serve(
+            home=home,
+            host=args.host,
+            port=args.port,
+            node=node,
+            default_agent=args.agent_id,
+            open_browser=args.open_browser,
+        )
 
     return 1
 

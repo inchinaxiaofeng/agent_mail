@@ -13,6 +13,10 @@ dependencies = []
 [project.scripts]
 amail = "agent_mail.cli:main"
 amail-mcp = "agent_mail.mcp_server:main"
+amail-web = "agent_mail.web:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_mail*"]
+
+[tool.setuptools.package-data]
+agent_mail = ["static/*"]

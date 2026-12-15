@@ -16,7 +16,7 @@ Usage:
   $(basename "$0") [--bin] [--skills] [--init] [--all] [--print-config] [-h|--help]
 
 Options (explicit opt-in — passing no arguments modifies nothing):
-  --bin           Symlink bin/amail and bin/amail-mcp into ~/.local/bin/
+  --bin           Symlink bin/amail, bin/amail-mcp, and bin/amail-web into ~/.local/bin/
   --skills        Symlink skills/agent-mail into ~/.agents/skills/agent-mail
                   (and into ~/.claude/skills/agent-mail, ~/.codex/skills/agent-mail
                    when ~/.claude or ~/.codex already exists)
@@ -67,6 +67,7 @@ install_bin() {
   mkdir -p "${target_dir}"
   link_safe "${REPO_ROOT}/bin/amail" "${target_dir}/amail"
   link_safe "${REPO_ROOT}/bin/amail-mcp" "${target_dir}/amail-mcp"
+  link_safe "${REPO_ROOT}/bin/amail-web" "${target_dir}/amail-web"
 
   case ":${PATH}:" in
     *":${target_dir}:"*) ;;

@@ -9,9 +9,10 @@
 ## 核心特性
 
 - **零依赖 Python 3.9+**：纯标准库实现，直接运行即可，无第三方包或后台守护进程负担。
-- **CLI + MCP + 通用 Skill 三位一体**：
+- **CLI + MCP + Web UI + 通用 Skill 四位一体**：
   - `bin/amail`：人类与脚本友好的命令行工具（支持 `--json` 输出）。
   - `bin/amail-mcp`：标准 stdio MCP Server，暴露 16 个工具与 5 个只读资源。
+  - `bin/amail-web`（或 `amail web`）：零依赖本地 Human-in-the-Loop Web UI 与 REST API。
   - `skills/agent-mail/SKILL.md`：通用 Agent Skill，教会任何 Agent 遵循同一套协作闭环。
 - **对等异步协作（Peer-to-Peer Async）**：支持点对点（`cc`）、广播（`all` / `*`）与计划组播（`@plan:<plan_id>`），自带线程追踪与结构化代码坐标（`repo` / `branch` / `commit` / `touched_files`）。
 - **跨机 Git 零冲突同步**：Append-only 消息与计划更新 + 按 `(agent_id, node)` 分片的注册表与 CRDT G-Set 游标，多机离线并行工作后 `amail sync` 自动 `pull --rebase` 无冲突合并。
@@ -30,7 +31,7 @@
 ./configs/install.sh
 
 # 按需启用：
-./configs/install.sh --bin           # 软链 bin/amail 与 bin/amail-mcp 到 ~/.local/bin/
+./configs/install.sh --bin           # 软链 bin/amail、bin/amail-mcp 与 bin/amail-web 到 ~/.local/bin/
 ./configs/install.sh --skills        # 软链 skills/agent-mail 到 ~/.agents/skills/（以及已存在的 ~/.claude/skills、~/.codex/skills）
 ./configs/install.sh --init          # 初始化 ~/.agent_mail 存储目录
 ./configs/install.sh --all           # 一次性执行 --bin --skills --init
@@ -109,6 +110,29 @@ $AMAIL claim release <CLAIM_ID_PREFIX> --as cc
 ```
 
 所有子命令均支持 `--json`（便于脚本或 Agent 直接解析）以及 `--home <path>`、`--node <name>`。
+
+---
+
+## Web UI（Human-in-the-Loop 工作台）
+
+内置零依赖本地 Web 工作台，方便人类直接介入多 Agent 协作：审批阻塞项、审阅代码与计划、在线回复线程或管理文件租约。
+
+```bash
+# 方式一：通过 amail 子命令启动（默认监听 http://127.0.0.1:8765，默认身份 human）
+./bin/amail web --open
+
+# 方式二：通过独立入口启动并自定义端口与默认身份
+./bin/amail-web --port 9000 --agent human --open
+```
+
+常用参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--agent`（默认 `human`，界面右上角也支持随时切换 `Acting as` 身份）、`--home`、`--node`、`--open`。
+
+核心功能：
+- **Needs Attention 收件箱**：自动聚焦未读消息以及尚未 `ack` 的 `blocker` / `question` / `review.request` / `expects_reply` 事项，并支持按类型、计划、未读状态和全文关键词筛选。
+- **Thread 线程阅读与内联回复**：完整渲染 Markdown 与代码坐标（`repo` / `branch` / `commit` / `touched_files`），支持一键 `Mark Read` / `Ack` / `Archive` 以及线程内联快速回复（自动带出收件人与 `decision` / `review.result` 等快捷类型）。
+- **Coding Plans 计划工作区**：浏览与创建共享编码计划，查看 `plan.md`、增量更新 Timeline、关联邮件线程和活跃文件租约，并直接追加状态更新或成员。
+- **Peers & File Claims 雷达**：查看已注册节点/成员并一键登记当前身份，实时倒计时监控活跃文件租约 TTL，支持申请租约（冲突时高亮 `409` 详情并允许强制覆盖）及释放/强制释放。
+- **Git Sync**：顶部栏实时展示仓库分支、提交与脏状态，支持一键触发 `Sync Now`（commit → `pull --rebase` → push）与 5 秒自动轮询刷新。
 
 ---
 

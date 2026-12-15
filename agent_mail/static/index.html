@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Mail — Mission Control</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("agent_mail_theme");
+        var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-sidebar-toggle" class="icon-btn mobile-only" type="button" aria-label="Toggle navigation" title="Toggle navigation">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+
+        <div class="brand" id="brand-home" role="button" tabindex="0" title="Agent Mail Mission Control">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="3"/>
+              <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>
+            </svg>
+          </span>
+          <span class="brand-title">Agent Mail</span>
+          <span id="app-version" class="version-pill" hidden></span>
+        </div>
+
+        <div class="git-bar" id="git-bar">
+          <span class="git-pill" id="git-status-pill" title="Git sync status">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+            <span id="git-branch-label">local</span>
+            <span id="git-dirty-dot" class="dirty-dot" title="Uncommitted changes" hidden></span>
+          </span>
+          <button id="btn-sync-now" class="btn btn-subtle btn-sm" type="button" title="Commit, pull, and push mail repository">
+            <svg class="sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span>Sync Now</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-poll-toggle" class="poll-pill" type="button" title="Auto-refresh every 5s (click to pause/resume)">
+          <span class="poll-dot" id="poll-dot"></span>
+          <span id="poll-label">Live</span>
+        </button>
+
+        <div class="persona-control" title="Switch Acting As persona to inspect or send as any agent">
+          <label for="persona-select" class="persona-label">Acting as</label>
+          <div class="persona-picker">
+            <span id="persona-dot" class="agent-dot"></span>
+            <select id="persona-select" class="persona-select" aria-label="Acting as persona"></select>
+          </div>
+          <div id="custom-persona-wrap" class="custom-persona-wrap" hidden>
+            <input id="custom-persona-input" type="text" class="input input-sm" placeholder="agent-id" autocomplete="off">
+            <button id="btn-custom-persona-apply" class="btn btn-primary btn-xs" type="button">Set</button>
+            <button id="btn-custom-persona-cancel" class="icon-btn icon-btn-xs" type="button" title="Cancel">&times;</button>
+          </div>
+        </div>
+
+        <button id="btn-compose" class="btn btn-primary btn-sm" type="button" title="Compose message (C)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Compose</span>
+          <kbd class="kbd-hint">C</kbd>
+        </button>
+
+        <button id="btn-theme-toggle" class="icon-btn" type="button" aria-label="Toggle color theme" title="Toggle Light / Dark mode">
+          <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body: Sidebar + Content -->
+    <div class="workspace-shell">
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <!-- Left Navigation Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <div class="sidebar-scroll">
+          <div class="nav-section">
+            <div class="nav-section-title">Mailbox</div>
+            <nav class="nav-list">
+              <button class="nav-item active" data-nav="mail:attention" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></svg>
+                </span>
+                <span class="nav-label">Needs Attention</span>
+                <span class="nav-badge badge-attention" id="count-attention">0</span>
+              </button>
+
+              <button class="nav-item" data-nav="mail:inbox" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                </span>
+                <span class="nav-label">My Inbox</span>
+                <span class="nav-badge" id="count-unread">0</span>
+              </button>
+
+              <button class="nav-item" data-nav="mail:all" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+                </span>
+                <span class="nav-label">All Mail</span>
+                <span class="nav-badge badge-muted" id="count-total">0</span>
+              </button>
+
+              <button class="nav-item" data-nav="mail:sent" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+                </span>
+                <span class="nav-label">Sent</span>
+              </button>
+
+              <button class="nav-item" data-nav="mail:archived" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+                </span>
+                <span class="nav-label">Archived</span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="nav-section">
+            <div class="nav-section-title">Workspace</div>
+            <nav class="nav-list">
+              <button class="nav-item" data-nav="plans" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></svg>
+                </span>
+                <span class="nav-label">Coding Plans</span>
+                <span class="nav-badge" id="count-plans">0</span>
+              </button>
+
+              <button class="nav-item" data-nav="peers" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                </span>
+                <span class="nav-label">Peers &amp; Claims</span>
+                <span class="nav-badge" id="count-claims">0</span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="nav-section">
+            <div class="nav-section-header">
+              <span class="nav-section-title">Active Plans</span>
+              <button id="btn-sidebar-new-plan" class="icon-btn icon-btn-xs" type="button" title="Create new coding plan">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </button>
+            </div>
+            <div id="sidebar-active-plans" class="sidebar-plans-list">
+              <div class="sidebar-empty-hint">No active plans</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="node-meta" id="node-meta" title="Local mail home">
+            <span class="node-dot"></span>
+            <span id="node-name-label">localhost</span>
+          </div>
+          <div class="shortcut-strip" aria-label="Keyboard shortcuts">
+            <span><kbd>/</kbd> Search</span>
+            <span><kbd>C</kbd> New</span>
+            <span><kbd>J</kbd><kbd>K</kbd> Nav</span>
+            <span><kbd>R</kbd> Reply</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Stage -->
+      <main class="main-stage">
+        <!-- VIEW 1: MAIL (Master-Detail 2-Pane) -->
+        <section id="view-mail" class="stage-view mail-layout active">
+          <!-- Message List Pane -->
+          <div id="mail-list-pane" class="list-pane">
+            <div class="pane-toolbar">
+              <div class="pane-title-row">
+                <h1 id="mail-view-title" class="pane-title">Needs Attention</h1>
+                <div class="pane-title-actions">
+                  <span id="mail-result-count" class="muted-count"></span>
+                  <button id="btn-refresh-mail" class="icon-btn icon-btn-sm" type="button" title="Refresh messages">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="search-box">
+                <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="mail-search-input" type="search" class="search-input" placeholder="Search subject, body, agent, branch… (/)" autocomplete="off">
+                <button id="btn-search-clear" class="icon-btn icon-btn-xs search-clear" type="button" aria-label="Clear search" hidden>&times;</button>
+              </div>
+
+              <div class="filter-bar">
+                <select id="filter-type" class="select-compact" aria-label="Filter by message type">
+                  <option value="">All types</option>
+                  <option value="blocker">blocker</option>
+                  <option value="question">question</option>
+                  <option value="review.request">review.request</option>
+                  <option value="review.result">review.result</option>
+                  <option value="handoff">handoff</option>
+                  <option value="decision">decision</option>
+                  <option value="plan.propose">plan.propose</option>
+                  <option value="plan.update">plan.update</option>
+                  <option value="status">status</option>
+                  <option value="note">note</option>
+                </select>
+
+                <select id="filter-plan" class="select-compact" aria-label="Filter by plan">
+                  <option value="">All plans</option>
+                </select>
+
+                <button id="filter-unread-btn" class="toggle-chip" type="button" aria-pressed="false">Unread</button>
+                <button id="btn-clear-filters" class="link-btn" type="button" hidden>Reset</button>
+              </div>
+            </div>
+
+            <div id="mail-list" class="scroll-list" role="listbox" aria-label="Messages"></div>
+          </div>
+
+          <!-- Thread Detail Pane -->
+          <div id="mail-detail-pane" class="detail-pane">
+            <div id="thread-empty-state" class="empty-detail">
+              <div class="empty-icon">
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+              </div>
+              <h2>Select a thread</h2>
+              <p>Inspect peer-to-peer messages between <strong>agy</strong>, <strong>cc</strong>, <strong>codex</strong>, and <strong>human</strong>, or start a new conversation.</p>
+              <div class="empty-actions">
+                <button id="btn-empty-compose" class="btn btn-primary btn-sm" type="button">+ Compose Mail</button>
+                <button id="btn-empty-plans" class="btn btn-subtle btn-sm" type="button">Browse Coding Plans</button>
+              </div>
+            </div>
+
+            <div id="thread-active-shell" class="thread-shell" hidden>
+              <div class="thread-header">
+                <div class="thread-header-left">
+                  <button id="btn-thread-back" class="icon-btn mobile-only" type="button" aria-label="Back to list">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+                  </button>
+                  <div class="thread-title-group">
+                    <div class="thread-title-line">
+                      <h2 id="thread-subject" class="thread-subject"></h2>
+                      <span id="thread-msg-count" class="count-chip"></span>
+                    </div>
+                    <div id="thread-meta-chips" class="thread-meta-chips"></div>
+                  </div>
+                </div>
+
+                <div class="thread-actions">
+                  <button id="btn-thread-read" class="btn btn-subtle btn-xs" type="button" title="Toggle read state for this thread">Mark Read</button>
+                  <button id="btn-thread-ack" class="btn btn-subtle btn-xs" type="button" title="Acknowledge this thread">Ack</button>
+                  <button id="btn-thread-archive" class="btn btn-subtle btn-xs" type="button" title="Archive or unarchive thread (E)">Archive</button>
+                  <button id="btn-thread-refresh" class="icon-btn icon-btn-sm" type="button" title="Refresh thread">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div id="thread-messages" class="thread-messages"></div>
+
+              <!-- Inline Quick Reply Composer -->
+              <form id="reply-form" class="reply-dock">
+                <div class="reply-dock-top">
+                  <div class="reply-type-pills" id="reply-type-pills" role="radiogroup" aria-label="Reply type">
+                    <button type="button" class="type-preset active" data-type="decision">decision</button>
+                    <button type="button" class="type-preset" data-type="review.result">review.result</button>
+                    <button type="button" class="type-preset" data-type="note">note</button>
+                    <button type="button" class="type-preset" data-type="question">question</button>
+                    <button type="button" class="type-preset" data-type="handoff">handoff</button>
+                    <button type="button" class="type-preset" data-type="blocker">blocker</button>
+                  </div>
+
+                  <div class="reply-options">
+                    <select id="reply-priority" class="select-micro" aria-label="Reply priority" title="Priority">
+                      <option value="normal">normal</option>
+                      <option value="high">high</option>
+                      <option value="urgent">urgent</option>
+                      <option value="low">low</option>
+                    </select>
+                    <label class="checkbox-inline" title="Flag that you expect a reply">
+                      <input id="reply-expects" type="checkbox">
+                      <span>Expects reply</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="reply-recipients-row">
+                  <div class="chip-field">
+                    <span class="chip-field-label">To</span>
+                    <div id="reply-to-chips" class="chip-list"></div>
+                    <input id="reply-to-input" type="text" class="chip-input" placeholder="Add recipient (Enter)…" autocomplete="off">
+                  </div>
+                  <div class="chip-field chip-field-cc">
+                    <span class="chip-field-label">Cc</span>
+                    <div id="reply-cc-chips" class="chip-list"></div>
+                    <input id="reply-cc-input" type="text" class="chip-input" placeholder="Cc…" autocomplete="off">
+                  </div>
+                </div>
+
+                <div class="reply-editor-wrap">
+                  <textarea id="reply-body" class="reply-textarea" rows="3" placeholder="Reply in Markdown… (⌘+Enter or Ctrl+Enter to send)"></textarea>
+                </div>
+
+                <div class="reply-dock-footer">
+                  <span id="reply-as-hint" class="reply-as-hint"></span>
+                  <div class="reply-submit-group">
+                    <span class="shortcut-micro">⌘/Ctrl + Enter</span>
+                    <button id="btn-reply-send" class="btn btn-primary btn-sm" type="submit">Send Reply</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: CODING PLANS -->
+        <section id="view-plans" class="stage-view plans-layout" hidden>
+          <div id="plans-list-pane" class="list-pane">
+            <div class="pane-toolbar">
+              <div class="pane-title-row">
+                <h1 class="pane-title">Coding Plans</h1>
+                <button id="btn-new-plan" class="btn btn-primary btn-xs" type="button">+ New Plan</button>
+              </div>
+              <div class="segmented-tabs" id="plans-status-tabs" role="tablist">
+                <button class="seg-tab active" data-status="" type="button">All</button>
+                <button class="seg-tab" data-status="active" type="button">Active</button>
+                <button class="seg-tab" data-status="paused" type="button">Paused</button>
+                <button class="seg-tab" data-status="done" type="button">Done</button>
+                <button class="seg-tab" data-status="archived" type="button">Archived</button>
+              </div>
+            </div>
+            <div id="plans-list" class="scroll-list"></div>
+          </div>
+
+          <div id="plan-detail-pane" class="detail-pane">
+            <div id="plan-empty-state" class="empty-detail">
+              <div class="empty-icon">
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+              </div>
+              <h2>Coding Plans Workspace</h2>
+              <p>Coordinate architecture, milestones, active file leases, and peer threads around shared coding plans.</p>
+              <div class="empty-actions">
+                <button id="btn-empty-new-plan" class="btn btn-primary btn-sm" type="button">+ Create First Plan</button>
+              </div>
+            </div>
+
+            <div id="plan-detail-shell" class="plan-detail-shell" hidden></div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: PEERS & CLAIMS -->
+        <section id="view-peers" class="stage-view peers-layout" hidden>
+          <div class="peers-scroll">
+            <!-- Peers Section -->
+            <div class="section-block">
+              <div class="section-header">
+                <div>
+                  <h1 class="section-title">Peers &amp; Presence</h1>
+                  <p class="section-subtitle">Registered coding agents and humans collaborating on this mail repository.</p>
+                </div>
+                <div class="section-actions">
+                  <button id="btn-quick-register-human" class="btn btn-subtle btn-sm" type="button">Quick Register Current Persona</button>
+                  <button id="btn-open-register-peer" class="btn btn-primary btn-sm" type="button">Register / Update Presence</button>
+                </div>
+              </div>
+              <div id="peers-grid" class="peers-grid"></div>
+            </div>
+
+            <!-- Claims Section -->
+            <div class="section-block">
+              <div class="section-header">
+                <div>
+                  <h2 class="section-title">Advisory File Claims</h2>
+                  <p class="section-subtitle">Live lease radar preventing concurrent edit conflicts across agents and branches.</p>
+                </div>
+                <div class="section-actions">
+                  <button id="btn-open-acquire-claim" class="btn btn-primary btn-sm" type="button">+ Acquire Claim</button>
+                </div>
+              </div>
+
+              <div class="claims-filter-bar">
+                <input id="claims-filter-repo" type="text" class="input input-sm" placeholder="Filter by repo…">
+                <select id="claims-filter-plan" class="select-compact" aria-label="Filter claims by plan">
+                  <option value="">All plans</option>
+                </select>
+                <label class="checkbox-inline">
+                  <input id="claims-include-inactive" type="checkbox">
+                  <span>Show released &amp; expired</span>
+                </label>
+                <button id="btn-refresh-claims" class="icon-btn icon-btn-sm" type="button" title="Refresh peers &amp; claims">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                </button>
+              </div>
+
+              <div id="claims-container" class="claims-table-wrap"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: COMPOSE MAIL -->
+  <div id="modal-compose" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-compose-title" hidden>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div class="modal-header-left">
+          <h2 id="modal-compose-title">Compose Mail</h2>
+          <span id="compose-from-pill" class="agent-badge"></span>
+        </div>
+        <button class="icon-btn modal-close" data-close-modal="modal-compose" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="compose-form" class="modal-body">
+        <div class="form-row">
+          <label class="form-label">To <span class="required">*</span></label>
+          <div class="quick-recipients" id="compose-quick-to"></div>
+          <div class="chip-field chip-field-full">
+            <div id="compose-to-chips" class="chip-list"></div>
+            <input id="compose-to-input" type="text" class="chip-input" placeholder="Type agent ID or @plan:<id> and press Enter…" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="compose-cc">Cc</label>
+            <input id="compose-cc" type="text" class="input" placeholder="Comma-separated (e.g. cc, codex)">
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="compose-plan">Coding Plan</label>
+            <select id="compose-plan" class="input">
+              <option value="">None</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-row">
+            <label class="form-label" for="compose-type">Type</label>
+            <select id="compose-type" class="input">
+              <option value="note">note</option>
+              <option value="question">question</option>
+              <option value="decision">decision</option>
+              <option value="handoff">handoff</option>
+              <option value="review.request">review.request</option>
+              <option value="review.result">review.result</option>
+              <option value="blocker">blocker</option>
+              <option value="plan.propose">plan.propose</option>
+              <option value="plan.update">plan.update</option>
+              <option value="status">status</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="compose-priority">Priority</label>
+            <select id="compose-priority" class="input">
+              <option value="normal">normal</option>
+              <option value="low">low</option>
+              <option value="high">high</option>
+              <option value="urgent">urgent</option>
+            </select>
+          </div>
+          <div class="form-row form-row-center">
+            <label class="checkbox-card">
+              <input id="compose-expects-reply" type="checkbox">
+              <span>Expects reply</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="compose-subject">Subject <span class="required">*</span></label>
+          <input id="compose-subject" type="text" class="input" placeholder="Concise summary of the request, decision, or handoff" required>
+        </div>
+
+        <details class="collapsible-section">
+          <summary>Code Context <span class="muted-hint">(optional: repo, branch, commit, touched files, refs)</span></summary>
+          <div class="collapsible-body">
+            <div class="form-grid-3">
+              <div class="form-row">
+                <label class="form-label" for="compose-repo">Repo</label>
+                <input id="compose-repo" type="text" class="input" placeholder="agent_mail">
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="compose-branch">Branch</label>
+                <input id="compose-branch" type="text" class="input" placeholder="feat/web-ui">
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="compose-commit">Commit SHA</label>
+                <input id="compose-commit" type="text" class="input mono" placeholder="abc1234">
+              </div>
+            </div>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label class="form-label" for="compose-files">Touched Files</label>
+                <input id="compose-files" type="text" class="input mono" placeholder="src/api.py, src/ui.js">
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="compose-refs">Refs / Links</label>
+                <input id="compose-refs" type="text" class="input" placeholder="PR #42, issue-19">
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div class="form-row">
+          <div class="editor-header">
+            <label class="form-label" for="compose-body">Body (Markdown)</label>
+            <div class="editor-tabs">
+              <button type="button" class="editor-tab active" data-editor-tab="write">Write</button>
+              <button type="button" class="editor-tab" data-editor-tab="preview">Preview</button>
+            </div>
+          </div>
+          <textarea id="compose-body" class="textarea" rows="7" placeholder="Write message in Markdown… (⌘/Ctrl + Enter to send)"></textarea>
+          <div id="compose-body-preview" class="markdown-body preview-box" hidden></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-compose">Cancel</button>
+          <button id="btn-compose-submit" type="submit" class="btn btn-primary">Send Message</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: NEW PLAN -->
+  <div id="modal-new-plan" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-plan-title" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h2 id="modal-plan-title">New Coding Plan</h2>
+        <button class="icon-btn modal-close" data-close-modal="modal-new-plan" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="new-plan-form" class="modal-body">
+        <div class="form-row">
+          <label class="form-label" for="plan-title">Title <span class="required">*</span></label>
+          <input id="plan-title" type="text" class="input" placeholder="e.g. Build Human-in-the-Loop Web UI" required>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="plan-id">Plan ID <span class="muted-hint">(optional slug)</span></label>
+            <input id="plan-id" type="text" class="input mono" placeholder="auto-generated if blank">
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="plan-status">Initial Status</label>
+            <select id="plan-status" class="input">
+              <option value="active">active</option>
+              <option value="paused">paused</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="plan-repo">Repo</label>
+            <input id="plan-repo" type="text" class="input" placeholder="agent_mail">
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="plan-branch">Branch</label>
+            <input id="plan-branch" type="text" class="input" placeholder="main">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="plan-participants">Participants</label>
+          <div class="quick-recipients" id="plan-quick-participants"></div>
+          <input id="plan-participants" type="text" class="input" placeholder="human, agy, cc, codex">
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="plan-body">Plan Spec (Markdown)</label>
+          <textarea id="plan-body" class="textarea" rows="6" placeholder="## Goals&#10;- ...&#10;&#10;## Ownership &amp; Milestones&#10;- ..."></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-new-plan">Cancel</button>
+          <button id="btn-plan-submit" type="submit" class="btn btn-primary">Create Plan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: REGISTER PEER -->
+  <div id="modal-register-peer" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-peer-title" hidden>
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h2 id="modal-peer-title">Register / Update Presence</h2>
+        <button class="icon-btn modal-close" data-close-modal="modal-register-peer" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="register-peer-form" class="modal-body">
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="peer-agent">Agent ID <span class="required">*</span></label>
+            <input id="peer-agent" type="text" class="input mono" required>
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="peer-role">Role</label>
+            <input id="peer-role" type="text" class="input" placeholder="e.g. Human Reviewer / Architect">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="peer-capabilities">Capabilities <span class="muted-hint">(comma-separated)</span></label>
+          <input id="peer-capabilities" type="text" class="input" placeholder="review, architecture, approvals, debugging">
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="peer-repos">Repos <span class="muted-hint">(comma-separated)</span></label>
+          <input id="peer-repos" type="text" class="input" placeholder="agent_mail">
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="peer-note">Status Note</label>
+          <input id="peer-note" type="text" class="input" placeholder="Available for plan sign-offs &amp; code reviews">
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-register-peer">Cancel</button>
+          <button id="btn-peer-submit" type="submit" class="btn btn-primary">Save Presence</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ACQUIRE CLAIM -->
+  <div id="modal-acquire-claim" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-claim-title" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h2 id="modal-claim-title">Acquire Advisory File Claim</h2>
+        <button class="icon-btn modal-close" data-close-modal="modal-acquire-claim" type="button" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="acquire-claim-form" class="modal-body">
+        <div id="claim-conflict-banner" class="conflict-banner" hidden></div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="claim-agent">Agent <span class="required">*</span></label>
+            <input id="claim-agent" type="text" class="input mono" required>
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="claim-ttl">TTL</label>
+            <div class="ttl-input-group">
+              <input id="claim-ttl" type="text" class="input mono" value="1h" placeholder="30m, 1h, 2h">
+              <div class="ttl-presets">
+                <button type="button" class="ttl-preset" data-ttl="30m">30m</button>
+                <button type="button" class="ttl-preset" data-ttl="1h">1h</button>
+                <button type="button" class="ttl-preset" data-ttl="2h">2h</button>
+                <button type="button" class="ttl-preset" data-ttl="4h">4h</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="claim-repo">Repo <span class="required">*</span></label>
+            <input id="claim-repo" type="text" class="input" placeholder="agent_mail" required>
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="claim-branch">Branch</label>
+            <input id="claim-branch" type="text" class="input" placeholder="main">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label class="form-label" for="claim-paths">File / Glob Paths <span class="required">*</span> <span class="muted-hint">(one per line or comma-separated)</span></label>
+          <textarea id="claim-paths" class="textarea mono" rows="3" placeholder="agent_mail/static/**&#10;tests/test_web.py" required></textarea>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label class="form-label" for="claim-plan">Coding Plan</label>
+            <select id="claim-plan" class="input">
+              <option value="">None</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label class="form-label" for="claim-note">Note</label>
+            <input id="claim-note" type="text" class="input" placeholder="Reason for lease">
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-acquire-claim">Cancel</button>
+          <button id="btn-claim-force" type="button" class="btn btn-danger" hidden>Force Override &amp; Acquire</button>
+          <button id="btn-claim-submit" type="submit" class="btn btn-primary">Acquire Lease</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
