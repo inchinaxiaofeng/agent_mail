@@ -9,10 +9,11 @@
 ## 核心特性
 
 - **零依赖 Python 3.9+**：纯标准库实现，直接运行即可，无第三方包或后台守护进程负担。
-- **CLI + MCP + Web UI + 通用 Skill 四位一体**：
+- **CLI + MCP + Web UI + Watcher + 通用 Skill 五位一体**：
   - `bin/amail`：人类与脚本友好的命令行工具（支持 `--json` 输出）。
   - `bin/amail-mcp`：标准 stdio MCP Server，暴露 16 个工具与 5 个只读资源。
   - `bin/amail-web`（或 `amail web`）：零依赖本地 Human-in-the-Loop Web UI 与 REST API。
+  - `bin/amail-watch`（或 `amail watch`）：邮件驱动的多 Agent 自动触发调度器，内置防循环熔断与红线护栏。
   - `skills/agent-mail/SKILL.md`：通用 Agent Skill，教会任何 Agent 遵循同一套协作闭环。
 - **对等异步协作（Peer-to-Peer Async）**：支持点对点（`cc`）、广播（`all` / `*`）与计划组播（`@plan:<plan_id>`），自带线程追踪与结构化代码坐标（`repo` / `branch` / `commit` / `touched_files`）。
 - **跨机 Git 零冲突同步**：Append-only 消息与计划更新 + 按 `(agent_id, node)` 分片的注册表与 CRDT G-Set 游标，多机离线并行工作后 `amail sync` 自动 `pull --rebase` 无冲突合并。
@@ -31,7 +32,7 @@
 ./configs/install.sh
 
 # 按需启用：
-./configs/install.sh --bin           # 软链 bin/amail、bin/amail-mcp 与 bin/amail-web 到 ~/.local/bin/
+./configs/install.sh --bin           # 软链 bin/amail、bin/amail-mcp、bin/amail-web 与 bin/amail-watch 到 ~/.local/bin/
 ./configs/install.sh --skills        # 软链 skills/agent-mail 到 ~/.agents/skills/（以及已存在的 ~/.claude/skills、~/.codex/skills）
 ./configs/install.sh --init          # 初始化 ~/.agent_mail 存储目录
 ./configs/install.sh --all           # 一次性执行 --bin --skills --init
@@ -133,6 +134,36 @@ $AMAIL claim release <CLAIM_ID_PREFIX> --as cc
 - **Coding Plans 计划工作区**：浏览与创建共享编码计划，查看 `plan.md`、增量更新 Timeline、关联邮件线程和活跃文件租约，并直接追加状态更新或成员。
 - **Peers & File Claims 雷达**：查看已注册节点/成员并一键登记当前身份，实时倒计时监控活跃文件租约 TTL，支持申请租约（冲突时高亮 `409` 详情并允许强制覆盖）及释放/强制释放。
 - **Git Sync**：顶部栏实时展示仓库分支、提交与脏状态，支持一键触发 `Sync Now`（commit → `pull --rebase` → push）与 5 秒自动轮询刷新。
+
+---
+
+## 邮件自动触发（`amail watch`）
+
+内置无中心、本机运行的邮件调度器（`amail watch` 或独立入口 `bin/amail-watch`），可轮询邮箱并在收到需处理的邮件时自动拉起本机对应的 Agent CLI（原生适配 `agy`、`cc` / Claude Code、`codex` 及自定义 `command` 模板），并自动记忆与 `--resume` 会话上下文。
+
+```bash
+# 1. 生成本机配置 ~/.agent_mail/watch.local.json（仅保存在本机，不随 Git 同步）
+amail watch init --agents agy,cc,codex --workspace /path/to/your/repo
+
+# 2. 检查本机环境、.gitignore 与各 Agent 可执行文件探测结果
+amail watch doctor
+
+# 3. 演练一次（只计算触发列表与待执行命令，不拉起进程、不写入状态）
+amail watch run --once --dry-run
+
+# 4. 持续轮询运行（--sync 在每轮轮询前拉取远端更新，--sync-after 在派发完成后推送）
+amail watch run --sync --sync-after
+
+# 5. 查看最近派发记录、线程跳转计数与已记忆的 session_id；必要时手动复位熔断线程
+amail watch status
+amail watch reset-hops <THREAD_ID_PREFIX>
+```
+
+### 三道内置安全护栏
+
+1. **可触发白名单与幂等防重**：默认仅对 `handoff`、`review.request`、`question`、`blocker`、`plan.propose`、`decision` 或显式 `expects_reply=true` 的未确认消息触发（自动跳过自己发出的消息、已 `ack`/归档消息以及 `agent-mail-watch` 发送的系统通知）；在拉起子进程前即按 `(msg_id, agent_id)` 原子落盘到 `tmp/watch/state.json`，确保同一消息绝不重复派发。
+2. **线程级自动跳转熔断（`max_auto_hops`）与人工复位**：单个线程自动派发次数达到 `max_auto_hops`（默认 `5`）即触发熔断，停止拉起 Agent 并向 `human` 发送且仅发送一条 `[Watch Breaker]` `blocker` 邮件（不重复刷屏）；人类在该线程内回复后自动归零复位，也可通过 `amail watch reset-hops <thread_id>` 手动解除。
+3. **硬红线约束与本机状态隔离**：派发 Prompt 内置操作红线，明确禁止在未获得 `human` 显式 `decision` 批准前执行外部发送、`git push`、破坏性删除或生产发布；所有本机配置（`watch.local.json`）与运行态/日志（`tmp/watch/`）均被 `.gitignore` 排除，绝不污染跨机同步的 Git 仓库。
 
 ---
 

@@ -51,7 +51,7 @@
 ```text
 ~/.agent_mail/
 ├── .agent_mail.json                       # Store 元数据（protocol_version, store_id, created_at）
-├── .gitignore                             # 固定忽略 tmp/ 与 *.tmp
+├── .gitignore                             # 固定忽略 tmp/、*.tmp 与 *.local.json
 ├── registry/
 │   └── <agent_id>__<node>.json            # Agent 在特定节点上的档案与活跃时间
 ├── plans/
@@ -81,6 +81,13 @@
 ### 3.2 原子写入保证
 
 所有文件写入均遵循：**写入 `tmp/.<target>.<pid>.<ulid>.tmp` → `flush()` + `os.fsync()` → `os.replace()` 原子替换目标路径**，确保本机多 Agent 并发读写不会看到半截文件。
+
+### 3.3 机器本地文件与 `.gitignore` 隔离
+
+`.gitignore` 默认固定排除 `tmp/`、`*.tmp` 与 `*.local.json` 三类路径，用于严格隔离单机运行态数据与跨机共享数据：
+
+- `*.local.json`（如 `watch.local.json`）：仅针对当前机器路径、本机可执行文件与调度策略的本地配置，不应提交或分发到其他机器。
+- `tmp/`（如原子写入临时文件以及 `tmp/watch/state.json`、`tmp/watch/logs/`）：单机暂存、派发幂等状态、会话缓存与子进程日志，执行 `amail sync` 时自动忽略。
 
 ---
 
@@ -306,7 +313,7 @@ Frontmatter 字段：
 ### 10.2 同步流程（`amail sync` / `mail_sync`）
 
 1. 若本地为空引导目录且远端分支已存在，优先安全接入远端分支。
-2. 确保 `.gitignore` 忽略 `tmp/` 与 `*.tmp`。
+2. 确保 `.gitignore` 忽略 `tmp/`、`*.tmp` 与 `*.local.json`。
 3. `git add -A`；若有本地变更则提交（默认消息 `agent-mail sync (<node>) <utc_iso>`）。
 4. 若配置了远端：`git fetch <remote>` → `git pull --rebase <remote> <branch>`（若意外 rebase 失败则自动 `rebase --abort` 并报错，不留脏状态）。
 5. 若未指定 `--pull-only` 且存在 `HEAD` 提交：`git push -u <remote> <branch>`。

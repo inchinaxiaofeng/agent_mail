@@ -305,6 +305,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Do not automatically open a browser window (default)",
     )
 
+    # watch
+    from .watch import register_watch_subparsers
+
+    p_watch = sub.add_parser(
+        "watch",
+        parents=[common],
+        help="Mail-triggered multi-agent dispatcher with safety guardrails",
+    )
+    watch_sub = p_watch.add_subparsers(dest="watch_command", required=True)
+    register_watch_subparsers(watch_sub, common)
+
     return parser
 
 
@@ -762,6 +773,11 @@ def _dispatch(args: argparse.Namespace) -> int:
             default_agent=args.agent_id,
             open_browser=args.open_browser,
         )
+
+    if cmd == "watch":
+        from .watch import handle_watch_cli
+
+        return handle_watch_cli(args)
 
     return 1
 

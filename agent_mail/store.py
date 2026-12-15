@@ -259,7 +259,7 @@ class MailStore:
             }
             self._atomic_write_json(self.meta_path, meta)
 
-        required_ignores = ["tmp/", "*.tmp"]
+        required_ignores = ["tmp/", "*.tmp", "*.local.json"]
         existing_lines: List[str] = []
         if self.gitignore_path.exists():
             existing_lines = self.gitignore_path.read_text(encoding="utf-8").splitlines()

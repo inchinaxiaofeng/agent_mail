@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from urllib.error import HTTPError
@@ -443,6 +444,7 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         self.assertEqual(m1["from"], "cc")
         self.assertEqual(m1["type"], "review.request")
         self.assertEqual(m1["thread_id"], m1["id"])
+        time.sleep(0.002)
 
         # Reply omitting `to`, `subject`, `plan_id`, `thread_id` -> should inherit all!
         status, m2_res = self._request_json(
@@ -463,6 +465,7 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         self.assertEqual(m2["plan_id"], "web-ui-rollout")
         self.assertEqual(m2["subject"], "Re: Please review Web UI endpoints")
         self.assertEqual(m2["to"], ["cc"])
+        time.sleep(0.002)
 
         # Another message addressed via @plan:web-ui-rollout (should reach human!)
         status, m3_res = self._request_json(
@@ -481,6 +484,7 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         )
         self.assertEqual(status, 201)
         m3 = m3_res["message"]
+        time.sleep(0.002)
 
         # Unrelated peer-to-peer message (not addressed to human)
         status, m4_res = self._request_json(

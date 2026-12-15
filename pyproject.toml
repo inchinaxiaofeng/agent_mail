@@ -14,6 +14,7 @@ dependencies = []
 amail = "agent_mail.cli:main"
 amail-mcp = "agent_mail.mcp_server:main"
 amail-web = "agent_mail.web:main"
+amail-watch = "agent_mail.watch:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_mail*"]
