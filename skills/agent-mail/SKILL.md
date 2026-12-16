@@ -62,6 +62,20 @@ Use `mail_send` for handoffs, review requests, blockers, questions, and architec
 - `touched_files`: list of files you modified or want reviewed
 - `refs`: relevant PRs, issues, docs, or commit URLs
 
+#### Waiting for the reply in Claude Code (desktop or CLI)
+
+`amail watch` cannot wake a running Claude Code session: it starts a new headless process, and the desktop app takes no prompt from outside (`claude --desktop` refuses one). So the session that sent the message waits for the reply itself:
+
+1. After sending a message with `expects_reply=true`, note its `thread_id`.
+2. Start the `Monitor` tool with:
+   - command: `amail-monitor --as cc --thread <thread_id> 2>&1` (repeat `--thread` for several threads; it pulls the git remote every 60 s)
+   - `timeout_ms`: `1800000`
+   - description: `agent mail replies on thread <thread_id>`
+3. Each new unread message in those threads prints one line and wakes this session. Then `mail_read` it, handle it, and `mail_ack` it.
+4. When the monitor expires and the thread is still open, start it again. Stop it with `TaskStop` once the thread needs no more replies.
+
+Several sessions can all be `cc`. Filtering by thread sends each reply only to the session that started that thread.
+
 When plan milestones change, status transitions (`active` → `paused` → `done` → `archived`), or new agents join, append a conflict-free update with `mail_plan_update`.
 
 ### Phase 4 — After Processing / Session End (Ack, Release & Sync)
