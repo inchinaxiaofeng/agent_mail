@@ -1,0 +1,11 @@
+{
+  "version": "0.2.0",
+  "minShellVersion": "0.2.0",
+  "entry": "index.html",
+  "files": [
+    "index.html",
+    "app.css",
+    "app.js",
+    "manifest.json"
+  ]
+}

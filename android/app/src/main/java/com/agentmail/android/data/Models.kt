@@ -438,9 +438,24 @@ data class AppSettings(
     val lastSyncAt: String = "",
     val lastTreeSha: String = "",
     val lastTreeEtag: String = "",
+    val otaOwner: String = DEFAULT_OTA_OWNER,
+    val otaRepo: String = DEFAULT_OTA_REPO,
+    val otaBranch: String = DEFAULT_OTA_BRANCH,
+    val otaPathPrefix: String = DEFAULT_OTA_PATH_PREFIX,
+    val otaAutoCheck: Boolean = true,
 ) {
     val isConfigured: Boolean
         get() = owner.isNotBlank() && repo.isNotBlank() && token.isNotBlank()
+
+    val hasToken: Boolean
+        get() = token.isNotBlank()
+
+    val tokenHint: String
+        get() = when {
+            token.isBlank() -> ""
+            token.length <= 4 -> "****"
+            else -> "****${token.takeLast(4)}"
+        }
 
     val repoFullName: String
         get() = if (owner.isNotBlank() && repo.isNotBlank()) "$owner/$repo" else ""
@@ -451,6 +466,10 @@ data class AppSettings(
         const val DEFAULT_AGENT_ID = "human"
         const val DEFAULT_NODE_NAME = "android"
         const val DEFAULT_SYNC_INTERVAL_MINUTES = 15
+        const val DEFAULT_OTA_OWNER = "inchinaxiaofeng"
+        const val DEFAULT_OTA_REPO = "agent_mail"
+        const val DEFAULT_OTA_BRANCH = "main"
+        const val DEFAULT_OTA_PATH_PREFIX = "mobile_web"
     }
 }
 

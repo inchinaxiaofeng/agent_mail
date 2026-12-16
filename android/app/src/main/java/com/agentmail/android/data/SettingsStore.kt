@@ -56,6 +56,11 @@ class SettingsStore private constructor(
             lastTreeSha = if (repoChanged) "" else settings.lastTreeSha,
             lastTreeEtag = if (repoChanged) "" else settings.lastTreeEtag,
             lastSyncAt = if (repoChanged) "" else settings.lastSyncAt,
+            otaOwner = settings.otaOwner.trim().ifBlank { AppSettings.DEFAULT_OTA_OWNER },
+            otaRepo = settings.otaRepo.trim().ifBlank { AppSettings.DEFAULT_OTA_REPO },
+            otaBranch = settings.otaBranch.trim().ifBlank { AppSettings.DEFAULT_OTA_BRANCH },
+            otaPathPrefix = settings.otaPathPrefix.trim().trim('/').ifBlank { AppSettings.DEFAULT_OTA_PATH_PREFIX },
+            otaAutoCheck = settings.otaAutoCheck,
         )
 
         writeToBackend(sanitized)
@@ -120,6 +125,15 @@ class SettingsStore private constructor(
         lastSyncAt = backend.getString(KEY_LAST_SYNC_AT, ""),
         lastTreeSha = backend.getString(KEY_LAST_TREE_SHA, ""),
         lastTreeEtag = backend.getString(KEY_LAST_TREE_ETAG, ""),
+        otaOwner = backend.getString(KEY_OTA_OWNER, AppSettings.DEFAULT_OTA_OWNER)
+            .ifBlank { AppSettings.DEFAULT_OTA_OWNER },
+        otaRepo = backend.getString(KEY_OTA_REPO, AppSettings.DEFAULT_OTA_REPO)
+            .ifBlank { AppSettings.DEFAULT_OTA_REPO },
+        otaBranch = backend.getString(KEY_OTA_BRANCH, AppSettings.DEFAULT_OTA_BRANCH)
+            .ifBlank { AppSettings.DEFAULT_OTA_BRANCH },
+        otaPathPrefix = backend.getString(KEY_OTA_PATH_PREFIX, AppSettings.DEFAULT_OTA_PATH_PREFIX)
+            .trim('/').ifBlank { AppSettings.DEFAULT_OTA_PATH_PREFIX },
+        otaAutoCheck = backend.getBoolean(KEY_OTA_AUTO_CHECK, true),
     )
 
     private fun writeToBackend(settings: AppSettings) {
@@ -135,9 +149,16 @@ class SettingsStore private constructor(
                 KEY_LAST_SYNC_AT to settings.lastSyncAt,
                 KEY_LAST_TREE_SHA to settings.lastTreeSha,
                 KEY_LAST_TREE_ETAG to settings.lastTreeEtag,
+                KEY_OTA_OWNER to settings.otaOwner,
+                KEY_OTA_REPO to settings.otaRepo,
+                KEY_OTA_BRANCH to settings.otaBranch,
+                KEY_OTA_PATH_PREFIX to settings.otaPathPrefix,
             ),
             ints = mapOf(KEY_SYNC_INTERVAL_MINUTES to settings.syncIntervalMinutes),
-            booleans = mapOf(KEY_NOTIFICATIONS_ENABLED to settings.notificationsEnabled),
+            booleans = mapOf(
+                KEY_NOTIFICATIONS_ENABLED to settings.notificationsEnabled,
+                KEY_OTA_AUTO_CHECK to settings.otaAutoCheck,
+            ),
             stringSets = mapOf(KEY_NOTIFIED_IDS to settings.notifiedIds),
         )
     }
@@ -232,6 +253,11 @@ class SettingsStore private constructor(
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_LAST_TREE_SHA = "last_tree_sha"
         private const val KEY_LAST_TREE_ETAG = "last_tree_etag"
+        private const val KEY_OTA_OWNER = "ota_owner"
+        private const val KEY_OTA_REPO = "ota_repo"
+        private const val KEY_OTA_BRANCH = "ota_branch"
+        private const val KEY_OTA_PATH_PREFIX = "ota_path_prefix"
+        private const val KEY_OTA_AUTO_CHECK = "ota_auto_check"
 
         /** Creates an in-memory [SettingsStore] suitable for JVM unit tests. */
         fun inMemory(initial: AppSettings = AppSettings()): SettingsStore {

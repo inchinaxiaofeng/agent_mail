@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" id="metaThemeColor" content="#f7f8fa">
+  <title>Agent Mail</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Non-intrusive OTA Update Ready Banner -->
+    <div id="otaBanner" class="ota-banner hidden" role="status" aria-live="polite">
+      <button type="button" id="otaBannerAction" class="ota-banner-btn">
+        <span class="ota-banner-dot" aria-hidden="true"></span>
+        <span id="otaBannerText" class="ota-banner-text">New UI downloaded — Tap to reload</span>
+      </button>
+      <button type="button" id="otaBannerDismiss" class="ota-banner-dismiss" aria-label="Dismiss update banner">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M5 5l10 10M15 5L5 15"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Primary Top-Level Tab Workspace -->
+    <main id="mainArea" class="main-area"></main>
+
+    <!-- Bottom 4-Tab Navigation Bar -->
+    <nav id="bottomNav" class="bottom-nav" aria-label="Primary navigation">
+      <button type="button" class="nav-tab active" data-tab="mail" aria-label="Mail">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="5" width="18" height="14" rx="2.5"/>
+            <path d="M3.5 7l8.5 6 8.5-6"/>
+          </svg>
+          <span id="navBadgeMail" class="nav-badge hidden">0</span>
+        </span>
+        <span class="nav-label">Mail</span>
+      </button>
+
+      <button type="button" class="nav-tab" data-tab="plans" aria-label="Plans">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2"/>
+            <rect x="9" y="3" width="6" height="4" rx="1"/>
+            <path d="M9 12h6M9 16h4"/>
+          </svg>
+        </span>
+        <span class="nav-label">Plans</span>
+      </button>
+
+      <button type="button" class="nav-tab" data-tab="peers" aria-label="Peers">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 00-4-4H6a4 4 0 00-4 4v2"/>
+            <circle cx="9" cy="7" r="3.5"/>
+            <path d="M22 21v-2a4 4 0 00-3-3.87M16 3.13a3.5 3.5 0 010 6.75"/>
+          </svg>
+          <span id="navDotPeers" class="nav-dot hidden"></span>
+        </span>
+        <span class="nav-label">Peers</span>
+      </button>
+
+      <button type="button" class="nav-tab" data-tab="settings" aria-label="Settings">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33h.01a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51h.01a1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v.01a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>
+          </svg>
+          <span id="navDotSettings" class="nav-dot hidden"></span>
+        </span>
+        <span class="nav-label">Settings</span>
+      </button>
+    </nav>
+
+    <!-- Full-Screen Detail Overlay (Thread Detail / Plan Detail) -->
+    <section id="detailOverlay" class="detail-overlay hidden" aria-hidden="true"></section>
+
+    <!-- Bottom Sheet Overlay (Compose / New Plan / Post Update) -->
+    <div id="sheetBackdrop" class="sheet-backdrop hidden" aria-hidden="true">
+      <div id="sheetContainer" class="sheet-container" role="dialog" aria-modal="true"></div>
+    </div>
+
+    <!-- Confirmation Dialog -->
+    <div id="confirmBackdrop" class="confirm-backdrop hidden" aria-hidden="true">
+      <div id="confirmCard" class="confirm-card" role="alertdialog" aria-modal="true"></div>
+    </div>
+
+    <!-- Toast Stack -->
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

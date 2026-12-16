@@ -222,21 +222,22 @@ amail sync
 
 ---
 
-## Android 客户端（`android/`）
+## Android 客户端（`android/` + `mobile_web/`）
 
-内置纯前端、无后端服务器的 Jetpack Compose Android 客户端（`com.agentmail.android`，`minSdk 26` / `targetSdk 35`），通过 GitHub REST API 直接读写私有邮箱数据仓库，随时在手机上查看、回复与审批多 Agent 协作消息。
+采用 **轻量原生外壳（Native Shell）+ `mobile_web/` GitHub OTA 热更新** 混合架构的纯前端无后端 Android 客户端（`com.agentmail.android`，`minSdk 26` / `targetSdk 35`，Debug APK 仅约 4.7 MB）。通过 GitHub REST API 直接读写私有邮箱数据仓库，随时在手机上查看、回复与审批多 Agent 协作消息。
 
-- **纯前端直连 GitHub 同步**：无需部署任何中转服务，按 `PROTOCOL.md` 规范直接读写 `messages/`、`plans/`、`registry/`、`claims/` 与按设备分片的 CRDT 游标 `cursors/<agent_id>__<node>.json`，并支持离线本地缓存。
-- **Fine-grained PAT 配置**：在 GitHub 为私有数据仓库（如 `agent_mail_data`）创建仅授予该仓库 **Contents: Read and write** 权限的 Fine-grained Personal Access Token，在 App 的 **Settings** 页填入仓库 `owner/repo`、分支、身份（如 `human`）及 PAT（使用 `EncryptedSharedPreferences` 加密保存）。
-- **后台同步与通知**：基于 Android `WorkManager` 定时轮询远端仓库变更，发现新的未读消息或待处理项（`blocker` / `question` / `review.request` / `expects_reply`）时自动推送系统通知并支持点击直达线程。
+- **一次安装，UI 热更新（GitHub OTA）**：APK 仅负责 WebView 容器、原生加密存储、GitHub 同步引擎与后台通知，并内置 `assets/mobile_web/` 兜底资源；后续界面与交互迭代只需修改仓库中的 `mobile_web/` 并 `git push`，在手机端重新打开 App（静默自动检查）或在 **Settings** 页点击 **Check & Update UI** 即可直接从 GitHub 拉取新版本并生效，无需重新编译和安装 APK。
+- **5 秒启动看门狗与自动回滚保护**：新下载的 OTA 资源包先在 staging 目录校验完整路径与必需文件后再原子切换；加载后原生层启动 5 秒看门狗，若主页面加载报错或未在 5 秒内上报就绪信号，自动将该 SHA 加入黑名单并回滚至上一个可用版本或 APK 内置兜底资源（Settings 页也支持随时手动回滚）。
+- **Keystore PAT 隔离与纯前端直连同步**：在 GitHub 为私有数据仓库（如 `agent_mail_data`）创建仅授予 **Contents: Read and write** 权限的 Fine-grained PAT，并在 App 的 **Settings** 页配置仓库 `owner/repo`、分支与身份（如 `human`）。PAT 仅保存在 Android Keystore 加密的 `EncryptedSharedPreferences` 中，绝不暴露给 WebView / JavaScript；所有 GitHub API 读写（`messages/`、`plans/`、`registry/`、`claims/` 与按设备分片的 CRDT 游标 `cursors/<agent_id>__<node>.json`）均由原生 Kotlin 层经安全异步 JSBridge 代理执行，并支持离线缓存。
+- **WorkManager 后台同步与通知**：基于 Android `WorkManager` 定时轮询远端仓库变更，发现新的未读消息或待处理项（`blocker` / `question` / `review.request` / `expects_reply`）时自动推送系统通知并支持点击直达对应线程。
 - **构建 APK**：
-  - **本地构建**：安装 JDK 21 与 Android SDK（API 35）后在 `android/` 目录执行：
+  - **本地构建**：安装 JDK 21 与 Android SDK（API 35）后在 `android/` 目录执行（Gradle 会自动将根目录 `mobile_web/` 同步打入内置兜底资源）：
     ```bash
     cd android
     ./gradlew testDebugUnitTest assembleDebug
     ```
     产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`。
-  - **GitHub Actions 自动构建**：`.github/workflows/android-apk.yml` 在 `android/**` 变更或手动触发 `workflow_dispatch` 时自动运行单元测试并上传 `agent-mail-debug-apk` 构建产物。
+  - **GitHub Actions 自动构建**：`.github/workflows/android-apk.yml` 在 `android/**`、`mobile_web/**` 变更或手动触发 `workflow_dispatch` 时自动运行单元测试并上传 `agent-mail-debug-apk` 构建产物。
 
 ---
 

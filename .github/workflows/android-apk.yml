@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "android/**"
+      - "mobile_web/**"
       - ".github/workflows/android-apk.yml"
   pull_request:
     paths:
       - "android/**"
+      - "mobile_web/**"
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
 

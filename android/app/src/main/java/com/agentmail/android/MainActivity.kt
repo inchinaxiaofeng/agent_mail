@@ -1,381 +1,519 @@
 package com.agentmail.android
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Group
-import androidx.compose.material.icons.filled.Mail
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Group
-import androidx.compose.material.icons.outlined.MailOutline
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavGraph.Companion.findStartDestination
-import androidx.navigation.NavType
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.webkit.WebViewAssetLoader
+import com.agentmail.android.bridge.AgentMailBridge
+import com.agentmail.android.bridge.BridgeHost
+import com.agentmail.android.ota.OtaBundleManager
 import com.agentmail.android.sync.NotificationHelper
-import com.agentmail.android.ui.MailViewModel
-import com.agentmail.android.ui.screens.ComposeSheet
-import com.agentmail.android.ui.screens.MailListScreen
-import com.agentmail.android.ui.screens.PeersClaimsScreen
-import com.agentmail.android.ui.screens.PlanDetailScreen
-import com.agentmail.android.ui.screens.PlansScreen
-import com.agentmail.android.ui.screens.SettingsScreen
-import com.agentmail.android.ui.screens.ThreadDetailScreen
-import com.agentmail.android.ui.theme.AgentMailTheme
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.FileInputStream
+import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
-private object Routes {
-    const val MAIL = "mail"
-    const val PLANS = "plans"
-    const val PEERS = "peers"
-    const val SETTINGS = "settings"
-    const val THREAD_PATTERN = "thread/{threadId}"
-    const val PLAN_PATTERN = "plan/{planId}"
+/**
+ * Full-screen hybrid WebView host activity for Agent Mail Mobile.
+ *
+ * Serves the UI from `https://appassets.androidplatform.net/bundle/` via [WebViewAssetLoader],
+ * preferring a validated OTA bundle from [OtaBundleManager] and transparently falling back to
+ * the APK's built-in `assets/mobile_web/` bundle. Includes a 5-second crash-rollback watchdog,
+ * silent background OTA check, secure async JSBridge (`AgentMailNative`), hardware back handling,
+ * notification deep-linking, and Android 13+ runtime notification permissions.
+ */
+class MainActivity : ComponentActivity(), BridgeHost {
 
-    fun thread(threadId: String): String = "thread/${Uri.encode(threadId)}"
-    fun plan(planId: String): String = "plan/${Uri.encode(planId)}"
-}
+    private lateinit var app: AgentMailApp
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var bridge: AgentMailBridge
+    private lateinit var assetLoader: WebViewAssetLoader
 
-private data class BottomTab(
-    val route: String,
-    val label: String,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
-)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-private val BOTTOM_TABS = listOf(
-    BottomTab(
-        route = Routes.MAIL,
-        label = "Mail",
-        selectedIcon = Icons.Filled.Mail,
-        unselectedIcon = Icons.Outlined.MailOutline,
-    ),
-    BottomTab(
-        route = Routes.PLANS,
-        label = "Plans",
-        selectedIcon = Icons.Filled.Description,
-        unselectedIcon = Icons.Outlined.Description,
-    ),
-    BottomTab(
-        route = Routes.PEERS,
-        label = "Peers",
-        selectedIcon = Icons.Filled.Group,
-        unselectedIcon = Icons.Outlined.Group,
-    ),
-    BottomTab(
-        route = Routes.SETTINGS,
-        label = "Settings",
-        selectedIcon = Icons.Filled.Settings,
-        unselectedIcon = Icons.Outlined.Settings,
-    ),
-)
+    @Volatile
+    private var activeLoadedBundleDir: File? = null
 
-class MainActivity : ComponentActivity() {
+    @Volatile
+    private var activeLoadedBundleSha: String = ""
 
-    private val _pendingThreadId = MutableStateFlow<String?>(null)
-    private val pendingThreadId = _pendingThreadId.asStateFlow()
+    @Volatile
+    private var activeLoadedBundleSource: String = OtaBundleManager.SOURCE_BUILTIN
 
+    private var isBundleReady: Boolean = false
+    private var hasRunLaunchAutoCheck: Boolean = false
+    private var pendingThreadId: String? = null
+    private var watchdogRunnable: Runnable? = null
+
+    private var pendingPermissionDeferred: CompletableDeferred<Boolean>? = null
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        pendingPermissionDeferred?.complete(granted)
+        pendingPermissionDeferred = null
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        extractDeepLink(intent)
 
-        setContent {
-            AgentMailTheme {
-                val mailViewModel: MailViewModel = viewModel()
-                val deepLinkThreadId by pendingThreadId.collectAsStateWithLifecycle()
+        app = application as AgentMailApp
+        extractDeepLink(intent, dispatchIfReady = false)
 
-                AgentMailRoot(
-                    viewModel = mailViewModel,
-                    deepLinkThreadId = deepLinkThreadId,
-                    onConsumeDeepLink = { _pendingThreadId.value = null },
-                )
+        val isDark = isNightModeActive()
+        val surfaceColor = if (isDark) COLOR_BG_DARK else COLOR_BG_LIGHT
+
+        configureSystemBarAppearance(isDark)
+
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(surfaceColor)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        if (BuildConfig.DEBUG) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
+        webView = WebView(this).apply {
+            setBackgroundColor(surfaceColor)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            overScrollMode = WebView.OVER_SCROLL_NEVER
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                cacheMode = WebSettings.LOAD_NO_CACHE
+                builtInZoomControls = false
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                textZoom = 100
             }
         }
+
+        rootContainer.addView(webView)
+        setContentView(rootContainer)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime(),
+            )
+            view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+
+        assetLoader = WebViewAssetLoader.Builder()
+            .setDomain(APP_ASSETS_HOST)
+            .addPathHandler(BUNDLE_PATH_PREFIX, BundlePathHandler())
+            .build()
+
+        bridge = AgentMailBridge(
+            context = this,
+            app = app,
+            webView = webView,
+            scope = lifecycleScope,
+            host = this,
+        )
+        webView.addJavascriptInterface(bridge, JS_INTERFACE_NAME)
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (BuildConfig.DEBUG && consoleMessage != null) {
+                    Log.d(
+                        TAG,
+                        "WebView[${consoleMessage.messageLevel()}] " +
+                            "${consoleMessage.sourceId()}:${consoleMessage.lineNumber()} " +
+                            consoleMessage.message(),
+                    )
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean {
+                val uri = request.url ?: return false
+                val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+
+                if (scheme == "https" && host == APP_ASSETS_HOST) {
+                    return false
+                }
+
+                if (scheme == "http" || scheme == "https" || scheme == "mailto") {
+                    openExternalUri(uri)
+                    return true
+                }
+                return true
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request.isForMainFrame &&
+                    activeLoadedBundleSource == OtaBundleManager.SOURCE_OTA &&
+                    activeLoadedBundleSha.isNotBlank() &&
+                    !isBundleReady
+                ) {
+                    Log.w(
+                        TAG,
+                        "Main frame error loading OTA bundle $activeLoadedBundleSha: " +
+                            "${error.errorCode} ${error.description}; rolling back",
+                    )
+                    triggerWatchdogRollback(activeLoadedBundleSha)
+                }
+            }
+        }
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!isBundleReady) {
+                        finish()
+                        return
+                    }
+                    webView.evaluateJavascript(
+                        "(function(){ try { return window.__agentMailHandleBack ? window.__agentMailHandleBack() : 'exit'; } catch (e) { return 'exit'; } })();",
+                    ) { rawResult ->
+                        val cleaned = rawResult?.trim()?.trim('"')
+                        if (cleaned == null || cleaned == "exit" || cleaned == "null" || cleaned == "undefined") {
+                            finish()
+                        }
+                    }
+                }
+            },
+        )
+
+        loadCurrentBundle()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractDeepLink(intent)
+        extractDeepLink(intent, dispatchIfReady = true)
     }
 
-    private fun extractDeepLink(intent: Intent?) {
+    override fun onDestroy() {
+        cancelWatchdog()
+        pendingPermissionDeferred?.cancel()
+        pendingPermissionDeferred = null
+        if (::bridge.isInitialized) {
+            bridge.destroy()
+        }
+        if (::webView.isInitialized) {
+            webView.removeJavascriptInterface(JS_INTERFACE_NAME)
+            rootContainer.removeView(webView)
+            webView.stopLoading()
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------
+    // BridgeHost Implementation
+    // ------------------------------------------------------------------
+
+    override fun onBundleReady() {
+        cancelWatchdog()
+        isBundleReady = true
+        maybeRunSilentOtaAutoCheck()
+    }
+
+    override fun consumePendingThreadId(): String? {
+        val threadId = pendingThreadId
+        pendingThreadId = null
+        return threadId
+    }
+
+    override suspend fun requestNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        if (NotificationHelper.hasNotificationPermission(this)) return true
+
+        return withContext(Dispatchers.Main) {
+            pendingPermissionDeferred?.cancel()
+            val deferred = CompletableDeferred<Boolean>()
+            pendingPermissionDeferred = deferred
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            deferred.await()
+        }
+    }
+
+    override fun reloadBundle() {
+        loadCurrentBundle()
+    }
+
+    // ------------------------------------------------------------------
+    // Bundle Loading, Crash-Rollback Watchdog & Silent OTA Auto-Check
+    // ------------------------------------------------------------------
+
+    private fun loadCurrentBundle() {
+        cancelWatchdog()
+        isBundleReady = false
+
+        val otaStatus = app.otaBundleManager.getStatus()
+        val otaDir = app.otaBundleManager.getActiveBundleDir()
+
+        if (otaDir != null && otaStatus.bundleSource == OtaBundleManager.SOURCE_OTA && otaStatus.bundleSha.isNotBlank()) {
+            activeLoadedBundleDir = otaDir
+            activeLoadedBundleSha = otaStatus.bundleSha
+            activeLoadedBundleSource = OtaBundleManager.SOURCE_OTA
+            armWatchdog(otaStatus.bundleSha)
+        } else {
+            activeLoadedBundleDir = null
+            activeLoadedBundleSha = ""
+            activeLoadedBundleSource = OtaBundleManager.SOURCE_BUILTIN
+        }
+
+        webView.clearCache(true)
+        webView.loadUrl(BUNDLE_ENTRY_URL)
+    }
+
+    private fun armWatchdog(expectedSha: String) {
+        cancelWatchdog()
+        val runnable = Runnable {
+            if (!isBundleReady &&
+                activeLoadedBundleSource == OtaBundleManager.SOURCE_OTA &&
+                activeLoadedBundleSha == expectedSha
+            ) {
+                Log.w(
+                    TAG,
+                    "OTA bundle $expectedSha did not call markBundleReady() within " +
+                        "${WATCHDOG_TIMEOUT_MS}ms; blacklisting and rolling back",
+                )
+                triggerWatchdogRollback(expectedSha)
+            }
+        }
+        watchdogRunnable = runnable
+        mainHandler.postDelayed(runnable, WATCHDOG_TIMEOUT_MS)
+    }
+
+    private fun cancelWatchdog() {
+        watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        watchdogRunnable = null
+    }
+
+    private fun triggerWatchdogRollback(failedSha: String) {
+        cancelWatchdog()
+        app.otaBundleManager.markCurrentBundleFailed(failedSha)
+        loadCurrentBundle()
+    }
+
+    private fun maybeRunSilentOtaAutoCheck() {
+        if (hasRunLaunchAutoCheck) return
+        val settings = app.settingsStore.getSettings()
+        if (!settings.otaAutoCheck) return
+        hasRunLaunchAutoCheck = true
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val result = app.otaBundleManager.checkAndDownloadUpdate(
+                    settings = settings,
+                    apply = true,
+                )
+                if (result.updated) {
+                    bridge.pushNativeEvent(
+                        eventName = "otaUpdated",
+                        payload = bridge.serializeOtaCheckResult(result),
+                    )
+                }
+            } catch (error: Exception) {
+                Log.d(TAG, "Silent OTA auto-check skipped: ${error.message}")
+            }
+        }
+    }
+
+    private fun extractDeepLink(intent: Intent?, dispatchIfReady: Boolean) {
         val threadId = intent?.getStringExtra(NotificationHelper.EXTRA_THREAD_ID)?.trim()
-        if (!threadId.isNullOrEmpty()) {
-            _pendingThreadId.value = threadId
-            intent.removeExtra(NotificationHelper.EXTRA_THREAD_ID)
-        }
-    }
-}
+        if (threadId.isNullOrEmpty()) return
+        intent.removeExtra(NotificationHelper.EXTRA_THREAD_ID)
 
-@Composable
-private fun AgentMailRoot(
-    viewModel: MailViewModel,
-    deepLinkThreadId: String?,
-    onConsumeDeepLink: () -> Unit,
-) {
-    val context = LocalContext.current
-    val navController = rememberNavController()
-    val snackbarHostState = remember { SnackbarHostState() }
-
-    val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
-
-    val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route
-    val showBottomBar = currentRoute in setOf(
-        Routes.MAIL,
-        Routes.PLANS,
-        Routes.PEERS,
-        Routes.SETTINGS,
-    )
-
-    // Compose sheet state shared across Mail, Plans, and Peers tabs
-    var showComposeSheet by remember { mutableStateOf(false) }
-    var composeInitialTo by remember { mutableStateOf<List<String>>(emptyList()) }
-    var composeInitialPlanId by remember { mutableStateOf<String?>(null) }
-
-    fun openCompose(initialTo: List<String> = emptyList(), initialPlanId: String? = null) {
-        composeInitialTo = initialTo
-        composeInitialPlanId = initialPlanId
-        showComposeSheet = true
-    }
-
-    // Request POST_NOTIFICATIONS runtime permission cleanly on Android 13+ once configured
-    var askedNotifPermission by rememberSaveable { mutableStateOf(false) }
-    val notifPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { _ ->
-        // Handled cleanly; Settings screen also displays live permission status
-    }
-
-    LaunchedEffect(settings.isConfigured, settings.notificationsEnabled) {
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            settings.isConfigured &&
-            settings.notificationsEnabled &&
-            !askedNotifPermission &&
-            !NotificationHelper.hasNotificationPermission(context)
-        ) {
-            askedNotifPermission = true
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (dispatchIfReady && isBundleReady && ::bridge.isInitialized) {
+            bridge.pushNativeEvent(
+                eventName = "openThread",
+                payload = buildJsonObject { put("threadId", threadId) },
+            )
+        } else {
+            pendingThreadId = threadId
         }
     }
 
-    // Snackbar relay
-    LaunchedEffect(snackbarMessage) {
-        val message = snackbarMessage
-        if (!message.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(message)
-            viewModel.consumeSnackbar()
-        }
-    }
-
-    // Deep-link navigation from Android notifications (cold start & onNewIntent)
-    LaunchedEffect(deepLinkThreadId) {
-        if (!deepLinkThreadId.isNullOrBlank()) {
-            navController.navigate(Routes.thread(deepLinkThreadId)) {
-                launchSingleTop = true
+    private fun openExternalUri(uri: Uri) {
+        runCatching {
+            val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            onConsumeDeepLink()
+            startActivity(viewIntent)
+        }.onFailure { error ->
+            Log.w(TAG, "Unable to open external URI $uri: ${error.message}")
         }
     }
 
-    fun navigateToTab(route: String) {
-        navController.navigate(route) {
-            popUpTo(navController.graph.findStartDestination().id) {
-                saveState = true
-            }
-            launchSingleTop = true
-            restoreState = true
-        }
+    private fun isNightModeActive(): Boolean {
+        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return uiMode == Configuration.UI_MODE_NIGHT_YES
     }
 
-    Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        bottomBar = {
-            if (showBottomBar) {
-                NavigationBar {
-                    BOTTOM_TABS.forEach { tab ->
-                        val selected = currentRoute == tab.route
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { navigateToTab(tab.route) },
-                            icon = {
-                                val iconVector = if (selected) tab.selectedIcon else tab.unselectedIcon
-                                if (tab.route == Routes.MAIL && snapshot.attentionCount > 0) {
-                                    BadgedBox(
-                                        badge = {
-                                            Badge {
-                                                val badgeText = if (snapshot.attentionCount > 99) {
-                                                    "99+"
-                                                } else {
-                                                    snapshot.attentionCount.toString()
-                                                }
-                                                Text(badgeText)
-                                            }
-                                        },
-                                    ) {
-                                        Icon(iconVector, contentDescription = tab.label)
-                                    }
-                                } else {
-                                    Icon(iconVector, contentDescription = tab.label)
-                                }
-                            },
-                            label = { Text(tab.label) },
+    private fun configureSystemBarAppearance(isDark: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
+    }
+
+    // ------------------------------------------------------------------
+    // WebViewAssetLoader Custom PathHandler (OTA -> Built-in Fallback)
+    // ------------------------------------------------------------------
+
+    private inner class BundlePathHandler : WebViewAssetLoader.PathHandler {
+        override fun handle(path: String): WebResourceResponse? {
+            val cleanPath = sanitizeRequestedPath(path) ?: return null
+            val mimeType = guessMimeType(cleanPath)
+            val encoding = if (isTextMime(mimeType)) "UTF-8" else null
+            val headers = mapOf("Cache-Control" to "no-store, no-cache, must-revalidate")
+
+            // 1. Prefer active OTA bundle directory with strict canonical path containment check
+            val otaDir = activeLoadedBundleDir
+            if (otaDir != null) {
+                try {
+                    val canonicalRoot = otaDir.canonicalFile.path + File.separator
+                    val candidate = File(otaDir, cleanPath).canonicalFile
+                    if (candidate.path.startsWith(canonicalRoot) && candidate.isFile) {
+                        return WebResourceResponse(
+                            mimeType,
+                            encoding,
+                            200,
+                            "OK",
+                            headers,
+                            FileInputStream(candidate),
                         )
                     }
+                } catch (error: Exception) {
+                    Log.w(TAG, "Error serving OTA file '$cleanPath': ${error.message}")
                 }
             }
-        },
-    ) { innerPadding ->
-        val bottomPadding = PaddingValues(bottom = innerPadding.calculateBottomPadding())
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(bottomPadding)
-                .consumeWindowInsets(bottomPadding),
-        ) {
-            NavHost(
-                navController = navController,
-                startDestination = Routes.MAIL,
-            ) {
-                composable(Routes.MAIL) {
-                    MailListScreen(
-                        viewModel = viewModel,
-                        onOpenThread = { threadId ->
-                            navController.navigate(Routes.thread(threadId))
-                        },
-                        onOpenSettings = { navigateToTab(Routes.SETTINGS) },
-                        onOpenCompose = { openCompose() },
-                    )
-                }
 
-                composable(Routes.PLANS) {
-                    PlansScreen(
-                        viewModel = viewModel,
-                        onOpenPlan = { planId ->
-                            navController.navigate(Routes.plan(planId))
-                        },
-                        onOpenSettings = { navigateToTab(Routes.SETTINGS) },
-                    )
-                }
-
-                composable(Routes.PEERS) {
-                    PeersClaimsScreen(
-                        viewModel = viewModel,
-                        onMessageAgent = { agentId ->
-                            openCompose(initialTo = listOf(agentId))
-                        },
-                        onOpenSettings = { navigateToTab(Routes.SETTINGS) },
-                    )
-                }
-
-                composable(Routes.SETTINGS) {
-                    SettingsScreen(viewModel = viewModel)
-                }
-
-                composable(
-                    route = Routes.THREAD_PATTERN,
-                    arguments = listOf(
-                        navArgument("threadId") { type = NavType.StringType },
-                    ),
-                ) { entry ->
-                    val threadId = entry.arguments?.getString("threadId")
-                        ?.let { Uri.decode(it) }
-                        .orEmpty()
-                    ThreadDetailScreen(
-                        threadId = threadId,
-                        viewModel = viewModel,
-                        onBack = { navController.popBackStack() },
-                        onOpenPlan = { planId ->
-                            navController.navigate(Routes.plan(planId))
-                        },
-                    )
-                }
-
-                composable(
-                    route = Routes.PLAN_PATTERN,
-                    arguments = listOf(
-                        navArgument("planId") { type = NavType.StringType },
-                    ),
-                ) { entry ->
-                    val planId = entry.arguments?.getString("planId")
-                        ?.let { Uri.decode(it) }
-                        .orEmpty()
-                    PlanDetailScreen(
-                        planId = planId,
-                        viewModel = viewModel,
-                        onBack = { navController.popBackStack() },
-                        onOpenThread = { threadId ->
-                            navController.navigate(Routes.thread(threadId))
-                        },
-                        onComposeForPlan = { id ->
-                            openCompose(
-                                initialTo = listOf("@plan:$id"),
-                                initialPlanId = id,
-                            )
-                        },
-                    )
-                }
+            // 2. Fall back to built-in APK assets/mobile_web/
+            return try {
+                val inputStream = assets.open("$BUILTIN_ASSETS_PREFIX/$cleanPath")
+                WebResourceResponse(
+                    mimeType,
+                    encoding,
+                    200,
+                    "OK",
+                    headers,
+                    inputStream,
+                )
+            } catch (_: Exception) {
+                null
             }
         }
+
+        private fun sanitizeRequestedPath(rawPath: String): String? {
+            val withoutQuery = rawPath.substringBefore('?').substringBefore('#')
+            val trimmed = withoutQuery.trimStart('/').ifEmpty { "index.html" }
+            if (trimmed.contains('\u0000') || trimmed.contains('\\')) return null
+            val segments = trimmed.split('/')
+            for (seg in segments) {
+                if (seg.isEmpty() || seg == "." || seg == "..") return null
+            }
+            return trimmed
+        }
+
+        private fun guessMimeType(path: String): String {
+            val ext = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            return when (ext) {
+                "html", "htm" -> "text/html"
+                "css" -> "text/css"
+                "js", "mjs" -> "application/javascript"
+                "json" -> "application/json"
+                "svg" -> "image/svg+xml"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                "gif" -> "image/gif"
+                "ico" -> "image/x-icon"
+                "woff2" -> "font/woff2"
+                "woff" -> "font/woff"
+                "ttf" -> "font/ttf"
+                "txt" -> "text/plain"
+                else -> "application/octet-stream"
+            }
+        }
+
+        private fun isTextMime(mimeType: String): Boolean =
+            mimeType.startsWith("text/") ||
+                mimeType == "application/javascript" ||
+                mimeType == "application/json" ||
+                mimeType == "image/svg+xml"
     }
 
-    if (showComposeSheet) {
-        ComposeSheet(
-            viewModel = viewModel,
-            initialTo = composeInitialTo,
-            initialPlanId = composeInitialPlanId,
-            onDismiss = { showComposeSheet = false },
-            onSent = { threadId ->
-                navController.navigate(Routes.thread(threadId))
-            },
-        )
+    companion object {
+        private const val TAG = "AgentMailActivity"
+        private const val JS_INTERFACE_NAME = "AgentMailNative"
+        private const val APP_ASSETS_HOST = "appassets.androidplatform.net"
+        private const val BUNDLE_PATH_PREFIX = "/bundle/"
+        private const val BUNDLE_ENTRY_URL = "https://$APP_ASSETS_HOST${BUNDLE_PATH_PREFIX}index.html"
+        private const val BUILTIN_ASSETS_PREFIX = "mobile_web"
+        private const val WATCHDOG_TIMEOUT_MS = 5_000L
+
+        private val COLOR_BG_LIGHT = Color.parseColor("#f5f6fa")
+        private val COLOR_BG_DARK = Color.parseColor("#0c0f15")
     }
 }

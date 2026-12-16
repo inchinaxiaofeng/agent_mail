@@ -5,13 +5,14 @@ import com.agentmail.android.data.GitHubApiClient
 import com.agentmail.android.data.LocalCache
 import com.agentmail.android.data.MailRepository
 import com.agentmail.android.data.SettingsStore
+import com.agentmail.android.ota.OtaBundleManager
 import com.agentmail.android.sync.NotificationHelper
 import com.agentmail.android.sync.SyncScheduler
 
 /**
  * Application entrypoint holding process-wide singletons for settings, local cache, GitHub client,
- * and [MailRepository]. Also ensures the Android notification channel and periodic sync schedule
- * are initialized on startup.
+ * [MailRepository], and [OtaBundleManager]. Also ensures the Android notification channel and
+ * periodic sync schedule are initialized on startup.
  */
 class AgentMailApp : Application() {
 
@@ -27,6 +28,9 @@ class AgentMailApp : Application() {
     lateinit var repository: MailRepository
         private set
 
+    lateinit var otaBundleManager: OtaBundleManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
@@ -37,6 +41,7 @@ class AgentMailApp : Application() {
             localCache = localCache,
             apiClient = apiClient,
         )
+        otaBundleManager = OtaBundleManager(this)
 
         NotificationHelper.ensureChannel(this)
         applySyncSchedule()

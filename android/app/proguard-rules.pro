@@ -15,3 +15,13 @@
 -keepclasseswithmembers class com.agentmail.android.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.agentmail.android.ota.**$$serializer { *; }
+-keepclassmembers class com.agentmail.android.ota.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.agentmail.android.ota.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keepclassmembers class com.agentmail.android.bridge.** {
+    @android.webkit.JavascriptInterface <methods>;
+}
