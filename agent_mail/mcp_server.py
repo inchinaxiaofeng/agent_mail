@@ -9,6 +9,14 @@ from urllib.parse import unquote
 
 from . import __version__
 from .models import MESSAGE_TYPES, PLAN_STATUSES, PRIORITIES
+from .router import (
+    MailRouter,
+    OFFER_STATUSES,
+    SESSION_ROLES,
+    SESSION_STATES,
+    UNMATCHED_POLICIES,
+    WAKE_MODES,
+)
 from .store import (
     AgentMailError,
     ClaimConflictError,
@@ -87,6 +95,22 @@ def _as_int(value: Any, default: int, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationError(f"{field_name} must be an integer")
     return value
+
+
+def _as_optional_int(value: Any, field_name: str) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{field_name} must be an integer")
+    return value
+
+
+def _as_float(value: Any, default: float, field_name: str) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(f"{field_name} must be a number")
+    return float(value)
 
 
 def _as_optional_str(value: Any, field_name: str) -> Optional[str]:
@@ -373,6 +397,10 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         **str_array,
                         "description": "External references, URLs, PRs, or issue IDs.",
                     },
+                    "target_session": {
+                        "type": "string",
+                        "description": "Optional target session ID for L1 explicit routing.",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -633,6 +661,211 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "mail_session_register",
+            "description": (
+                "Register or update a local routing session with owned threads, plans, "
+                "workspace, and contextual keywords for Session Router delivery."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Agent ID (optional if default agent is configured).",
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Explicit session ID (auto-generated if omitted).",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional human-readable label for this session.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": list(SESSION_ROLES),
+                        "description": "Session role: 'worker' (default) or 'router' (triage fallback).",
+                        "default": "worker",
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Workspace directory path for contextual matching.",
+                    },
+                    "owned_threads": {
+                        **str_array,
+                        "description": "Thread IDs owned by this session (unioned on re-register).",
+                    },
+                    "owned_plans": {
+                        **str_array,
+                        "description": "Plan IDs owned by this session (unioned on re-register).",
+                    },
+                    "keywords": {
+                        **str_array,
+                        "description": "Case-insensitive keywords for L3 contextual matching.",
+                    },
+                    "wake_mode": {
+                        "type": "string",
+                        "enum": list(WAKE_MODES),
+                        "description": "Wake mode: 'wait' (default) or 'resume'.",
+                        "default": "wait",
+                    },
+                    "resume_id": {
+                        "type": "string",
+                        "description": "Adapter resume/conversation ID when wake_mode='resume'.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": list(SESSION_STATES),
+                        "description": "Session availability state: 'idle' (default) or 'busy'.",
+                        "default": "idle",
+                    },
+                    "ttl_seconds": {
+                        "type": "number",
+                        "description": "Heartbeat TTL in seconds (default: 120).",
+                        "default": 120.0,
+                    },
+                    "pid": {
+                        "type": "integer",
+                        "description": "Optional local process ID.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "mail_session_list",
+            "description": "List local router sessions enriched with liveness and heartbeat age.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional filter by agent ID.",
+                    },
+                    "include_stale": {
+                        "type": "boolean",
+                        "description": "Include stale/expired sessions (default: false).",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "mail_session_offers",
+            "description": "List routed mail offers (expiring stale offers first).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional filter by target session ID.",
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional filter by agent ID.",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": [*list(OFFER_STATUSES), "all"],
+                        "description": "Filter by offer status (default: 'pending').",
+                        "default": "pending",
+                    },
+                    "include_expired": {
+                        "type": "boolean",
+                        "description": "Also include expired offers (default: false).",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "mail_session_accept",
+            "description": "Accept a pending mail offer, claim thread ownership, and return the full message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "offer_id": {
+                        "type": "string",
+                        "description": "Offer ID or unique prefix.",
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional target session ID to verify ownership.",
+                    },
+                },
+                "required": ["offer_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "mail_session_decline",
+            "description": "Decline a pending mail offer with a reason and immediately calculate the next route.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "offer_id": {
+                        "type": "string",
+                        "description": "Offer ID or unique prefix.",
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional target session ID to verify ownership.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Reason for declining the offer.",
+                    },
+                    "offer_ttl_seconds": {
+                        "type": "number",
+                        "description": "TTL for the re-routed offer in seconds (default: 60).",
+                        "default": 60.0,
+                    },
+                    "unmatched_policy": {
+                        "type": "string",
+                        "enum": list(UNMATCHED_POLICIES),
+                        "description": "Fallback policy if no other session matches (default: 'spawn').",
+                        "default": "spawn",
+                    },
+                },
+                "required": ["offer_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "mail_session_transfer",
+            "description": "Transfer a pending mail offer directly to another registered session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "offer_id": {
+                        "type": "string",
+                        "description": "Offer ID or unique prefix.",
+                    },
+                    "to_session": {
+                        "type": "string",
+                        "description": "Destination session ID.",
+                    },
+                    "from_session": {
+                        "type": "string",
+                        "description": "Optional current target session ID to verify ownership.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Reason for transferring the offer.",
+                    },
+                    "offer_ttl_seconds": {
+                        "type": "number",
+                        "description": "TTL for the transferred offer in seconds (default: 60).",
+                        "default": 60.0,
+                    },
+                },
+                "required": ["offer_id", "to_session"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -682,6 +915,7 @@ class AgentMailMCPServer:
         default_agent: Optional[str] = None,
     ) -> None:
         self.store = store
+        self.router = MailRouter(self.store)
         self.default_agent = (default_agent or "").strip() or None
         self._tools = _build_tool_definitions()
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
@@ -701,6 +935,12 @@ class AgentMailMCPServer:
             "mail_claim_list": self._tool_claim_list,
             "mail_claim_release": self._tool_claim_release,
             "mail_sync": self._tool_sync,
+            "mail_session_register": self._tool_session_register,
+            "mail_session_list": self._tool_session_list,
+            "mail_session_offers": self._tool_session_offers,
+            "mail_session_accept": self._tool_session_accept,
+            "mail_session_decline": self._tool_session_decline,
+            "mail_session_transfer": self._tool_session_transfer,
         }
 
     # ------------------------------------------------------------------
@@ -830,6 +1070,7 @@ class AgentMailMCPServer:
             commit=_as_str(args.get("commit"), "", "commit"),
             touched_files=args.get("touched_files"),
             refs=args.get("refs"),
+            target_session=_as_optional_str(args.get("target_session"), "target_session"),
         )
 
     def _tool_inbox(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -953,6 +1194,80 @@ class AgentMailMCPServer:
             ),
             pull_only=_as_bool(args.get("pull_only"), default=False),
             node=self.store.node,
+        )
+
+    def _tool_session_register(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = self._resolve_agent(args.get("agent"), required=True)
+        assert agent_id is not None
+        return self.router.register_session(
+            agent=agent_id,
+            session_id=_as_optional_str(args.get("session_id"), "session_id"),
+            label=_as_str(args.get("label"), "", "label"),
+            role=_as_optional_str(args.get("role"), "role") or "worker",
+            workspace=_as_str(args.get("workspace"), "", "workspace"),
+            owned_threads=args.get("owned_threads"),
+            owned_plans=args.get("owned_plans"),
+            keywords=args.get("keywords"),
+            wake_mode=_as_optional_str(args.get("wake_mode"), "wake_mode") or "wait",
+            resume_id=_as_str(args.get("resume_id"), "", "resume_id"),
+            state=_as_optional_str(args.get("state"), "state") or "idle",
+            ttl_seconds=_as_float(args.get("ttl_seconds"), default=120.0, field_name="ttl_seconds"),
+            pid=_as_optional_int(args.get("pid"), "pid"),
+        )
+
+    def _tool_session_list(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return self.router.list_sessions(
+            agent=_as_optional_str(args.get("agent"), "agent"),
+            include_stale=_as_bool(args.get("include_stale"), default=False),
+        )
+
+    def _tool_session_offers(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return self.router.list_offers(
+            session_id=_as_optional_str(args.get("session_id"), "session_id"),
+            agent=_as_optional_str(args.get("agent"), "agent"),
+            status=_as_optional_str(args.get("status"), "status") or "pending",
+            include_expired=_as_bool(args.get("include_expired"), default=False),
+        )
+
+    def _tool_session_accept(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        offer_id = _as_optional_str(args.get("offer_id"), "offer_id")
+        if not offer_id:
+            raise ValidationError("offer_id is required")
+        return self.router.accept_offer(
+            offer_id=offer_id,
+            session_id=_as_optional_str(args.get("session_id"), "session_id"),
+        )
+
+    def _tool_session_decline(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        offer_id = _as_optional_str(args.get("offer_id"), "offer_id")
+        if not offer_id:
+            raise ValidationError("offer_id is required")
+        return self.router.decline_offer(
+            offer_id=offer_id,
+            session_id=_as_optional_str(args.get("session_id"), "session_id"),
+            reason=_as_str(args.get("reason"), "", "reason"),
+            offer_ttl_seconds=_as_float(
+                args.get("offer_ttl_seconds"), default=60.0, field_name="offer_ttl_seconds"
+            ),
+            unmatched_policy=_as_optional_str(args.get("unmatched_policy"), "unmatched_policy")
+            or "spawn",
+        )
+
+    def _tool_session_transfer(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        offer_id = _as_optional_str(args.get("offer_id"), "offer_id")
+        if not offer_id:
+            raise ValidationError("offer_id is required")
+        to_session = _as_optional_str(args.get("to_session"), "to_session")
+        if not to_session:
+            raise ValidationError("to_session is required")
+        return self.router.transfer_offer(
+            offer_id=offer_id,
+            to_session=to_session,
+            from_session=_as_optional_str(args.get("from_session"), "from_session"),
+            reason=_as_str(args.get("reason"), "", "reason"),
+            offer_ttl_seconds=_as_float(
+                args.get("offer_ttl_seconds"), default=60.0, field_name="offer_ttl_seconds"
+            ),
         )
 
     # ------------------------------------------------------------------

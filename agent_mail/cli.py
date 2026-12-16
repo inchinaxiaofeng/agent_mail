@@ -8,6 +8,15 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
 from .models import MESSAGE_TYPES, PLAN_STATUSES, PRIORITIES
+from .router import (
+    MailRouter,
+    OFFER_STATUSES,
+    SESSION_ROLES,
+    SESSION_STATES,
+    UNMATCHED_POLICIES,
+    WAKE_MODES,
+    format_offer_event,
+)
 from .store import AgentMailError, ClaimConflictError, MailStore
 from .sync import init_git_sync, sync_store
 
@@ -165,6 +174,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="External references/URLs/IDs (repeatable or comma-separated)",
     )
+    p_send.add_argument(
+        "--target-session",
+        dest="target_session",
+        default=None,
+        help="Optional target session ID for L1 explicit routing",
+    )
 
     # reply
     p_reply = sub.add_parser("reply", parents=[common], help="Reply to an existing message")
@@ -196,6 +211,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="External references",
+    )
+    p_reply.add_argument(
+        "--target-session",
+        dest="target_session",
+        default=None,
+        help="Optional target session ID for L1 explicit routing",
     )
 
     # inbox
@@ -316,6 +337,245 @@ def _build_parser() -> argparse.ArgumentParser:
     watch_sub = p_watch.add_subparsers(dest="watch_command", required=True)
     register_watch_subparsers(watch_sub, common)
 
+    # session
+    p_session = sub.add_parser(
+        "session",
+        parents=[common],
+        help="Manage local router sessions and offer negotiation",
+    )
+    session_sub = p_session.add_subparsers(dest="session_command", required=True)
+
+    p_sess_reg = session_sub.add_parser(
+        "register", parents=[common], help="Register or update a local routing session"
+    )
+    p_sess_reg.add_argument("--as", "--agent", dest="agent", required=True, help="Agent ID")
+    p_sess_reg.add_argument(
+        "--session", "--session-id", dest="session_id", default=None, help="Explicit session ID"
+    )
+    p_sess_reg.add_argument("--label", default="", help="Human-readable label")
+    p_sess_reg.add_argument(
+        "--role", default="worker", choices=SESSION_ROLES, help="Session role (worker or router)"
+    )
+    p_sess_reg.add_argument("--workspace", default="", help="Workspace directory path")
+    p_sess_reg.add_argument(
+        "--thread",
+        "--threads",
+        dest="owned_threads",
+        action="append",
+        default=[],
+        help="Owned thread IDs (repeatable or comma-separated)",
+    )
+    p_sess_reg.add_argument(
+        "--plan",
+        "--plans",
+        dest="owned_plans",
+        action="append",
+        default=[],
+        help="Owned plan IDs (repeatable or comma-separated)",
+    )
+    p_sess_reg.add_argument(
+        "--keyword",
+        "--keywords",
+        dest="keywords",
+        action="append",
+        default=[],
+        help="Contextual matching keywords (repeatable or comma-separated)",
+    )
+    p_sess_reg.add_argument(
+        "--wake-mode",
+        dest="wake_mode",
+        default="wait",
+        choices=WAKE_MODES,
+        help="Wake mode ('wait' or 'resume')",
+    )
+    p_sess_reg.add_argument(
+        "--resume-id", dest="resume_id", default="", help="Adapter resume/conversation ID"
+    )
+    p_sess_reg.add_argument(
+        "--state", default="idle", choices=SESSION_STATES, help="Session state (idle or busy)"
+    )
+    p_sess_reg.add_argument(
+        "--ttl", dest="ttl_seconds", type=float, default=120.0, help="Heartbeat TTL in seconds"
+    )
+    p_sess_reg.add_argument("--pid", type=int, default=None, help="Optional process ID")
+
+    p_sess_list = session_sub.add_parser(
+        "list", parents=[common], help="List registered local sessions"
+    )
+    p_sess_list.add_argument("--as", "--agent", dest="agent", default=None, help="Filter by agent ID")
+    p_sess_list.add_argument(
+        "--all",
+        "--include-stale",
+        dest="include_stale",
+        action="store_true",
+        help="Include stale/expired sessions",
+    )
+
+    p_sess_hb = session_sub.add_parser(
+        "heartbeat", parents=[common], help="Refresh a session heartbeat"
+    )
+    p_sess_hb.add_argument(
+        "--session", "--session-id", dest="session_id", required=True, help="Session ID"
+    )
+    p_sess_hb.add_argument(
+        "--state", default=None, choices=SESSION_STATES, help="Optional updated state"
+    )
+    p_sess_hb.add_argument(
+        "--ttl", dest="ttl_seconds", type=float, default=None, help="Optional updated TTL seconds"
+    )
+
+    p_sess_unreg = session_sub.add_parser(
+        "unregister", parents=[common], help="Unregister a local session"
+    )
+    p_sess_unreg.add_argument(
+        "--session", "--session-id", dest="session_id", required=True, help="Session ID"
+    )
+
+    p_sess_offers = session_sub.add_parser(
+        "offers", parents=[common], help="List routed mail offers"
+    )
+    p_sess_offers.add_argument(
+        "--session", "--session-id", dest="session_id", default=None, help="Filter by target session"
+    )
+    p_sess_offers.add_argument(
+        "--as", "--agent", dest="agent", default=None, help="Filter by agent ID"
+    )
+    p_sess_offers.add_argument(
+        "--status",
+        default="pending",
+        choices=(*OFFER_STATUSES, "all"),
+        help="Filter by offer status (default: pending)",
+    )
+    p_sess_offers.add_argument(
+        "--include-expired",
+        action="store_true",
+        help="Also include expired offers",
+    )
+
+    p_sess_accept = session_sub.add_parser(
+        "accept", parents=[common], help="Accept a pending mail offer"
+    )
+    p_sess_accept.add_argument("offer_id", help="Offer ID or unique prefix")
+    p_sess_accept.add_argument(
+        "--session", "--session-id", dest="session_id", default=None, help="Verify target session ID"
+    )
+
+    p_sess_decline = session_sub.add_parser(
+        "decline", parents=[common], help="Decline a pending mail offer and re-route"
+    )
+    p_sess_decline.add_argument("offer_id", help="Offer ID or unique prefix")
+    p_sess_decline.add_argument(
+        "--session", "--session-id", dest="session_id", default=None, help="Verify target session ID"
+    )
+    p_sess_decline.add_argument("--reason", default="", help="Reason for declining")
+    p_sess_decline.add_argument(
+        "--offer-ttl",
+        dest="offer_ttl_seconds",
+        type=float,
+        default=60.0,
+        help="TTL for next offer if re-routed (default: 60s)",
+    )
+    p_sess_decline.add_argument(
+        "--unmatched-policy",
+        dest="unmatched_policy",
+        default="spawn",
+        choices=UNMATCHED_POLICIES,
+        help="Fallback policy if no other session matches (default: spawn)",
+    )
+
+    p_sess_transfer = session_sub.add_parser(
+        "transfer", parents=[common], help="Transfer a pending mail offer to another session"
+    )
+    p_sess_transfer.add_argument("offer_id", help="Offer ID or unique prefix")
+    p_sess_transfer.add_argument(
+        "--to", "--to-session", dest="to_session", required=True, help="Target session ID"
+    )
+    p_sess_transfer.add_argument(
+        "--from",
+        "--from-session",
+        "--session",
+        dest="from_session",
+        default=None,
+        help="Verify current target session ID",
+    )
+    p_sess_transfer.add_argument("--reason", default="", help="Reason for transfer")
+    p_sess_transfer.add_argument(
+        "--offer-ttl",
+        dest="offer_ttl_seconds",
+        type=float,
+        default=60.0,
+        help="TTL for transferred offer (default: 60s)",
+    )
+
+    p_sess_wait = session_sub.add_parser(
+        "wait", parents=[common], help="Wait for incoming offers for a session (heartbeating)"
+    )
+    p_sess_wait.add_argument(
+        "--session", "--session-id", dest="session_id", required=True, help="Session ID"
+    )
+    wait_mode_group = p_sess_wait.add_mutually_exclusive_group()
+    wait_mode_group.add_argument(
+        "--once",
+        action="store_true",
+        help="Exit immediately on first batch of pending offers (default)",
+    )
+    wait_mode_group.add_argument(
+        "--stream",
+        action="store_true",
+        help="Continuously stream newly seen offers until timeout or SIGINT",
+    )
+    p_sess_wait.add_argument(
+        "--interval", type=float, default=1.5, help="Poll/heartbeat interval in seconds (default: 1.5)"
+    )
+    p_sess_wait.add_argument(
+        "--timeout", type=float, default=0.0, help="Max wait seconds (0 = indefinite)"
+    )
+    p_sess_wait.add_argument(
+        "--sync-every",
+        dest="sync_every",
+        type=float,
+        default=0.0,
+        help="Git pull-only sync every N seconds (0 = disabled)",
+    )
+
+    # router
+    p_router = sub.add_parser(
+        "router",
+        parents=[common],
+        help="Inspect session router status and manually route messages",
+    )
+    router_sub = p_router.add_subparsers(dest="router_command", required=True)
+
+    p_router_status = router_sub.add_parser(
+        "status", parents=[common], help="Show live/stale sessions, pending offers, and recent routes"
+    )
+    p_router_status.add_argument(
+        "--as", "--agent", dest="agent", default=None, help="Filter by agent ID"
+    )
+
+    p_router_route = router_sub.add_parser(
+        "route", parents=[common], help="Route a message by ID for a target agent"
+    )
+    p_router_route.add_argument("msg_id", help="Message ID or unique prefix")
+    p_router_route.add_argument("--as", "--agent", dest="agent", required=True, help="Target agent ID")
+    p_router_route.add_argument(
+        "--offer-ttl",
+        dest="offer_ttl_seconds",
+        type=float,
+        default=60.0,
+        help="Offer TTL in seconds (default: 60)",
+    )
+    p_router_route.add_argument(
+        "--unmatched-policy",
+        dest="unmatched_policy",
+        default="spawn",
+        choices=UNMATCHED_POLICIES,
+        help="Fallback policy if unmatched (default: spawn)",
+    )
+    p_router_route.add_argument(
+        "--dry-run", action="store_true", help="Evaluate routing without persisting offer/route"
+    )
+
     return parser
 
 
@@ -333,6 +593,8 @@ def _print_message_detail(msg: Dict[str, Any]) -> None:
         print(f"Reply-To: {msg['reply_to']}")
     if msg.get("plan_id"):
         print(f"Plan:     {msg['plan_id']}")
+    if msg.get("target_session"):
+        print(f"Session:  {msg['target_session']}")
     if msg.get("expects_reply"):
         print("Reply:    expected")
     if msg.get("repo") or msg.get("branch") or msg.get("commit"):
@@ -551,6 +813,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             commit=args.commit,
             touched_files=args.touched_files,
             refs=args.refs,
+            target_session=args.target_session,
         )
         if as_json:
             _print_json(msg)
@@ -578,6 +841,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             commit=args.commit,
             touched_files=args.touched_files,
             refs=args.refs,
+            target_session=args.target_session,
         )
         if as_json:
             _print_json(msg)
@@ -778,6 +1042,249 @@ def _dispatch(args: argparse.Namespace) -> int:
         from .watch import handle_watch_cli
 
         return handle_watch_cli(args)
+
+    if cmd == "session":
+        router = MailRouter(store)
+        subcmd = args.session_command
+
+        if subcmd == "register":
+            rec = router.register_session(
+                agent=args.agent,
+                session_id=args.session_id,
+                label=args.label,
+                role=args.role,
+                workspace=args.workspace,
+                owned_threads=args.owned_threads if args.owned_threads else None,
+                owned_plans=args.owned_plans if args.owned_plans else None,
+                keywords=args.keywords if args.keywords else None,
+                wake_mode=args.wake_mode,
+                resume_id=args.resume_id,
+                state=args.state,
+                ttl_seconds=args.ttl_seconds,
+                pid=args.pid,
+            )
+            if as_json:
+                _print_json(rec)
+            else:
+                print(
+                    f"Registered session {rec['session_id']} agent={rec['agent']} "
+                    f"role={rec['role']} state={rec['state']} wake={rec['wake_mode']} "
+                    f"ttl={rec['ttl_seconds']}s"
+                )
+            return 0
+
+        if subcmd == "list":
+            sessions = router.list_sessions(
+                agent=args.agent,
+                include_stale=args.include_stale,
+            )
+            if as_json:
+                _print_json(sessions)
+            else:
+                if not sessions:
+                    print("No sessions found.")
+                else:
+                    for s in sessions:
+                        live_tag = "live" if s.get("is_live") else "STALE"
+                        label_tag = f" ({s['label']})" if s.get("label") else ""
+                        ws_tag = f" ws={s['workspace']}" if s.get("workspace") else ""
+                        print(
+                            f"{s['session_id']}{label_tag} [{live_tag}/{s['state']}] "
+                            f"agent={s['agent']} role={s['role']} wake={s['wake_mode']}"
+                            f"{ws_tag} threads={len(s.get('owned_threads') or [])} "
+                            f"plans={len(s.get('owned_plans') or [])}"
+                        )
+            return 0
+
+        if subcmd == "heartbeat":
+            rec = router.heartbeat_session(
+                session_id=args.session_id,
+                state=args.state,
+                ttl_seconds=args.ttl_seconds,
+            )
+            if as_json:
+                _print_json(rec)
+            else:
+                print(
+                    f"Heartbeat {rec['session_id']} state={rec['state']} "
+                    f"ttl={rec['ttl_seconds']}s at {rec['last_heartbeat']}"
+                )
+            return 0
+
+        if subcmd == "unregister":
+            res = router.unregister_session(session_id=args.session_id)
+            if as_json:
+                _print_json(res)
+            else:
+                exp = len(res.get("expired_offers") or [])
+                print(f"Unregistered session {res['session_id']} (expired_offers={exp})")
+            return 0
+
+        if subcmd == "offers":
+            offers = router.list_offers(
+                session_id=args.session_id,
+                agent=args.agent,
+                status=args.status,
+                include_expired=args.include_expired,
+            )
+            if as_json:
+                _print_json(offers)
+            else:
+                if not offers:
+                    print("No offers found.")
+                else:
+                    for o in offers:
+                        summary = o.get("msg_summary") or {}
+                        print(
+                            f"{_short_id(o['offer_id'])} [{o['status']}] "
+                            f"session={o['target_session']} level={o['route_level']} "
+                            f"msg={_short_id(o['msg_id'])} from={summary.get('from', '?')} | "
+                            f"{summary.get('subject', '')}"
+                        )
+            return 0
+
+        if subcmd == "accept":
+            res = router.accept_offer(
+                offer_id=args.offer_id,
+                session_id=args.session_id,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                offer = res["offer"]
+                print(
+                    f"Accepted offer {offer['offer_id']} for session {offer['target_session']} "
+                    f"(msg={offer['msg_id']}, thread={offer['thread_id']})"
+                )
+            return 0
+
+        if subcmd == "decline":
+            res = router.decline_offer(
+                offer_id=args.offer_id,
+                session_id=args.session_id,
+                reason=args.reason,
+                offer_ttl_seconds=args.offer_ttl_seconds,
+                unmatched_policy=args.unmatched_policy,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                offer = res["offer"]
+                nxt = res["next_route"]
+                print(
+                    f"Declined offer {offer['offer_id']} -> next_action={nxt.get('action')}"
+                )
+            return 0
+
+        if subcmd == "transfer":
+            res = router.transfer_offer(
+                offer_id=args.offer_id,
+                to_session=args.to_session,
+                from_session=args.from_session,
+                reason=args.reason,
+                offer_ttl_seconds=args.offer_ttl_seconds,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                prev = res["previous_offer"]
+                new_o = res["new_offer"]
+                print(
+                    f"Transferred offer {prev['offer_id']} -> {new_o['offer_id']} "
+                    f"(to session={new_o['target_session']})"
+                )
+            return 0
+
+        if subcmd == "wait":
+            once_mode = not bool(args.stream)
+            if not once_mode:
+                def _emit_stream(offer: Dict[str, Any]) -> None:
+                    if as_json:
+                        print(json.dumps(offer, ensure_ascii=False), flush=True)
+                    else:
+                        print(format_offer_event(offer), flush=True)
+
+                router.wait_for_offers(
+                    session_id=args.session_id,
+                    interval=args.interval,
+                    timeout=args.timeout,
+                    once=False,
+                    sync_every=args.sync_every,
+                    on_offer=_emit_stream,
+                )
+                return 0
+
+            offers = router.wait_for_offers(
+                session_id=args.session_id,
+                interval=args.interval,
+                timeout=args.timeout,
+                once=True,
+                sync_every=args.sync_every,
+            )
+            if as_json:
+                _print_json(offers)
+            else:
+                for offer in offers:
+                    print(format_offer_event(offer), flush=True)
+            return 0
+
+    if cmd == "router":
+        router = MailRouter(store)
+        subcmd = args.router_command
+
+        if subcmd == "status":
+            st = router.status(agent=args.agent)
+            if as_json:
+                _print_json(st)
+            else:
+                print(f"Router status: {st['home']}")
+                print(
+                    f"  sessions: {st['live_session_count']} live, "
+                    f"{st['stale_session_count']} stale"
+                )
+                print(
+                    f"  offers:   {st['pending_offer_count']} pending "
+                    f"{st['offer_counts_by_status']}"
+                )
+                if st["live_sessions"]:
+                    print("  live sessions:")
+                    for s in st["live_sessions"]:
+                        print(
+                            f"    - {s['session_id']} agent={s['agent']} role={s['role']} "
+                            f"state={s['state']} wake={s['wake_mode']}"
+                        )
+                if st["pending_offers"]:
+                    print("  pending offers:")
+                    for o in st["pending_offers"]:
+                        print(
+                            f"    - {_short_id(o['offer_id'])} msg={_short_id(o['msg_id'])} "
+                            f"-> {o['target_session']} [{o['route_level']}]"
+                        )
+            return 0
+
+        if subcmd == "route":
+            msg = store.read_message(args.msg_id, agent_id=args.agent)
+            decision = router.route_message(
+                msg=msg,
+                agent=args.agent,
+                offer_ttl_seconds=args.offer_ttl_seconds,
+                unmatched_policy=args.unmatched_policy,
+                dry_run=args.dry_run,
+            )
+            if as_json:
+                _print_json(decision)
+            else:
+                action = decision.get("action")
+                level = decision.get("route_level") or "-"
+                if action == "offered":
+                    offer = decision.get("offer") or {}
+                    print(
+                        f"Routed {msg['id']} -> offer {offer.get('offer_id')} "
+                        f"session={offer.get('target_session')} level={level}"
+                    )
+                else:
+                    print(f"Route {msg['id']} for {args.agent}: action={action} level={level}")
+            return 0
 
     return 1
 

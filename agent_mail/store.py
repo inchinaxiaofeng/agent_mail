@@ -21,6 +21,7 @@ from .models import (
     Plan,
     PlanUpdate,
     parse_duration_seconds,
+    parse_recipient_address,
     utc_now,
     utc_now_iso,
 )
@@ -85,6 +86,11 @@ def _normalize_list_arg(
                 seen.add(cleaned)
                 result.append(cleaned)
     return result
+
+
+def _recipient_matches_agent(recipient: str, agent_id: str) -> bool:
+    base_agent, _session_id = parse_recipient_address(recipient)
+    return base_agent == agent_id
 
 
 def _normalize_repo(repo: str) -> str:
@@ -744,6 +750,8 @@ class MailStore:
             summary["repo"] = msg.repo
         if msg.branch:
             summary["branch"] = msg.branch
+        if msg.target_session:
+            summary["target_session"] = msg.target_session
         if is_read is not None:
             summary["is_read"] = is_read
         if is_acked is not None:
@@ -772,6 +780,7 @@ class MailStore:
         commit: str = "",
         touched_files: Optional[Union[str, Sequence[str]]] = None,
         refs: Optional[Union[str, Sequence[str]]] = None,
+        target_session: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Write an immutable append-only message into messages/."""
         self._ensure_initialized()
@@ -792,6 +801,7 @@ class MailStore:
         resolved_thread_id = (thread_id or "").strip() or None
         resolved_plan_id = (plan_id or "").strip() or None
         resolved_subject = (subject or "").strip()
+        resolved_target_session = (target_session or "").strip() or None
 
         if reply_to and str(reply_to).strip():
             parent, _parent_path = self._resolve_message(str(reply_to))
@@ -837,6 +847,7 @@ class MailStore:
             commit=(commit or "").strip(),
             touched_files=_normalize_list_arg(touched_files, split_commas=True),
             refs=_normalize_list_arg(refs, split_commas=True),
+            target_session=resolved_target_session,
         )
 
         safe_from = sanitize_token(clean_from)
@@ -890,8 +901,10 @@ class MailStore:
                 continue
 
             all_recipients = set(msg.to) | set(msg.cc)
-            explicit_in_to = clean_agent in msg.to
-            addressed_directly = clean_agent in all_recipients
+            explicit_in_to = any(_recipient_matches_agent(r, clean_agent) for r in msg.to)
+            addressed_directly = any(
+                _recipient_matches_agent(r, clean_agent) for r in all_recipients
+            )
             is_broadcast = "all" in all_recipients or "*" in all_recipients
             is_plan_addressed = any(
                 r.startswith("@plan:") and r[6:] in agent_plans for r in all_recipients
@@ -945,7 +958,9 @@ class MailStore:
         if agent_id:
             clean_agent = self._validate_agent_id(agent_id)
             read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
-            if msg.from_agent == clean_agent and clean_agent not in msg.to:
+            if msg.from_agent == clean_agent and not any(
+                _recipient_matches_agent(r, clean_agent) for r in msg.to
+            ):
                 data["is_read"] = True
             else:
                 data["is_read"] = msg.id in read_ids
@@ -1017,7 +1032,9 @@ class MailStore:
                 plan_id = msg.plan_id
             item = msg.to_dict(include_body=True)
             if clean_agent:
-                if msg.from_agent == clean_agent and clean_agent not in msg.to:
+                if msg.from_agent == clean_agent and not any(
+                    _recipient_matches_agent(r, clean_agent) for r in msg.to
+                ):
                     item["is_read"] = True
                 else:
                     item["is_read"] = msg.id in read_ids

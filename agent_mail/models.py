@@ -99,6 +99,17 @@ def _str_list(value: Any) -> List[str]:
     return [str(v) for v in value if v is not None and str(v) != ""]
 
 
+def parse_recipient_address(raw: str) -> Tuple[str, Optional[str]]:
+    """Parse an address like 'agy' or 'agy#ppa' into (agent_id, session_id_or_none)."""
+    cleaned = (raw or "").strip()
+    if "#" in cleaned:
+        agent_part, session_part = cleaned.split("#", 1)
+        agent_id = agent_part.strip()
+        session_id = session_part.strip() or None
+        return agent_id, session_id
+    return cleaned, None
+
+
 @dataclass
 class Message:
     id: str
@@ -120,9 +131,10 @@ class Message:
     commit: str = ""
     touched_files: List[str] = field(default_factory=list)
     refs: List[str] = field(default_factory=list)
+    target_session: Optional[str] = None
 
     def to_frontmatter(self) -> Dict[str, Any]:
-        return {
+        data: Dict[str, Any] = {
             "id": self.id,
             "type": self.type,
             "from": self.from_agent,
@@ -142,6 +154,9 @@ class Message:
             "touched_files": list(self.touched_files),
             "refs": list(self.refs),
         }
+        if self.target_session:
+            data["target_session"] = self.target_session
+        return data
 
     def to_dict(self, include_body: bool = True) -> Dict[str, Any]:
         data = self.to_frontmatter()
@@ -162,6 +177,10 @@ class Message:
         thread_id = str(data.get("thread_id") or msg_id)
         reply_to = data.get("reply_to")
         plan_id = data.get("plan_id")
+        target_session = data.get("target_session")
+        clean_target_session = (
+            str(target_session).strip() if target_session and str(target_session).strip() else None
+        )
         return cls(
             id=msg_id,
             type=str(data.get("type", "note")),
@@ -182,6 +201,7 @@ class Message:
             commit=str(data.get("commit") or ""),
             touched_files=_str_list(data.get("touched_files")),
             refs=_str_list(data.get("refs")),
+            target_session=clean_target_session,
         )
 
 

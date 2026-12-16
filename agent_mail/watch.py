@@ -28,6 +28,7 @@ import urllib.request
 from . import __version__
 from .ids import sanitize_token
 from .models import Message, utc_now_iso
+from .router import MailRouter, UNMATCHED_POLICIES
 from .store import AgentMailError, MailStore, NotFoundError, ValidationError, resolve_home
 from .sync import SyncError, sync_store
 
@@ -50,6 +51,10 @@ DEFAULT_MAX_AUTO_HOPS = 5
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_CONCURRENT_AGENTS = 3
+DEFAULT_ROUTING_MODE = "router"
+DEFAULT_UNMATCHED_POLICY = "spawn"
+DEFAULT_OFFER_TTL_SECONDS = 60.0
+ROUTING_MODES: Tuple[str, ...] = ("router", "direct")
 
 SUPPORTED_ADAPTERS: Tuple[str, ...] = ("claude", "codex", "agy", "agy-desktop", "command")
 AGY_DESKTOP_CREATE_PATH = "/product.v1.ConversationService/CreateConversation"
@@ -264,6 +269,9 @@ def default_watch_config(
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     max_concurrent_agents: int = DEFAULT_MAX_CONCURRENT_AGENTS,
     agy_adapter: Optional[str] = None,
+    routing_mode: str = DEFAULT_ROUTING_MODE,
+    unmatched_policy: str = DEFAULT_UNMATCHED_POLICY,
+    offer_ttl_seconds: float = DEFAULT_OFFER_TTL_SECONDS,
 ) -> Dict[str, Any]:
     agent_list = _normalize_list(agents) if agents is not None else list(DEFAULT_AGENTS)
     if not agent_list:
@@ -291,6 +299,9 @@ def default_watch_config(
         "sync_after_dispatch": bool(sync_after_dispatch),
         "timeout_seconds": int(timeout_seconds),
         "max_concurrent_agents": int(max_concurrent_agents),
+        "routing_mode": str(routing_mode or DEFAULT_ROUTING_MODE),
+        "unmatched_policy": str(unmatched_policy or DEFAULT_UNMATCHED_POLICY),
+        "offer_ttl_seconds": float(offer_ttl_seconds),
         "default_workspace": clean_workspace,
         "plan_workspaces": {},
         "plan_sessions": {},
@@ -314,10 +325,32 @@ def _merge_config_with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
         "sync_after_dispatch",
         "timeout_seconds",
         "max_concurrent_agents",
+        "routing_mode",
+        "unmatched_policy",
+        "offer_ttl_seconds",
         "default_workspace",
     ):
         if key in raw and raw[key] is not None:
             merged[key] = raw[key]
+
+    routing_mode = str(merged.get("routing_mode") or DEFAULT_ROUTING_MODE).strip()
+    if routing_mode not in ROUTING_MODES:
+        raise ValidationError(
+            f"Invalid routing_mode {routing_mode!r}; expected one of {ROUTING_MODES}"
+        )
+    merged["routing_mode"] = routing_mode
+
+    unmatched_policy = str(merged.get("unmatched_policy") or DEFAULT_UNMATCHED_POLICY).strip()
+    if unmatched_policy not in UNMATCHED_POLICIES:
+        raise ValidationError(
+            f"Invalid unmatched_policy {unmatched_policy!r}; expected one of {UNMATCHED_POLICIES}"
+        )
+    merged["unmatched_policy"] = unmatched_policy
+
+    raw_offer_ttl = merged.get("offer_ttl_seconds", DEFAULT_OFFER_TTL_SECONDS)
+    if isinstance(raw_offer_ttl, bool) or float(raw_offer_ttl) <= 0:
+        raise ValidationError(f"offer_ttl_seconds must be positive: {raw_offer_ttl!r}")
+    merged["offer_ttl_seconds"] = float(raw_offer_ttl)
 
     merged["trigger_types"] = _normalize_list(merged.get("trigger_types"))
     ignore_senders = _normalize_list(merged.get("ignore_senders"))
@@ -539,6 +572,7 @@ def build_trigger_prompt(
     agent_id: str,
     store_home: Union[str, Path],
     plan_summary: Optional[Dict[str, Any]] = None,
+    cold_start_router_note: bool = False,
 ) -> str:
     """Build a crisp, self-contained prompt with redline and anti-loop guardrails."""
     m = _msg_to_dict(msg)
@@ -632,6 +666,10 @@ def build_trigger_prompt(
             f"4. **Reply & Acknowledge (Anti-Loop)**: Always acknowledge `{msg_id}` (`mail_ack` / `amail ack {msg_id} --as {agent_id}`) once handled. Reply on thread `{thread_id}` (`reply_to: \"{msg_id}\"`). If your response completes the work and no further peer action is required, send it with `type: \"status\"` and `expects_reply: false` so automated agents do not loop unnecessarily.",
         ]
     )
+    if cold_start_router_note:
+        lines.append(
+            f"5. **Session Routing (Cold-Started Session)**: You were cold-started for thread `{thread_id}`. If you expect follow-up messages on this thread, register your session via `mail_session_register` (with `owned_threads: [\"{thread_id}\"]`) and wait via `amail session wait --session <session_id>` so future replies route directly to you."
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -989,6 +1027,11 @@ def doctor_report(
             "max_concurrent_agents": int(
                 config.get("max_concurrent_agents", DEFAULT_MAX_CONCURRENT_AGENTS)
             ),
+            "routing_mode": str(config.get("routing_mode", DEFAULT_ROUTING_MODE)),
+            "unmatched_policy": str(config.get("unmatched_policy", DEFAULT_UNMATCHED_POLICY)),
+            "offer_ttl_seconds": float(
+                config.get("offer_ttl_seconds", DEFAULT_OFFER_TTL_SECONDS)
+            ),
         },
         "agents": agents_report,
     }
@@ -1022,6 +1065,7 @@ class MailWatcher:
         quiet: bool = False,
     ) -> None:
         self.store = MailStore(home=home, node=node)
+        self.router = MailRouter(self.store)
         self.config_path = (
             Path(config_path).expanduser().resolve()
             if config_path is not None and str(config_path).strip()
@@ -1553,6 +1597,8 @@ class MailWatcher:
         candidate: _DispatchCandidate,
         dry_run: bool = False,
         dry_run_hop_offsets: Optional[Dict[str, int]] = None,
+        override_session_id: Optional[str] = None,
+        cold_start_router_note: bool = False,
     ) -> Dict[str, Any]:
         agent_id = candidate.agent_id
         agent_cfg = candidate.agent_cfg
@@ -1571,6 +1617,7 @@ class MailWatcher:
             agent_id=agent_id,
             store_home=self.store.home,
             plan_summary=candidate.plan_summary,
+            cold_start_router_note=cold_start_router_note,
         )
 
         desktop_env: Optional[Dict[str, Any]] = None
@@ -1670,7 +1717,11 @@ class MailWatcher:
                 hop_count_before = int(hop_rec.get("count", 0))
                 if dry_run and dry_run_hop_offsets is not None:
                     hop_count_before += int(dry_run_hop_offsets.get(thread_id, 0))
-                resolved_session = self._resolve_session_id(agent_id, agent_cfg, msg, state)
+                resolved_session = (
+                    override_session_id.strip()
+                    if override_session_id and override_session_id.strip()
+                    else self._resolve_session_id(agent_id, agent_cfg, msg, state)
+                )
 
                 if hop_count_before >= max_auto_hops:
                     should_escalate = True
@@ -1975,6 +2026,194 @@ class MailWatcher:
             )
             return final_record
 
+    def _execute_routed_candidate(
+        self,
+        candidate: _DispatchCandidate,
+        dry_run: bool = False,
+        dry_run_hop_offsets: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, Any]:
+        """Route a candidate through MailRouter before deciding whether to offer, resume, or spawn."""
+        agent_id = candidate.agent_id
+        msg = candidate.msg
+        msg_id = str(msg.get("id") or "")
+        thread_id = str(msg.get("thread_id") or msg_id)
+        plan_id = msg.get("plan_id") or None
+        key = self._dispatch_key(msg_id, agent_id)
+        max_auto_hops = int(self.config.get("max_auto_hops", DEFAULT_MAX_AUTO_HOPS))
+        escalate_to = str(self.config.get("escalate_to") or DEFAULT_ESCALATE_TO).strip()
+
+        # Check idempotency and circuit breaker before routing
+        with self._state_guard(create_lock=False):
+            state = self._load_state_unlocked()
+            if key in (state.get("dispatched") or {}):
+                return {
+                    "msg_id": msg_id,
+                    "thread_id": thread_id,
+                    "plan_id": plan_id,
+                    "agent": agent_id,
+                    "status": "skipped_already_dispatched",
+                }
+            hop_rec = self._evaluate_thread_hops(state, thread_id, escalate_to)
+            hop_count_before = int(hop_rec.get("count", 0))
+            if dry_run and dry_run_hop_offsets is not None:
+                hop_count_before += int(dry_run_hop_offsets.get(thread_id, 0))
+
+        if hop_count_before >= max_auto_hops:
+            return self._execute_candidate(
+                candidate,
+                dry_run=dry_run,
+                dry_run_hop_offsets=dry_run_hop_offsets,
+            )
+
+        offer_ttl = float(self.config.get("offer_ttl_seconds", DEFAULT_OFFER_TTL_SECONDS))
+        unmatched_policy = str(
+            self.config.get("unmatched_policy") or DEFAULT_UNMATCHED_POLICY
+        )
+        decision = self.router.route_message(
+            msg=msg,
+            agent=agent_id,
+            offer_ttl_seconds=offer_ttl,
+            unmatched_policy=unmatched_policy,
+            dry_run=dry_run,
+        )
+        action = str(decision.get("action") or "")
+
+        if action == "offered":
+            offer = decision.get("offer") or {}
+            session = decision.get("session") or {}
+            wake_mode = str(decision.get("wake_mode") or session.get("wake_mode") or "wait")
+            resume_id = str(session.get("resume_id") or "").strip()
+            offer_id = str(offer.get("offer_id") or "")
+            target_session = str(offer.get("target_session") or session.get("session_id") or "")
+            route_level = str(decision.get("route_level") or offer.get("route_level") or "")
+            route_reason = str(decision.get("route_reason") or offer.get("route_reason") or "")
+
+            if wake_mode == "resume" and resume_id:
+                res = self._execute_candidate(
+                    candidate,
+                    dry_run=dry_run,
+                    dry_run_hop_offsets=dry_run_hop_offsets,
+                    override_session_id=resume_id,
+                )
+                if not dry_run and res.get("status") not in (
+                    "skipped",
+                    "skipped_already_dispatched",
+                    "escalated",
+                    "would_escalate",
+                    "dry_run",
+                ):
+                    try:
+                        self.router.accept_offer(offer_id, session_id=target_session)
+                    except AgentMailError:
+                        pass
+                res["offer_id"] = offer_id
+                res["target_session"] = target_session
+                res["route_level"] = route_level
+                res["route_reason"] = route_reason
+                res["wake_mode"] = "resume"
+                return res
+
+            status_val = "would_route_offer" if dry_run else "routed_offer"
+            self._log(
+                f"[watch] {status_val} msg={msg_id[:12]} agent={agent_id} "
+                f"session={target_session} level={route_level} offer={offer_id[:12]}"
+            )
+            return {
+                "msg_id": msg_id,
+                "thread_id": thread_id,
+                "plan_id": plan_id,
+                "agent": agent_id,
+                "status": status_val,
+                "offer_id": offer_id,
+                "target_session": target_session,
+                "route_level": route_level,
+                "route_reason": route_reason,
+                "wake_mode": wake_mode,
+            }
+
+        if action == "spawn":
+            res = self._execute_candidate(
+                candidate,
+                dry_run=dry_run,
+                dry_run_hop_offsets=dry_run_hop_offsets,
+                cold_start_router_note=True,
+            )
+            if not dry_run and res.get("status") not in (
+                "skipped",
+                "skipped_already_dispatched",
+                "escalated",
+                "would_escalate",
+                "dry_run",
+            ):
+                try:
+                    self.router.mark_route_spawned(
+                        msg_id,
+                        agent_id,
+                        session_id=res.get("session_id"),
+                    )
+                except AgentMailError:
+                    pass
+            return res
+
+        if action == "delegated_to_monitor":
+            self._log(
+                f"[watch] delegated_to_monitor msg={msg_id[:12]} agent={agent_id} "
+                f"thread={thread_id[:12]}"
+            )
+            return {
+                "msg_id": msg_id,
+                "thread_id": thread_id,
+                "plan_id": plan_id,
+                "agent": agent_id,
+                "status": "delegated_to_monitor",
+                "route_level": str(decision.get("route_level") or "L2_monitor"),
+            }
+
+        if action == "offer_pending":
+            offer = decision.get("offer") or {}
+            return {
+                "msg_id": msg_id,
+                "thread_id": thread_id,
+                "plan_id": plan_id,
+                "agent": agent_id,
+                "status": "offer_pending",
+                "offer_id": offer.get("offer_id"),
+                "target_session": offer.get("target_session"),
+            }
+
+        if action == "already_accepted":
+            return {
+                "msg_id": msg_id,
+                "thread_id": thread_id,
+                "plan_id": plan_id,
+                "agent": agent_id,
+                "status": "already_accepted",
+                "target_session": decision.get("session_id"),
+            }
+
+        if action == "already_spawned":
+            return {
+                "msg_id": msg_id,
+                "thread_id": thread_id,
+                "plan_id": plan_id,
+                "agent": agent_id,
+                "status": "already_spawned",
+            }
+
+        # action == "wait" (L5 unmatched_policy="wait")
+        self._log(
+            f"[watch] waiting_for_session msg={msg_id[:12]} agent={agent_id} "
+            f"thread={thread_id[:12]}"
+        )
+        return {
+            "msg_id": msg_id,
+            "thread_id": thread_id,
+            "plan_id": plan_id,
+            "agent": agent_id,
+            "status": "waiting_for_session",
+            "route_level": str(decision.get("route_level") or "L5_wait"),
+        }
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -1996,6 +2235,7 @@ class MailWatcher:
             if sync_after is None
             else bool(sync_after)
         )
+        routing_mode = str(self.config.get("routing_mode") or DEFAULT_ROUTING_MODE)
 
         sync_before_result: Optional[Dict[str, Any]] = None
         sync_after_result: Optional[Dict[str, Any]] = None
@@ -2012,15 +2252,25 @@ class MailWatcher:
                 sync_errors.append(f"sync_before: {exc}")
                 self._log(f"[watch] sync_before warning: {exc}")
 
+        if routing_mode == "router" and not dry_run:
+            if self.router.router_dir.exists():
+                self.router.expire_stale_offers()
+
         candidates = self._collect_candidates()
         results: List[Dict[str, Any]] = []
+
+        dispatch_fn = (
+            self._execute_routed_candidate
+            if routing_mode == "router"
+            else self._execute_candidate
+        )
 
         if candidates:
             if dry_run:
                 dry_run_offsets: Dict[str, int] = {}
                 for cand in candidates:
                     results.append(
-                        self._execute_candidate(
+                        dispatch_fn(
                             cand,
                             dry_run=True,
                             dry_run_hop_offsets=dry_run_offsets,
@@ -2045,7 +2295,7 @@ class MailWatcher:
                     for item in items:
                         if self._stop_event.is_set():
                             break
-                        out.append(self._execute_candidate(item, dry_run=False))
+                        out.append(dispatch_fn(item, dry_run=False))
                     return out
 
                 if max_workers == 1:
@@ -2061,13 +2311,21 @@ class MailWatcher:
 
                 results.sort(key=lambda r: (str(r.get("msg_id") or ""), str(r.get("agent") or "")))
 
+        non_dispatch_statuses = {
+            "skipped",
+            "skipped_already_dispatched",
+            "routed_offer",
+            "would_route_offer",
+            "delegated_to_monitor",
+            "offer_pending",
+            "already_accepted",
+            "already_spawned",
+            "waiting_for_session",
+        }
         if (
             do_sync_after
             and not dry_run
-            and any(
-                r.get("status") not in ("skipped", "skipped_already_dispatched")
-                for r in results
-            )
+            and any(r.get("status") not in non_dispatch_statuses for r in results)
         ):
             try:
                 sync_after_result = sync_store(
@@ -2470,9 +2728,25 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
                     f"{len(res['dispatches'])} action(s) (agents: {', '.join(res['watched_agents']) or '-'})"
                 )
                 for item in res["dispatches"]:
+                    session_tag = (
+                        f" session={item['target_session']}"
+                        if item.get("target_session")
+                        else ""
+                    )
+                    offer_tag = (
+                        f" offer={_short_id(item['offer_id'])}"
+                        if item.get("offer_id")
+                        else ""
+                    )
+                    level_tag = (
+                        f" level={item['route_level']}"
+                        if item.get("route_level")
+                        else ""
+                    )
                     print(
                         f"  - {_short_id(item.get('msg_id', ''))} -> {item.get('agent')} "
-                        f"[{item.get('status')}] ws={item.get('workspace') or '-'}"
+                        f"[{item.get('status')}]{session_tag}{level_tag}{offer_tag} "
+                        f"ws={item.get('workspace') or '-'}"
                     )
                     if item.get("reason"):
                         print(f"      reason: {item['reason']}")

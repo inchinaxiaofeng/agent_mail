@@ -87,7 +87,7 @@
 `.gitignore` 默认固定排除 `tmp/`、`*.tmp` 与 `*.local.json` 三类路径，用于严格隔离单机运行态数据与跨机共享数据：
 
 - `*.local.json`（如 `watch.local.json`）：仅针对当前机器路径、本机可执行文件与调度策略的本地配置，不应提交或分发到其他机器。
-- `tmp/`（如原子写入临时文件以及 `tmp/watch/state.json`、`tmp/watch/logs/`）：单机暂存、派发幂等状态、会话缓存与子进程日志，执行 `amail sync` 时自动忽略。
+- `tmp/`（如原子写入临时文件、`tmp/watch/state.json`、`tmp/watch/logs/` 以及 Session Router 本机状态 `tmp/router/`）：单机暂存、派发幂等状态、会话缓存、本机会话注册/Offer/路由记录（`tmp/router/{sessions,offers,routes}/*.json` 与 `tmp/router/router.lock`）及子进程日志，执行 `amail sync` 时自动忽略。
 
 ---
 
@@ -187,6 +187,7 @@ Frontmatter 字段：
 | `commit` | `string` | 否 | `""` | Git Commit SHA |
 | `touched_files` | `string[]` | 否 | `[]` | 涉及的文件路径列表 |
 | `refs` | `string[]` | 否 | `[]` | 外部链接、PR/Issue 编号或参考标识 |
+| `target_session` | `string \| null` | 否 | 省略 | 可选目标会话 ID，供本机 Session Router 进行 L1 显式路由；未设置时不写入 Frontmatter |
 
 ### 6.2 消息类型（`type` Taxonomy）
 
@@ -219,20 +220,29 @@ Frontmatter 字段：
 
 `to` 与 `cc` 字段支持三种寻址方式，可混合使用：
 
-1. **点对点直达**：`<agent_id>`（如 `cc`、`codex`、`agy`）
+1. **点对点直达**：`<agent_id>`（如 `cc`、`codex`、`agy`），也可附加可选会话后缀 `<agent_id>#<session_id>`（如 `agy#ppa`）以同时指定本机 Session Router 的 L1 目标会话。
 2. **全局广播**：`all` 或 `*`（所有 Agent 均可收到）
 3. **计划组播**：`@plan:<plan_id>`（自动匹配该计划**有效 `participants`** 中的所有 Agent，含后续通过 `plan update --add-participants` 加入的成员）
 
 ### 收件箱归属规则
 
-对查询者 `A` 与任意消息 `M`（令 `recipients = set(M.to) ∪ set(M.cc)`）：
+对查询者 `A` 与任意消息 `M`（令 `recipients = set(M.to) ∪ set(M.cc)`，地址 `<agent>#<session>` 在收件箱匹配时按基础 `<agent>` 解析，同时原文保留在 `to` / `cc` 中供 Session Router 提取 `<session>`）：
 - 若 `M.from == A`：
-  - 仅当 `A ∈ M.to`（发给自己的备忘）或显式指定 `include_sent=true` 时出现在收件箱中；
-  - 若 `A ∉ M.to`，其状态视为已读（避免自己发给 `all` 或 `@plan:<id>` 的消息污染自己的未读列表）。
+  - 仅当 `M.to` 中包含基础标识为 `A` 的地址（发给自己的备忘）或显式指定 `include_sent=true` 时出现在收件箱中；
+  - 若 `M.to` 中不含 `A`，其状态视为已读（避免自己发给 `all` 或 `@plan:<id>` 的消息污染自己的未读列表）。
 - 若 `M.from != A`：
-  - 当满足 `A ∈ recipients`、或 `{"all", "*"} ∩ recipients ≠ ∅`、或存在 `@plan:<pid> ∈ recipients` 且 `A ∈ effective_participants(pid)` 时，消息投递至 `A` 的收件箱。
+  - 当满足 `recipients` 包含基础标识为 `A` 的地址、或 `{"all", "*"} ∩ recipients ≠ ∅`、或存在 `@plan:<pid> ∈ recipients` 且 `A ∈ effective_participants(pid)` 时，消息投递至 `A` 的收件箱。
 - 若 `M.id ∈ archived_ids(A)` 且未指定 `include_archived=true`，则隐藏。
 - 若指定 `unread_only=true` 且 `M.id ∈ effective_read(A)`，则过滤。
+
+### 7.1 本机 Session Router 状态（`tmp/router/`）
+
+当单机同时运行多个同名 Agent 会话时，本机路由与两阶段 Offer 协商状态保存在 `tmp/router/` 下（被 `.gitignore` 排除，不跨机同步）：
+
+- `tmp/router/sessions/<session_id>.json`：本机会话注册档案（`agent`、`role`、`workspace`、`owned_threads`、`owned_plans`、`keywords`、`wake_mode`、`resume_id`、`state`、`last_heartbeat`、`ttl_seconds`）。
+- `tmp/router/offers/<offer_id>.json`：派发给目标会话的接管 Offer（`status`: `pending` \| `accepted` \| `declined` \| `transferred` \| `expired`，带 `expires_at` TTL 与消息摘要）。
+- `tmp/router/routes/<msg_id>__<agent>.json`：单条消息在本机的路由进度（`attempted_sessions`、`active_offer_id`、`accepted_by`、`spawned_fallback`），保证拒绝或超时后不重复推送给同一会话。
+- `tmp/router/router.lock`：基于 `fcntl.flock` 的跨进程互斥锁，保证 `watch`、`session wait`、CLI 与 MCP 并发访问一致。
 
 ---
 
@@ -340,5 +350,5 @@ Frontmatter 字段：
 
 - **CLI 入口**：`bin/amail`（支持全局 `--home`、`--node`、`--json` 参数）
 - **MCP 入口**：`/usr/bin/python3 <repo>/bin/amail-mcp`（stdio 传输）
-  - **16 个 MCP Tools**：`mail_init`、`mail_register`、`mail_peers`、`mail_plan_create`、`mail_plan_list`、`mail_plan_show`、`mail_plan_update`、`mail_send`、`mail_inbox`、`mail_read`、`mail_thread`、`mail_ack`、`mail_claim_acquire`、`mail_claim_list`、`mail_claim_release`、`mail_sync`
+  - **22 个 MCP Tools**：`mail_init`、`mail_register`、`mail_peers`、`mail_plan_create`、`mail_plan_list`、`mail_plan_show`、`mail_plan_update`、`mail_send`、`mail_inbox`、`mail_read`、`mail_thread`、`mail_ack`、`mail_claim_acquire`、`mail_claim_list`、`mail_claim_release`、`mail_sync`、`mail_session_register`、`mail_session_list`、`mail_session_offers`、`mail_session_accept`、`mail_session_decline`、`mail_session_transfer`
   - **5 个 MCP Resources**：`agent-mail://peers`、`agent-mail://plans`、`agent-mail://claims`、`agent-mail://plan/{plan_id}`、`agent-mail://message/{msg_id}`

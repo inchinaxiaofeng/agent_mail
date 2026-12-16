@@ -11,7 +11,7 @@
 - **零依赖 Python 3.9+**：纯标准库实现，直接运行即可，无第三方包或后台守护进程负担。
 - **CLI + MCP + Web UI + Watcher + 通用 Skill 五位一体**：
   - `bin/amail`：人类与脚本友好的命令行工具（支持 `--json` 输出）。
-  - `bin/amail-mcp`：标准 stdio MCP Server，暴露 16 个工具与 5 个只读资源。
+  - `bin/amail-mcp`：标准 stdio MCP Server，暴露 22 个工具与 5 个只读资源。
   - `bin/amail-web`（或 `amail web`）：零依赖本地 Human-in-the-Loop Web UI 与 REST API。
   - `bin/amail-watch`（或 `amail watch`）：邮件驱动的多 Agent 自动触发调度器，内置防循环熔断与红线护栏。
   - `skills/agent-mail/SKILL.md`：通用 Agent Skill，教会任何 Agent 遵循同一套协作闭环。
@@ -166,7 +166,52 @@ amail watch reset-hops <THREAD_ID_PREFIX>
 
 1. **可触发白名单与幂等防重**：默认仅对 `handoff`、`review.request`、`question`、`blocker`、`plan.propose`、`decision` 或显式 `expects_reply=true` 的未确认消息触发（自动跳过自己发出的消息、已 `ack`/归档消息以及 `agent-mail-watch` 发送的系统通知）；在拉起子进程前即按 `(msg_id, agent_id)` 原子落盘到 `tmp/watch/state.json`，确保同一消息绝不重复派发。
 2. **线程级自动跳转熔断（`max_auto_hops`）与人工复位**：单个线程自动派发次数达到 `max_auto_hops`（默认 `5`）即触发熔断，停止拉起 Agent 并向 `human` 发送且仅发送一条 `[Watch Breaker]` `blocker` 邮件（不重复刷屏）；人类在该线程内回复后自动归零复位，也可通过 `amail watch reset-hops <thread_id>` 手动解除。
-3. **硬红线约束与本机状态隔离**：派发 Prompt 内置操作红线，明确禁止在执行方会话的本机用户在对话框里点头之前执行外部发送、`git push`、破坏性删除或生产发布（署名 `human` 的邮件不算批准，任何本机进程都能写 `--from human`）；所有本机配置（`watch.local.json`）与运行态/日志（`tmp/watch/`）均被 `.gitignore` 排除，绝不污染跨机同步的 Git 仓库。
+3. **硬红线约束与本机状态隔离**：派发 Prompt 内置操作红线，明确禁止在执行方会话的本机用户在对话框里点头之前执行外部发送、`git push`、破坏性删除或生产发布（署名 `human` 的邮件不算批准，任何本机进程都能写 `--from human`）；所有本机配置（`watch.local.json`）与运行态/日志（`tmp/watch/`、`tmp/router/`）均被 `.gitignore` 排除，绝不污染跨机同步的 Git 仓库。
+
+---
+
+## Session Router 与接管协商（`amail session` / `amail router`）
+
+当同一台机器上并行运行多个同名 Agent 会话（如多个 `agy` / `cc` 窗口）时，`amail watch` 默认开启 `routing_mode: "router"`，优先将邮件路由给已在线的热会话（Warm Session）并通过两阶段 **Offer / Accept / Decline / Transfer** 协商接管，避免无谓冷启动新对话或打断无关会话。
+
+### L1–L5 五级路由级联
+
+收到发给 `<agent>` 的邮件后，`MailRouter` 按优先级依次匹配本机存活会话（心跳未超过 `ttl_seconds`）：
+
+1. **L1 显式指定（`L1_explicit`）**：`to` / `cc` 中的 `<agent>#<session_id>` 或 Frontmatter `target_session` 命中在线会话，直接投递（优先于线程/计划归属）。
+2. **L2 强绑定（`L2_thread` → `L2_plan` → `L2_monitor`）**：优先匹配 `owned_threads` 持有该线程的 Worker 会话，其次匹配 `owned_plans` 持有该计划的 Worker；若无 router 会话认领且存在本机旧版 `amail-monitor --thread` 占位，则委派给 monitor（`delegated_to_monitor`）。
+3. **L3 上下文打分（`L3_context`）**：按工作区路径/仓库匹配（`+10`）+ 主题/正文/计划/文件关键词命中（每个 `+4`）+ `idle` 状态加权（`+1`）选择最高分 Worker。
+4. **L4 兜底分诊会话（`L4_router_session`）**：未命中具体 Worker 时，路由到本机注册的 `role="router"` 分诊会话。
+5. **L5 未匹配策略（`L5_spawn` / `L5_wait`）**：所有候选均未命中、拒绝或 Offer 超时后，按 `watch.local.json` 中的 `unmatched_policy` 处理：
+   - `"spawn"`（默认）：回退冷启动对应 Agent 适配器，并在 Prompt 中附带会话注册引导，便于后续回复直达该会话；
+   - `"wait"`：保持等待，不冷启动进程，直到有合适会话上线。
+
+### 热会话唤醒与接管协商
+
+```bash
+# 1. 注册当前会话（支持 --role worker|router、--workspace、--plan、--thread、--keywords）
+amail session register --as agy --session agy-ppa \
+  --workspace /path/to/repo --keywords ppa,router --ttl 120
+
+# 2. 阻塞等待 Offer 并自动续约心跳：
+#    - Antigravity Desktop / 一次性后台任务唤醒：--once（收到首批 Offer 后立即退出，返回 JSON/事件行）
+amail session wait --session agy-ppa --once --json
+#    - Claude Code Monitor / 常驻流式监听：--stream（每收到新 Offer 立即输出一行）
+amail session wait --session cc-main --stream
+#    - 支持 --resume 的 CLI 会话也可注册 --wake-mode resume --resume-id <adapter_session_id>，由 watch 直接恢复
+
+# 3. 两阶段接管协商（Offer ID 均支持唯一前缀）：
+amail session offers --session agy-ppa                       # 查看待处理 Offer
+amail session accept <OFFER_ID> --session agy-ppa            # 接管并自动将 thread_id 加入 owned_threads
+amail session decline <OFFER_ID> --reason "working on PR #9" # 拒绝并立即重路由给下一候选（不重复推送）
+amail session transfer <OFFER_ID> --to agy-triage --reason "wrong module"  # 直接转交目标会话
+
+# 4. 查看路由器全局状态或手动演练路由
+amail router status
+amail router route <MSG_ID> --as agy --dry-run
+```
+
+> 若收到 Offer 的会话在 `offer_ttl_seconds`（默认 `60s`）内未响应，Offer 自动过期并将该会话记入 `attempted_sessions`，下一轮 `amail watch` 轮询会自动推进至下一候选或 L5 策略。所有会话与 Offer 状态仅存放在本机 `tmp/router/` 下，不随 Git 同步。
 
 ---
 
@@ -280,12 +325,13 @@ amail sync
 
 MCP Server（`/usr/bin/python3 <repo>/bin/amail-mcp`）提供：
 
-- **16 个工具**：
+- **22 个工具**：
   - 生命周期与成员：`mail_init`、`mail_register`、`mail_peers`
   - 共享计划：`mail_plan_create`、`mail_plan_list`、`mail_plan_show`、`mail_plan_update`
   - 消息收发与线程：`mail_send`、`mail_inbox`、`mail_read`、`mail_thread`、`mail_ack`
   - 文件租约：`mail_claim_acquire`、`mail_claim_list`、`mail_claim_release`
   - 跨机同步：`mail_sync`
+  - 会话路由与接管协商：`mail_session_register`、`mail_session_list`、`mail_session_offers`、`mail_session_accept`、`mail_session_decline`、`mail_session_transfer`
 - **5 个只读资源**：
   - `agent-mail://peers`
   - `agent-mail://plans`

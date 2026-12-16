@@ -16,9 +16,11 @@ from .models import (
     PlanUpdate,
     parse_duration_seconds,
     parse_iso,
+    parse_recipient_address,
     utc_now,
     utc_now_iso,
 )
+from .router import MailRouter
 from .store import (
     AgentMailError,
     AmbiguousIDError,
@@ -47,6 +49,7 @@ __all__ = [
     "ClaimConflictError",
     "SyncError",
     "MailStore",
+    "MailRouter",
     "resolve_home",
     "paths_overlap",
     "init_git_sync",
@@ -60,6 +63,7 @@ __all__ = [
     "utc_now_iso",
     "parse_iso",
     "parse_duration_seconds",
+    "parse_recipient_address",
     "Message",
     "Plan",
     "PlanUpdate",
