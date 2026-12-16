@@ -155,7 +155,8 @@ def _sync_lock(home: Path) -> Iterator[None]:
     """Serialize syncs of one store across processes on this machine.
 
     Several monitors and agents sync the same store; two git rebases at once
-    fail with errors like "Cannot rebase onto multiple branches".
+    fail with errors like "Cannot rebase onto multiple branches". Writers such
+    as acks are not locked; the pull uses --autostash for those.
     """
     if fcntl is None:
         yield
@@ -249,7 +250,7 @@ def _sync_store_locked(
             if _has_head_commit(resolved_home):
                 pull_proc = _run_git(
                     resolved_home,
-                    ["pull", "--rebase", remote, target_branch],
+                    ["pull", "--rebase", "--autostash", remote, target_branch],
                     check=False,
                 )
                 if pull_proc.returncode != 0:

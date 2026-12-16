@@ -60,5 +60,45 @@ class TestConcurrentSync(unittest.TestCase):
             self.assertEqual(status.stdout.strip(), "")
 
 
+class TestWriteDuringSync(unittest.TestCase):
+    """An ack landing between sync's commit and its pull must not break the pull."""
+
+    def test_cursor_change_between_commit_and_pull_is_kept(self) -> None:
+        from unittest import mock
+
+        from agent_mail import sync as sync_mod
+        from agent_mail.store import MailStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote.git"
+            home = root / "mail"
+            other = root / "other"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True, env=_env())
+            _amail(home, "init", "--git", "--remote", str(remote), "--branch", "main")
+            _amail(home, "register", "--agent", "cc")
+            sent = MailStore(home).send_message(from_agent="agy", to=["cc"], subject="s", body="b")
+            MailStore(home).mark_messages("cc", [sent["id"]], read=True)
+            self.assertEqual(_amail(home, "sync").returncode, 0)
+            # Another machine pushes, so the next pull has something to rebase onto.
+            _amail(other, "init", "--git", "--remote", str(remote), "--branch", "main")
+            _amail(other, "send", "--from", "agy", "--to", "cc", "--subject", "x", "--body", "b")
+            self.assertEqual(_amail(other, "sync").returncode, 0)
+
+            real_run_git = sync_mod._run_git
+
+            def run_git(git_home, args, check=True):
+                if args[:1] == ["pull"]:
+                    MailStore(home).mark_messages("cc", [sent["id"]], ack=True)
+                return real_run_git(git_home, args, check=check)
+
+            with mock.patch.object(sync_mod, "_run_git", side_effect=run_git):
+                sync_mod.sync_store(home=home, pull_only=True)
+
+            inbox = MailStore(home).list_inbox("cc", limit=0)
+            acked = {m["id"]: m["is_acked"] for m in inbox}
+            self.assertTrue(acked[sent["id"]])
+
+
 if __name__ == "__main__":
     unittest.main()
