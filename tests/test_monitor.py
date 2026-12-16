@@ -92,5 +92,29 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual([m["id"] for m in batch], [reply["id"]])
 
 
+class TestPuller(unittest.TestCase):
+    def test_reports_once_after_three_failures_in_a_row(self) -> None:
+        from pathlib import Path
+
+        from agent_mail.monitor import Puller
+
+        results = iter([OSError("x"), None, OSError("a"), OSError("b"),
+                        OSError("c"), OSError("d"), None, OSError("e")])
+
+        def fake_sync(home, pull_only):
+            r = next(results)
+            if r is not None:
+                raise r
+
+        puller = Puller(Path("."), sync=fake_sync)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+            for _ in range(8):
+                puller.pull()
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("3 times in a row", lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()

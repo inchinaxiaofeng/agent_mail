@@ -128,6 +128,38 @@ def new_messages(
     return batch
 
 
+SYNC_FAILURES_BEFORE_REPORT = 3
+
+
+class Puller:
+    """Pull the remote, reporting failure only once it persists.
+
+    Every output line wakes the session (Monitors usually run with 2>&1), and a
+    flaky network drops single pulls often. So one line is printed when pulls
+    have failed SYNC_FAILURES_BEFORE_REPORT times in a row, and nothing more
+    until a pull succeeds again. Local mail is watched either way.
+    """
+
+    def __init__(self, home: Path, sync=None) -> None:
+        self.home = home
+        self.sync = sync or sync_store
+        self.failures = 0
+
+    def pull(self) -> None:
+        try:
+            self.sync(home=self.home, pull_only=True)
+        except Exception as exc:
+            self.failures += 1
+            if self.failures == SYNC_FAILURES_BEFORE_REPORT:
+                print(
+                    f"amail-monitor: sync failed {self.failures} times in a row"
+                    f" (local mail still watched): {exc}",
+                    file=sys.stderr, flush=True,
+                )
+            return
+        self.failures = 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="amail-monitor",
@@ -150,11 +182,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     store = MailStore(home=args.home)
 
-    def pull() -> None:
-        try:
-            sync_store(home=store.home, pull_only=True)
-        except Exception as exc:  # network down etc.: keep watching local mail
-            print(f"amail-monitor: sync failed: {exc}", file=sys.stderr, flush=True)
+    puller = Puller(store.home)
+    pull = puller.pull
 
     last_sync = 0.0
     if args.sync_every > 0:
