@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 
-from agent_mail.monitor import format_event, new_messages
+from agent_mail.monitor import (
+    OWNER_STALE_SECONDS,
+    format_event,
+    mark_owned,
+    new_messages,
+    owned_threads,
+    resolve_threads,
+)
 from agent_mail.store import MailStore
 
 
@@ -39,6 +47,24 @@ class TestMonitor(unittest.TestCase):
         self.store.mark_messages("cc", [a["id"]], read=True)
         batch = new_messages(self.store, "cc", [], None, set())
         self.assertEqual([m["id"] for m in batch], [b["id"]])
+
+
+    def test_inbox_mode_skips_live_owned_threads_until_stale(self) -> None:
+        mine = self.send(from_agent="cc", to=["agy"], subject="handoff", body="b")
+        thread = resolve_threads(self.store, "cc", [mine["thread_id"][:12]])
+        self.assertEqual(thread, [mine["thread_id"]])
+        mark_owned(self.store, "cc", thread)
+
+        reply = self.send(from_agent="agy", to=["cc"], subject="Re", body="r", reply_to=mine["id"])
+        outside = self.send(from_agent="human", to=["cc"], subject="new", body="b")
+        seen: set = set()
+
+        batch = new_messages(self.store, "cc", [], None, seen, owned_threads(self.store, "cc"))
+        self.assertEqual([m["id"] for m in batch], [outside["id"]])
+
+        later = time.time() + OWNER_STALE_SECONDS + 1
+        batch = new_messages(self.store, "cc", [], None, seen, owned_threads(self.store, "cc", now=later))
+        self.assertEqual([m["id"] for m in batch], [reply["id"]])
 
 
 if __name__ == "__main__":

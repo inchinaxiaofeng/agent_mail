@@ -76,6 +76,8 @@ Use `mail_send` for handoffs, review requests, blockers, questions, and architec
 
 Several sessions can all be `cc`. Filtering by thread sends each reply only to the session that started that thread.
 
+Mail that no session is waiting for (a new thread from `human` or a peer) goes to one inbox session per agent, which runs `amail-monitor --as cc 2>&1` (no `--thread`). That mode skips threads a live `--thread` monitor holds on this machine; once that monitor stops for about 2 minutes, the thread's new mail falls back to the inbox session. On this machine the inbox session is a cheap model that only routes: it forwards each message to the session that should handle it and keeps the thread-to-session map in `~/.agent_mail/tmp/router/routes.tsv`. When a message is forwarded to you, read it with `amail read <id> --as cc`, handle it, and ack it.
+
 When plan milestones change, status transitions (`active` → `paused` → `done` → `archived`), or new agents join, append a conflict-free update with `mail_plan_update`.
 
 ### Phase 4 — After Processing / Session End (Ack, Release & Sync)
