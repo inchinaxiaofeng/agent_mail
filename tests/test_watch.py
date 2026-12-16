@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -7,8 +8,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
@@ -18,10 +21,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from agent_mail.store import MailStore, ValidationError
 from agent_mail.watch import (
+    AGY_DESKTOP_SKIP_REASON,
+    AGY_DESKTOP_UNAVAILABLE_NOTE,
     MailWatcher,
     WATCH_AGENT_ID,
     build_adapter_command,
     default_watch_config,
+    doctor_report,
     extract_session_id,
     save_watch_config,
 )
@@ -31,7 +37,9 @@ def _clean_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("AGENT_MAIL_") and not k.startswith("AMAIL_")
+        if not k.startswith("AGENT_MAIL_")
+        and not k.startswith("AMAIL_")
+        and not k.startswith("ANTIGRAVITY_")
     }
     env["GIT_TERMINAL_PROMPT"] = "0"
     if extra:
@@ -1197,6 +1205,459 @@ class TestWatchCLIAndGitSync(unittest.TestCase):
         # Working tree should be completely clean despite watch.local.json and tmp/watch/*
         porcelain = self._git_output(self.home, ["status", "--porcelain"])
         self.assertEqual(porcelain, "")
+
+
+class _MockAgyDesktopServer:
+    """Stdlib ThreadingHTTPServer mimicking Antigravity Desktop ConversationService."""
+
+    def __init__(
+        self,
+        expected_csrf: str,
+        conversation_id: str = "conv-mock-123",
+        status_code: int = 200,
+    ) -> None:
+        self.expected_csrf = expected_csrf
+        self.conversation_id = conversation_id
+        self.status_code = status_code
+        self.requests: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+                try:
+                    parsed_body = json.loads(raw_body) if raw_body.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_body = {"_raw": raw_body}
+
+                record = {
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": parsed_body,
+                }
+                with parent._lock:
+                    parent.requests.append(record)
+
+                if self.path != "/product.v1.ConversationService/CreateConversation":
+                    self._send_json(404, {"error": "not found"})
+                    return
+                if self.headers.get("Connect-Protocol-Version") != "1":
+                    self._send_json(400, {"error": "missing Connect-Protocol-Version"})
+                    return
+                if self.headers.get("x-antigravity-csrf-token") != parent.expected_csrf:
+                    self._send_json(403, {"error": "invalid csrf token"})
+                    return
+
+                if parent.status_code != 200:
+                    self._send_json(parent.status_code, {"error": "mock failure"})
+                    return
+
+                self._send_json(
+                    200,
+                    {
+                        "conversation": {
+                            "id": parent.conversation_id,
+                            "state": {"runState": "RUN_STATE_RUNNING"},
+                        }
+                    },
+                )
+
+            def _send_json(self, code: int, data: Dict[str, Any]) -> None:
+                encoded = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.address = f"127.0.0.1:{self._server.server_port}"
+        self.url = f"http://{self.address}/product.v1.ConversationService/CreateConversation"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+class TestWatchAgyDesktop(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmpdir.name)
+        self.home = self.root / "mail_store"
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.store = MailStore(home=self.home, node="test-node")
+        self.store.init()
+        self.secret_csrf = "csrf-secret-token-never-log-9f8e7d6c"
+        self.mock_server = _MockAgyDesktopServer(
+            expected_csrf=self.secret_csrf,
+            conversation_id="conv-mock-123",
+        )
+
+    def tearDown(self) -> None:
+        self.mock_server.close()
+        self._tmpdir.cleanup()
+
+    def test_agy_desktop_dry_run_dispatch_idempotency_and_no_secret_leak(self) -> None:
+        self.store.create_plan(
+            title="Desktop Integration Plan",
+            created_by="human",
+            plan_id="desktop-plan",
+            participants=["human", "agy"],
+            body="Coordinate via Antigravity Desktop",
+        )
+        msg = self.store.send_message(
+            from_agent="cc",
+            to=["agy"],
+            msg_type="review.request",
+            plan_id="desktop-plan",
+            subject="Review Desktop Adapter",
+            body="Please review the agy-desktop adapter changes.",
+        )
+
+        cfg = default_watch_config(
+            agents=["agy"],
+            workspace=str(self.ws),
+            agy_adapter="agy-desktop",
+        )
+        cfg["agents"]["agy"]["project_id"] = "proj-desktop-77"
+        cfg["agents"]["agy"]["model"] = "pro"
+        cfg["agents"]["agy"]["tags"] = ["agent-mail", "priority-review"]
+        cfg["agents"]["agy"]["title_prefix"] = "[Mail]"
+
+        env_override = _clean_env(
+            {
+                "ANTIGRAVITY_LS_ADDRESS": self.mock_server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf,
+            }
+        )
+        with mock.patch.dict(os.environ, env_override, clear=True):
+            watcher = MailWatcher(home=self.home, node="test-node", config=cfg, quiet=True)
+
+            # 1. Dry run: returns command preview without HTTP call or secret leakage
+            dry = watcher.poll_once(dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["eligible_count"], 1)
+            self.assertEqual(len(self.mock_server.requests), 0)
+            self.assertFalse(watcher.state_path.exists())
+            self.assertNotIn(self.secret_csrf, json.dumps(dry))
+
+            dry_item = dry["dispatches"][0]
+            self.assertEqual(dry_item["status"], "dry_run")
+            self.assertEqual(dry_item["adapter"], "agy-desktop")
+            self.assertEqual(
+                dry_item["command"][:4],
+                [
+                    "POST",
+                    self.mock_server.url,
+                    "title=[Mail] Review Desktop Adapter",
+                    "tags=agent-mail,priority-review,desktop-plan",
+                ],
+            )
+
+            # 2. Real dispatch: sends Connect HTTP+JSON POST, captures session_id, writes redacted log
+            live = watcher.poll_once(dry_run=False)
+            self.assertEqual(live["eligible_count"], 1)
+            self.assertEqual(len(self.mock_server.requests), 1)
+
+            rec = live["dispatches"][0]
+            self.assertEqual(rec["status"], "succeeded")
+            self.assertEqual(rec["http_status"], 200)
+            self.assertEqual(rec["exit_code"], 0)
+            self.assertEqual(rec["session_id"], "conv-mock-123")
+
+            req = self.mock_server.requests[0]
+            self.assertEqual(req["path"], "/product.v1.ConversationService/CreateConversation")
+            self.assertEqual(req["headers"].get("content-type"), "application/json")
+            self.assertEqual(req["headers"].get("connect-protocol-version"), "1")
+            self.assertEqual(req["headers"].get("x-antigravity-csrf-token"), self.secret_csrf)
+            self.assertEqual(req["body"]["title"], "[Mail] Review Desktop Adapter")
+            self.assertEqual(req["body"]["projectId"], "proj-desktop-77")
+            self.assertEqual(req["body"]["model"], "pro")
+            self.assertEqual(req["body"]["tags"], ["agent-mail", "priority-review", "desktop-plan"])
+            self.assertIsInstance(req["body"]["prompt"], list)
+            self.assertEqual(len(req["body"]["prompt"]), 1)
+            self.assertIn(msg["id"], req["body"]["prompt"][0]["text"])
+            self.assertIn("Please review the agy-desktop adapter changes.", req["body"]["prompt"][0]["text"])
+
+            # Verify CSRF token is NEVER in state.json or log file
+            state_text = watcher.state_path.read_text(encoding="utf-8")
+            self.assertIn("conv-mock-123", state_text)
+            self.assertNotIn(self.secret_csrf, state_text)
+
+            log_path = Path(rec["log_file"])
+            self.assertTrue(log_path.exists())
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("x-antigravity-csrf-token: <redacted>", log_text)
+            self.assertIn("http_status:200", log_text)
+            self.assertIn("session_id: conv-mock-123", log_text)
+            self.assertIn("RUN_STATE_RUNNING", log_text)
+            self.assertNotIn(self.secret_csrf, log_text)
+
+            # 3. Idempotency: second poll must not re-dispatch
+            again = watcher.poll_once(dry_run=False)
+            self.assertEqual(again["eligible_count"], 0)
+            self.assertEqual(again["dispatches"], [])
+            self.assertEqual(len(self.mock_server.requests), 1)
+
+    def test_agy_desktop_omits_optional_model_and_accepts_http_scheme(self) -> None:
+        self.store.send_message(
+            from_agent="human",
+            to=["agy"],
+            msg_type="handoff",
+            subject="Scheme and default model test",
+            body="Use default Desktop model.",
+        )
+        cfg = default_watch_config(
+            agents=["agy"],
+            workspace=str(self.ws),
+            agy_adapter="agy-desktop",
+        )
+        # Pass http:// prefixed address via agent_cfg['env'] and ANTIGRAVITY_PROJECT_ID via os.environ
+        cfg["agents"]["agy"]["env"] = {
+            "ANTIGRAVITY_LS_ADDRESS": f"http://{self.mock_server.address}/",
+            "ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf,
+        }
+        env_override = _clean_env({"ANTIGRAVITY_PROJECT_ID": "env-proj-99"})
+        with mock.patch.dict(os.environ, env_override, clear=True):
+            watcher = MailWatcher(home=self.home, node="test-node", config=cfg, quiet=True)
+            res = watcher.poll_once()
+
+        self.assertEqual(res["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(res["dispatches"][0]["session_id"], "conv-mock-123")
+        req_body = self.mock_server.requests[0]["body"]
+        self.assertEqual(req_body["projectId"], "env-proj-99")
+        self.assertNotIn("model", req_body)
+        self.assertEqual(req_body["tags"], ["agent-mail"])
+
+    def test_agy_desktop_doctor_report_available_and_unavailable(self) -> None:
+        cfg = default_watch_config(
+            agents=["agy"],
+            workspace=str(self.ws),
+            agy_adapter="agy-desktop",
+        )
+        cfg_path = save_watch_config(cfg, home=self.home)
+
+        # Unavailable when env vars are absent
+        with mock.patch.dict(os.environ, _clean_env(), clear=True):
+            rep_missing = doctor_report(home=self.home, config_path=cfg_path)
+        self.assertFalse(rep_missing["ok"])
+        agy_missing = rep_missing["agents"]["agy"]
+        self.assertEqual(agy_missing["adapter"], "agy-desktop")
+        self.assertFalse(agy_missing["available"])
+        self.assertEqual(agy_missing["binary"], "")
+        self.assertEqual(agy_missing["note"], AGY_DESKTOP_UNAVAILABLE_NOTE)
+
+        # Available when both ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_TOKEN are set
+        env_present = _clean_env(
+            {
+                "ANTIGRAVITY_LS_ADDRESS": self.mock_server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf,
+            }
+        )
+        with mock.patch.dict(os.environ, env_present, clear=True):
+            rep_ready = doctor_report(home=self.home, config_path=cfg_path)
+        self.assertTrue(rep_ready["ok"])
+        agy_ready = rep_ready["agents"]["agy"]
+        self.assertTrue(agy_ready["available"])
+        self.assertEqual(agy_ready["binary"], self.mock_server.url)
+        self.assertEqual(agy_ready["note"], "")
+        self.assertNotIn(self.secret_csrf, json.dumps(rep_ready))
+
+    def test_agy_desktop_skip_when_unavailable_does_not_mark_dispatched(self) -> None:
+        msg = self.store.send_message(
+            from_agent="cc",
+            to=["agy"],
+            msg_type="handoff",
+            subject="Desktop-only task",
+            body="Handle inside Antigravity Desktop.",
+        )
+        cfg = default_watch_config(
+            agents=["agy"],
+            workspace=str(self.ws),
+            agy_adapter="agy-desktop",
+        )
+
+        # External terminal watcher: ANTIGRAVITY_LS_ADDRESS absent -> skip without poisoning state.json
+        with mock.patch.dict(os.environ, _clean_env(), clear=True):
+            ext_watcher = MailWatcher(home=self.home, node="test-node", config=cfg, quiet=True)
+            ext_res = ext_watcher.poll_once()
+
+        self.assertEqual(ext_res["eligible_count"], 1)
+        self.assertEqual(len(ext_res["dispatches"]), 1)
+        self.assertEqual(ext_res["dispatches"][0]["status"], "skipped")
+        self.assertEqual(ext_res["dispatches"][0]["reason"], AGY_DESKTOP_SKIP_REASON)
+        self.assertEqual(len(self.mock_server.requests), 0)
+        # Must NOT record message in state.json or increment hops
+        self.assertFalse(ext_watcher.state_path.exists())
+
+        # Desktop-hosted watcher: env present -> picks up and dispatches the exact same message!
+        desktop_env = _clean_env(
+            {
+                "ANTIGRAVITY_LS_ADDRESS": self.mock_server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf,
+            }
+        )
+        with mock.patch.dict(os.environ, desktop_env, clear=True):
+            desktop_watcher = MailWatcher(home=self.home, node="test-node", config=cfg, quiet=True)
+            desktop_res = desktop_watcher.poll_once()
+
+        self.assertEqual(desktop_res["eligible_count"], 1)
+        self.assertEqual(desktop_res["dispatches"][0]["msg_id"], msg["id"])
+        self.assertEqual(desktop_res["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(desktop_res["dispatches"][0]["session_id"], "conv-mock-123")
+        self.assertEqual(len(self.mock_server.requests), 1)
+
+    def test_watch_init_agy_adapter_autodetect_override_and_no_secret_persist(self) -> None:
+        def run_init(extra_args: List[str], env: Dict[str, str]) -> Dict[str, Any]:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(AMAIL_BIN),
+                    "--home",
+                    str(self.home),
+                    "--node",
+                    "test-node",
+                    "--json",
+                    "watch",
+                    "init",
+                    "--agents",
+                    "agy,cc",
+                    "--workspace",
+                    str(self.ws),
+                    *extra_args,
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            return json.loads(proc.stdout)
+
+        # 1. With Desktop env -> auto-selects agy-desktop, NEVER persists CSRF token
+        desktop_env = _clean_env(
+            {
+                "ANTIGRAVITY_LS_ADDRESS": self.mock_server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf,
+            }
+        )
+        out1 = run_init([], desktop_env)
+        self.assertEqual(out1["config"]["agents"]["agy"]["adapter"], "agy-desktop")
+        cfg_file = Path(out1["config_path"])
+        cfg_text = cfg_file.read_text(encoding="utf-8")
+        self.assertNotIn(self.secret_csrf, cfg_text)
+        self.assertNotIn(self.secret_csrf, json.dumps(out1))
+
+        # 2. Explicit --agy-adapter agy overrides even when Desktop env is set
+        out2 = run_init(["--agy-adapter", "agy", "--force"], desktop_env)
+        self.assertEqual(out2["config"]["agents"]["agy"]["adapter"], "agy")
+
+        # 3. Without Desktop env -> auto-selects agy
+        out3 = run_init(["--force"], _clean_env())
+        self.assertEqual(out3["config"]["agents"]["agy"]["adapter"], "agy")
+
+        # 4. Explicit --agy-adapter agy-desktop overrides even without Desktop env
+        out4 = run_init(["--agy-adapter", "agy-desktop", "--force"], _clean_env())
+        self.assertEqual(out4["config"]["agents"]["agy"]["adapter"], "agy-desktop")
+
+        # 5. save_watch_config strips ANTIGRAVITY_CSRF_TOKEN if present in agent env
+        cfg_with_secret = out4["config"]
+        cfg_with_secret["agents"]["agy"]["env"] = {"ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf}
+        saved = save_watch_config(cfg_with_secret, home=self.home)
+        self.assertNotIn(self.secret_csrf, saved.read_text(encoding="utf-8"))
+
+    def test_concurrent_watchers_flock_state_integrity(self) -> None:
+        rec_cc = self.root / "concurrent_cc.jsonl"
+        mock_cc = _create_mock_adapter(self.root, "conc_cc", "claude", rec_cc, "cc-flock-sess")
+
+        cfg = default_watch_config(
+            agents=["cc", "agy"],
+            workspace=str(self.ws),
+            agy_adapter="agy-desktop",
+        )
+        cfg["agents"]["cc"]["binary"] = str(mock_cc)
+        save_watch_config(cfg, home=self.home)
+
+        m_cc = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Concurrent CC task",
+            body="Run in watcher 1",
+        )
+        m_agy = self.store.send_message(
+            from_agent="human",
+            to=["agy"],
+            msg_type="handoff",
+            subject="Concurrent AGY task",
+            body="Run in watcher 2",
+        )
+
+        env_cc = _clean_env()
+        env_agy = _clean_env(
+            {
+                "ANTIGRAVITY_LS_ADDRESS": self.mock_server.address,
+                "ANTIGRAVITY_CSRF_TOKEN": self.secret_csrf,
+            }
+        )
+
+        base_cmd = [
+            sys.executable,
+            str(AMAIL_BIN),
+            "--home",
+            str(self.home),
+            "--node",
+            "test-node",
+            "--json",
+            "watch",
+            "run",
+            "--once",
+        ]
+        p_cc = subprocess.Popen(
+            [*base_cmd, "--agents", "cc"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_cc,
+        )
+        p_agy = subprocess.Popen(
+            [*base_cmd, "--agents", "agy"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_agy,
+        )
+
+        out_cc, err_cc = p_cc.communicate(timeout=30)
+        out_agy, err_agy = p_agy.communicate(timeout=30)
+        self.assertEqual(p_cc.returncode, 0, msg=f"CC STDOUT:{out_cc}\nSTDERR:{err_cc}")
+        self.assertEqual(p_agy.returncode, 0, msg=f"AGY STDOUT:{out_agy}\nSTDERR:{err_agy}")
+
+        res_cc = json.loads(out_cc)
+        res_agy = json.loads(out_agy)
+        self.assertEqual(res_cc["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(res_agy["dispatches"][0]["status"], "succeeded")
+
+        # Verify lock file was created and BOTH state records persisted without clobbering
+        lock_file = self.home / "tmp" / "watch" / "state.lock"
+        self.assertTrue(lock_file.exists())
+
+        state_file = self.home / "tmp" / "watch" / "state.json"
+        state_text = state_file.read_text(encoding="utf-8")
+        self.assertNotIn(self.secret_csrf, state_text)
+        state = json.loads(state_text)
+        self.assertIn(f"{m_cc['id']}::cc", state["dispatched"])
+        self.assertIn(f"{m_agy['id']}::agy", state["dispatched"])
+        self.assertEqual(state["dispatched"][f"{m_cc['id']}::cc"]["session_id"], "cc-flock-sess")
+        self.assertEqual(state["dispatched"][f"{m_agy['id']}::agy"]["session_id"], "conv-mock-123")
 
 
 if __name__ == "__main__":

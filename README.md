@@ -139,13 +139,14 @@ $AMAIL claim release <CLAIM_ID_PREFIX> --as cc
 
 ## 邮件自动触发（`amail watch`）
 
-内置无中心、本机运行的邮件调度器（`amail watch` 或独立入口 `bin/amail-watch`），可轮询邮箱并在收到需处理的邮件时自动拉起本机对应的 Agent CLI（原生适配 `agy`、`cc` / Claude Code、`codex` 及自定义 `command` 模板），并自动记忆与 `--resume` 会话上下文。
+内置无中心、本机运行的邮件调度器（`amail watch` 或独立入口 `bin/amail-watch`），可轮询邮箱并在收到需处理的邮件时自动拉起本机对应的 Agent（原生适配 `agy-desktop`、`agy`、`cc` / Claude Code、`codex` 及自定义 `command` 模板），并自动记忆与 `--resume` 会话上下文。
 
 ```bash
 # 1. 生成本机配置 ~/.agent_mail/watch.local.json（仅保存在本机，不随 Git 同步）
+#    在 Antigravity Desktop 内运行时会自动为 agy 选用 agy-desktop，也可通过 --agy-adapter agy-desktop|agy 显式指定
 amail watch init --agents agy,cc,codex --workspace /path/to/your/repo
 
-# 2. 检查本机环境、.gitignore 与各 Agent 可执行文件探测结果
+# 2. 检查本机环境、.gitignore 与各 Agent 可执行文件 / Desktop 接口探测结果
 amail watch doctor
 
 # 3. 演练一次（只计算触发列表与待执行命令，不拉起进程、不写入状态）
@@ -158,6 +159,8 @@ amail watch run --sync --sync-after
 amail watch status
 amail watch reset-hops <THREAD_ID_PREFIX>
 ```
+
+> **Antigravity Desktop 零配置复用（`agy-desktop`）**：在 Antigravity Desktop 内运行 `amail watch` 时，`agy-desktop` 适配器会直接复用已登录的 Antigravity Desktop 本地 `ConversationService/CreateConversation` 接口（读取当前会话环境变量 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，令牌绝不落盘或写入日志）自动拉起新对话；在普通外部终端中运行时若缺少上述环境变量，会自动以 `skipped` 跳过而不标记失败，配合 `tmp/watch/state.lock` 文件锁支持与外部终端 watcher 安全并发运行。
 
 ### 三道内置安全护栏
 

@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path
@@ -11,11 +16,14 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+import urllib.error
+import urllib.request
 
 from . import __version__
 from .ids import sanitize_token
@@ -43,7 +51,14 @@ DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_CONCURRENT_AGENTS = 3
 
-SUPPORTED_ADAPTERS: Tuple[str, ...] = ("claude", "codex", "agy", "command")
+SUPPORTED_ADAPTERS: Tuple[str, ...] = ("claude", "codex", "agy", "agy-desktop", "command")
+AGY_DESKTOP_CREATE_PATH = "/product.v1.ConversationService/CreateConversation"
+AGY_DESKTOP_UNAVAILABLE_NOTE = (
+    "Requires ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_TOKEN "
+    "(run amail watch from inside Antigravity Desktop)"
+)
+AGY_DESKTOP_SKIP_REASON = "agy-desktop env unavailable in this shell"
+AGY_DESKTOP_MAX_HTTP_TIMEOUT = 60
 
 
 def _normalize_list(values: Optional[Union[str, Sequence[str]]]) -> List[str]:
@@ -98,26 +113,120 @@ def default_state_path(home: Optional[Union[str, Path]] = None) -> Path:
     return resolve_home(home) / "tmp" / "watch" / "state.json"
 
 
+def default_state_lock_path(home: Optional[Union[str, Path]] = None) -> Path:
+    return resolve_home(home) / "tmp" / "watch" / "state.lock"
+
+
 def default_logs_dir(home: Optional[Union[str, Path]] = None) -> Path:
     return resolve_home(home) / "tmp" / "watch" / "logs"
 
 
-def infer_adapter_for_agent(agent_id: str) -> str:
+def _scrub_secret(text: str, secret: str) -> str:
+    if not text or not secret:
+        return text
+    return text.replace(secret, "<redacted>")
+
+
+def _build_agy_desktop_url(ls_address: str) -> str:
+    addr = (ls_address or "").strip().rstrip("/")
+    if not addr:
+        return ""
+    if not addr.startswith(("http://", "https://")):
+        addr = f"http://{addr}"
+    if addr.endswith(AGY_DESKTOP_CREATE_PATH):
+        return addr
+    return f"{addr}{AGY_DESKTOP_CREATE_PATH}"
+
+
+def _resolve_agy_desktop_env(agent_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Resolve agy-desktop connection & payload settings from agent_cfg['env'] over os.environ."""
+    cfg = agent_cfg if isinstance(agent_cfg, dict) else {}
+    merged_env = dict(os.environ)
+    extra_env = cfg.get("env") or {}
+    if isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            if v is not None:
+                merged_env[str(k)] = str(v)
+
+    ls_address = str(merged_env.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf_token = str(merged_env.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    project_id = str(
+        cfg.get("project_id") or merged_env.get("ANTIGRAVITY_PROJECT_ID") or ""
+    ).strip()
+    model = str(cfg.get("model") or "").strip()
+
+    raw_tags = cfg.get("tags")
+    if raw_tags is None:
+        tags = ["agent-mail"]
+    elif isinstance(raw_tags, (list, tuple, set)):
+        tags = _normalize_list(list(raw_tags))
+    elif isinstance(raw_tags, str):
+        tags = _normalize_list(raw_tags)
+    else:
+        tags = ["agent-mail"]
+
+    raw_prefix = cfg.get("title_prefix")
+    title_prefix = "[Mail]" if raw_prefix is None else str(raw_prefix).strip()
+
+    url = _build_agy_desktop_url(ls_address) if ls_address else ""
+    return {
+        "ls_address": ls_address,
+        "csrf_token": csrf_token,
+        "url": url,
+        "project_id": project_id,
+        "model": model,
+        "tags": tags,
+        "title_prefix": title_prefix,
+    }
+
+
+def _build_agy_desktop_preview(
+    url: str,
+    title: str,
+    tags: Sequence[str],
+    project_id: str = "",
+    model: str = "",
+) -> List[str]:
+    preview = [
+        "POST",
+        url,
+        f"title={title}",
+        f"tags={','.join(tags)}",
+    ]
+    if project_id:
+        preview.append(f"projectId={project_id}")
+    if model:
+        preview.append(f"model={model}")
+    return preview
+
+
+def infer_adapter_for_agent(agent_id: str, agy_adapter: str = "agy") -> str:
     lower = (agent_id or "").strip().lower()
     if lower in ("cc", "claude", "claude-code", "claude_code"):
         return "claude"
     if lower in ("codex", "openai-codex"):
         return "codex"
+    if lower in ("agy-desktop", "antigravity-desktop"):
+        return "agy-desktop"
     if lower in ("agy", "antigravity", "gemini"):
-        return "agy"
+        return agy_adapter if agy_adapter in ("agy", "agy-desktop") else "agy"
     return "command"
 
 
-def _default_agent_entry(agent_id: str, workspace: str = "") -> Dict[str, Any]:
-    adapter = infer_adapter_for_agent(agent_id)
+def _default_agent_entry(
+    agent_id: str,
+    workspace: str = "",
+    adapter: Optional[str] = None,
+    agy_adapter: str = "agy",
+) -> Dict[str, Any]:
+    resolved_adapter = (
+        str(adapter).strip()
+        if adapter is not None and str(adapter).strip()
+        else infer_adapter_for_agent(agent_id, agy_adapter=agy_adapter)
+    )
     entry: Dict[str, Any] = {
         "enabled": True,
-        "adapter": adapter,
+        "adapter": resolved_adapter,
         "binary": "",
         "workspace": workspace,
         "model": "",
@@ -128,12 +237,16 @@ def _default_agent_entry(agent_id: str, workspace: str = "") -> Dict[str, Any]:
         "timeout_seconds": None,
         "env": {},
     }
-    if adapter == "claude":
+    if resolved_adapter == "claude":
         entry["permission_mode"] = "acceptEdits"
-    elif adapter == "codex":
+    elif resolved_adapter == "codex":
         entry["sandbox"] = "workspace-write"
-    elif adapter == "agy":
+    elif resolved_adapter == "agy":
         entry["mode"] = "accept-edits"
+    elif resolved_adapter == "agy-desktop":
+        entry["project_id"] = ""
+        entry["tags"] = ["agent-mail"]
+        entry["title_prefix"] = "[Mail]"
     else:
         entry["command_template"] = []
     return entry
@@ -150,14 +263,20 @@ def default_watch_config(
     remember_sessions: bool = True,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     max_concurrent_agents: int = DEFAULT_MAX_CONCURRENT_AGENTS,
+    agy_adapter: Optional[str] = None,
 ) -> Dict[str, Any]:
     agent_list = _normalize_list(agents) if agents is not None else list(DEFAULT_AGENTS)
     if not agent_list:
         agent_list = list(DEFAULT_AGENTS)
     clean_workspace = (workspace or "").strip()
+    resolved_agy_adapter = agy_adapter if agy_adapter in ("agy", "agy-desktop") else "agy"
     agent_map: Dict[str, Dict[str, Any]] = {}
     for agent_id in agent_list:
-        agent_map[agent_id] = _default_agent_entry(agent_id, workspace=clean_workspace)
+        agent_map[agent_id] = _default_agent_entry(
+            agent_id,
+            workspace=clean_workspace,
+            agy_adapter=resolved_agy_adapter,
+        )
 
     return {
         "version": 1,
@@ -220,7 +339,12 @@ def _merge_config_with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
         for agent_id, cfg in raw["agents"].items():
             if not isinstance(cfg, dict):
                 raise ValidationError(f"Watch config for agent {agent_id!r} must be a JSON object")
-            entry = _default_agent_entry(str(agent_id), workspace=str(merged.get("default_workspace") or ""))
+            explicit_adapter = str(cfg.get("adapter") or "").strip() or None
+            entry = _default_agent_entry(
+                str(agent_id),
+                workspace=str(merged.get("default_workspace") or ""),
+                adapter=explicit_adapter,
+            )
             entry.update(cfg)
             if not entry.get("adapter"):
                 entry["adapter"] = infer_adapter_for_agent(str(agent_id))
@@ -237,6 +361,20 @@ def _merge_config_with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
                 entry["plan_sessions"] = {}
             if not isinstance(entry.get("env"), dict):
                 entry["env"] = {}
+            if entry["adapter"] == "agy-desktop":
+                if entry.get("tags") is None:
+                    entry["tags"] = ["agent-mail"]
+                elif isinstance(entry.get("tags"), str):
+                    entry["tags"] = _normalize_list(entry["tags"])
+                elif isinstance(entry.get("tags"), list):
+                    entry["tags"] = _normalize_list(entry["tags"])
+                else:
+                    entry["tags"] = ["agent-mail"]
+                if entry.get("title_prefix") is None:
+                    entry["title_prefix"] = "[Mail]"
+                else:
+                    entry["title_prefix"] = str(entry["title_prefix"])
+                entry["project_id"] = str(entry.get("project_id") or "")
             agents_out[str(agent_id)] = entry
         merged["agents"] = agents_out
 
@@ -281,6 +419,10 @@ def save_watch_config(
         else default_config_path(store.home)
     )
     validated = _merge_config_with_defaults(config)
+    # Never persist ANTIGRAVITY_CSRF_TOKEN into watch.local.json
+    for agent_cfg in (validated.get("agents") or {}).values():
+        if isinstance(agent_cfg, dict) and isinstance(agent_cfg.get("env"), dict):
+            agent_cfg["env"].pop("ANTIGRAVITY_CSRF_TOKEN", None)
     store._atomic_write_json(target, validated)
     return target
 
@@ -360,6 +502,10 @@ def detect_agent_binary(
         if _is_executable(app_helper):
             return str(app_helper)
         return None
+
+    if adapter == "agy-desktop":
+        ls_address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        return _build_agy_desktop_url(ls_address) if ls_address else None
 
     if adapter == "command":
         if command_template and len(command_template) > 0:
@@ -497,7 +643,16 @@ def _search_dict_for_keys(obj: Any, keys: Sequence[str], max_depth: int = 3) -> 
         if isinstance(val, str) and val.strip():
             return val.strip()
     if max_depth > 0:
-        for nested_key in ("data", "result", "session", "thread", "metadata", "item", "payload"):
+        for nested_key in (
+            "conversation",
+            "data",
+            "result",
+            "session",
+            "thread",
+            "metadata",
+            "item",
+            "payload",
+        ):
             nested = obj.get(nested_key)
             if isinstance(nested, dict):
                 found = _search_dict_for_keys(nested, keys, max_depth=max_depth - 1)
@@ -516,7 +671,7 @@ def extract_session_id(adapter: str, stdout: str) -> Optional[str]:
         keys: Tuple[str, ...] = ("session_id",)
     elif adapter == "codex":
         keys = ("thread_id", "session_id")
-    elif adapter == "agy":
+    elif adapter in ("agy", "agy-desktop"):
         keys = ("conversation_id", "session_id", "id")
     else:
         keys = ("session_id", "thread_id", "conversation_id")
@@ -694,6 +849,11 @@ def build_adapter_command(
         cmd.extend(extra_args)
         return cmd, env
 
+    if adapter == "agy-desktop":
+        raise ValidationError(
+            "Adapter 'agy-desktop' uses Antigravity Desktop Connect HTTP API, not subprocess command"
+        )
+
     raise ValidationError(f"Unsupported adapter: {adapter!r}")
 
 
@@ -736,14 +896,45 @@ def doctor_report(
         enabled = bool(agent_cfg.get("enabled", True))
         adapter = str(agent_cfg.get("adapter") or infer_adapter_for_agent(agent_id))
         configured_bin = str(agent_cfg.get("binary") or "").strip()
+        workspace = str(agent_cfg.get("workspace") or config.get("default_workspace") or "").strip()
+        issues: List[str] = []
+
+        if adapter == "agy-desktop":
+            desktop_env = _resolve_agy_desktop_env(agent_cfg)
+            ls_address = desktop_env["ls_address"]
+            csrf_token = desktop_env["csrf_token"]
+            endpoint_url = desktop_env["url"]
+            available = bool(ls_address and csrf_token)
+            note = "" if available else AGY_DESKTOP_UNAVAILABLE_NOTE
+            if not available:
+                issues.append(note)
+            if workspace:
+                ws_path = Path(workspace).expanduser()
+                if not ws_path.is_dir():
+                    issues.append(f"configured workspace does not exist: {workspace}")
+            if enabled:
+                enabled_count += 1
+                if not available:
+                    all_enabled_ready = False
+            agents_report[agent_id] = {
+                "enabled": enabled,
+                "adapter": adapter,
+                "configured_binary": configured_bin or None,
+                "detected_binary": endpoint_url or None,
+                "binary": endpoint_url,
+                "available": available,
+                "workspace": workspace or None,
+                "note": note,
+                "issues": issues,
+            }
+            continue
+
         template = agent_cfg.get("command_template") if adapter == "command" else None
         detected = detect_agent_binary(
             adapter,
             configured_binary=configured_bin or None,
             command_template=template,
         )
-        workspace = str(agent_cfg.get("workspace") or config.get("default_workspace") or "").strip()
-        issues: List[str] = []
         if adapter == "command" and not template:
             issues.append("command_template is empty")
         if not detected:
@@ -764,8 +955,10 @@ def doctor_report(
             "adapter": adapter,
             "configured_binary": configured_bin or None,
             "detected_binary": detected,
+            "binary": detected or "",
             "available": available,
             "workspace": workspace or None,
+            "note": "",
             "issues": issues,
         }
 
@@ -851,6 +1044,7 @@ class MailWatcher:
         self.quiet = quiet
 
         self.state_path: Path = default_state_path(self.store.home)
+        self.state_lock_path: Path = default_state_lock_path(self.store.home)
         self.logs_dir: Path = default_logs_dir(self.store.home)
 
         self._state_lock = threading.Lock()
@@ -861,6 +1055,25 @@ class MailWatcher:
     # ------------------------------------------------------------------
     # State management
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def _state_guard(self, create_lock: bool = True) -> Iterator[None]:
+        """Serialize state.json access across threads and processes via fcntl.flock."""
+        with self._state_lock:
+            lock_path = self.state_path.parent / "state.lock"
+            if fcntl is None or (not create_lock and not lock_path.exists()):
+                yield
+                return
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fh = open(lock_path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
 
     def _empty_state(self) -> Dict[str, Any]:
         return {
@@ -1070,7 +1283,7 @@ class MailWatcher:
         return (msg_type in trigger_types) or (trigger_on_reply and expects_reply)
 
     def _collect_candidates(self) -> List[_DispatchCandidate]:
-        with self._state_lock:
+        with self._state_guard(create_lock=False):
             state = self._load_state_unlocked()
 
         candidates: List[_DispatchCandidate] = []
@@ -1202,6 +1415,139 @@ class MailWatcher:
         ]
         log_path.write_text("\n".join(sections), encoding="utf-8")
 
+    def _write_agy_desktop_dispatch_log(
+        self,
+        log_path: Path,
+        agent_id: str,
+        msg: Dict[str, Any],
+        workspace: str,
+        preview: List[str],
+        http_status: Optional[int],
+        exit_code: Optional[int],
+        conversation_id: Optional[str],
+        response_body: str,
+        stderr: str,
+        error: Optional[str],
+        started_at: str,
+        finished_at: str,
+    ) -> None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        sections = [
+            "=== agent-mail-watch dispatch log ===",
+            f"agent:      {agent_id}",
+            "adapter:    agy-desktop",
+            f"msg_id:     {msg.get('id', '')}",
+            f"thread_id:  {msg.get('thread_id', '')}",
+            f"plan_id:    {msg.get('plan_id') or ''}",
+            f"workspace:  {workspace}",
+            f"started_at: {started_at}",
+            f"finished_at:{finished_at}",
+            f"http_status:{http_status if http_status is not None else ''}",
+            f"exit_code:  {exit_code}",
+            f"session_id: {conversation_id or ''}",
+            f"error:      {error or ''}",
+            f"command:    {' '.join(preview)}",
+            "",
+            "--- REQUEST HEADERS (REDACTED) ---",
+            "Content-Type: application/json",
+            "Connect-Protocol-Version: 1",
+            "x-antigravity-csrf-token: <redacted>",
+            "",
+            "--- RESPONSE BODY ---",
+            response_body or "",
+            "",
+            "--- STDERR ---",
+            stderr or "",
+            "",
+        ]
+        log_path.write_text("\n".join(sections), encoding="utf-8")
+
+    def _dispatch_agy_desktop(
+        self,
+        url: str,
+        csrf_token: str,
+        payload: Dict[str, Any],
+        timeout_seconds: int,
+    ) -> Tuple[str, Optional[int], Optional[int], Optional[str], str, str, Optional[str]]:
+        """POST CreateConversation to local Antigravity Desktop Language Server."""
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_token,
+        }
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+        # Bypass system HTTP proxies for local Antigravity Desktop loopback server
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        http_status: Optional[int] = None
+        exit_code: Optional[int] = None
+        conversation_id: Optional[str] = None
+        response_body = ""
+        stderr_text = ""
+        status = "succeeded"
+        error_msg: Optional[str] = None
+
+        try:
+            with opener.open(req, timeout=timeout_seconds) as resp:
+                http_status = int(getattr(resp, "status", None) or resp.getcode() or 200)
+                response_body = resp.read().decode("utf-8", errors="replace")
+            response_body = _scrub_secret(response_body, csrf_token)
+            if 200 <= http_status < 300:
+                exit_code = 0
+                if response_body.strip():
+                    try:
+                        parsed = json.loads(response_body)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        conv = parsed.get("conversation")
+                        if (
+                            isinstance(conv, dict)
+                            and isinstance(conv.get("id"), str)
+                            and conv["id"].strip()
+                        ):
+                            conversation_id = conv["id"].strip()
+                        elif isinstance(parsed.get("id"), str) and parsed["id"].strip():
+                            conversation_id = parsed["id"].strip()
+            else:
+                status = "failed"
+                exit_code = http_status
+                error_msg = _scrub_secret(
+                    f"HTTP {http_status}: {(response_body.strip() or 'unexpected status')[:240]}",
+                    csrf_token,
+                )
+        except urllib.error.HTTPError as exc:
+            http_status = int(exc.code)
+            exit_code = http_status
+            try:
+                response_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            except OSError:
+                response_body = ""
+            response_body = _scrub_secret(response_body, csrf_token)
+            status = "failed"
+            detail = response_body.strip() or str(exc.reason or "")
+            error_msg = _scrub_secret(f"HTTP {http_status}: {detail[:240]}", csrf_token)
+            stderr_text = error_msg
+        except (TimeoutError, socket.timeout):
+            status = "timeout"
+            error_msg = f"HTTP request timed out after {timeout_seconds}s"
+            stderr_text = error_msg
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                status = "timeout"
+                error_msg = f"HTTP request timed out after {timeout_seconds}s"
+            else:
+                status = "failed"
+                error_msg = _scrub_secret(f"HTTP request failed: {exc.reason}", csrf_token)
+            stderr_text = error_msg
+        except OSError as exc:
+            status = "failed"
+            error_msg = _scrub_secret(f"HTTP request failed: {exc}", csrf_token)
+            stderr_text = error_msg
+
+        return status, http_status, exit_code, conversation_id, response_body, stderr_text, error_msg
+
     def _execute_candidate(
         self,
         candidate: _DispatchCandidate,
@@ -1226,13 +1572,73 @@ class MailWatcher:
             store_home=self.store.home,
             plan_summary=candidate.plan_summary,
         )
-        configured_bin = str(agent_cfg.get("binary") or "").strip() or None
-        template = agent_cfg.get("command_template") if adapter == "command" else None
-        binary = detect_agent_binary(
-            adapter,
-            configured_binary=configured_bin,
-            command_template=template,
-        )
+
+        desktop_env: Optional[Dict[str, Any]] = None
+        desktop_payload: Dict[str, Any] = {}
+        desktop_preview: List[str] = []
+        binary: Optional[str] = None
+
+        if adapter == "agy-desktop":
+            desktop_env = _resolve_agy_desktop_env(agent_cfg)
+            if not desktop_env["ls_address"] or not desktop_env["csrf_token"]:
+                with self._get_agent_lock(agent_id):
+                    with self._state_guard(create_lock=False):
+                        state = self._load_state_unlocked()
+                        if key in (state.get("dispatched") or {}):
+                            return {
+                                "msg_id": msg_id,
+                                "thread_id": thread_id,
+                                "plan_id": plan_id,
+                                "agent": agent_id,
+                                "status": "skipped_already_dispatched",
+                            }
+                self._log(
+                    f"[watch] skipped msg={msg_id[:12]} agent={agent_id} "
+                    f"reason={AGY_DESKTOP_SKIP_REASON}"
+                )
+                return {
+                    "msg_id": msg_id,
+                    "thread_id": thread_id,
+                    "plan_id": plan_id,
+                    "agent": agent_id,
+                    "adapter": adapter,
+                    "status": "skipped",
+                    "reason": AGY_DESKTOP_SKIP_REASON,
+                    "workspace": workspace,
+                }
+
+            subject = str(msg.get("subject") or "").strip() or msg_id
+            title_prefix = desktop_env["title_prefix"]
+            title = f"{title_prefix} {subject}".strip() if title_prefix else subject
+            tags = list(desktop_env["tags"])
+            if plan_id and str(plan_id) not in tags:
+                tags.append(str(plan_id))
+
+            desktop_payload = {
+                "title": title,
+                "tags": tags,
+                "prompt": [{"text": prompt}],
+            }
+            if desktop_env["project_id"]:
+                desktop_payload["projectId"] = desktop_env["project_id"]
+            if desktop_env["model"]:
+                desktop_payload["model"] = desktop_env["model"]
+
+            desktop_preview = _build_agy_desktop_preview(
+                url=desktop_env["url"],
+                title=title,
+                tags=tags,
+                project_id=desktop_env["project_id"],
+                model=desktop_env["model"],
+            )
+        else:
+            configured_bin = str(agent_cfg.get("binary") or "").strip() or None
+            template = agent_cfg.get("command_template") if adapter == "command" else None
+            binary = detect_agent_binary(
+                adapter,
+                configured_binary=configured_bin,
+                command_template=template,
+            )
 
         # Acquire per-agent serial execution lock
         with self._get_agent_lock(agent_id):
@@ -1241,13 +1647,14 @@ class MailWatcher:
             hop_count_before = 0
             resolved_session: Optional[str] = None
             cmd: List[str] = []
+            cmd_preview: List[str] = []
             env: Dict[str, str] = {}
             started_at = ""
             log_path = self.logs_dir / f"{msg_id}_{sanitize_token(agent_id)}.log"
             running_record: Dict[str, Any] = {}
             build_error: Optional[str] = None
 
-            with self._state_lock:
+            with self._state_guard(create_lock=not dry_run):
                 state = self._load_state_unlocked()
                 # Re-check idempotency inside lock
                 if key in (state.get("dispatched") or {}):
@@ -1290,49 +1697,57 @@ class MailWatcher:
                         }
                         self._save_state_unlocked(state)
                 else:
-                    try:
-                        cmd, env = build_adapter_command(
-                            adapter=adapter,
-                            binary=binary,
-                            prompt=prompt,
-                            workspace=workspace,
-                            agent_cfg=agent_cfg,
-                            msg=msg,
-                            agent_id=agent_id,
-                            store_home=self.store.home,
-                            session_id=resolved_session,
-                        )
-                    except ValidationError as exc:
-                        build_error = str(exc)
-                        now_iso = utc_now_iso()
-                        fail_record = {
-                            "msg_id": msg_id,
-                            "thread_id": thread_id,
-                            "plan_id": plan_id,
-                            "agent": agent_id,
-                            "status": "would_fail" if dry_run else "failed",
-                            "command": [],
-                            "workspace": workspace,
-                            "started_at": now_iso,
-                            "finished_at": now_iso,
-                            "exit_code": None,
-                            "session_id": resolved_session,
-                            "log_file": None,
-                            "error": build_error,
-                        }
-                        if not dry_run:
-                            state["thread_hops"][thread_id] = hop_rec
-                            state["dispatched"][key] = fail_record
-                            self._save_state_unlocked(state)
-                        running_record = fail_record
+                    if adapter == "agy-desktop":
+                        cmd_preview = list(desktop_preview)
                     else:
+                        try:
+                            cmd, env = build_adapter_command(
+                                adapter=adapter,
+                                binary=binary,
+                                prompt=prompt,
+                                workspace=workspace,
+                                agent_cfg=agent_cfg,
+                                msg=msg,
+                                agent_id=agent_id,
+                                store_home=self.store.home,
+                                session_id=resolved_session,
+                            )
+                            cmd_preview = [
+                                f"<prompt:{len(prompt)} chars>" if part == prompt else part
+                                for part in cmd
+                            ]
+                        except ValidationError as exc:
+                            build_error = str(exc)
+                            now_iso = utc_now_iso()
+                            fail_record = {
+                                "msg_id": msg_id,
+                                "thread_id": thread_id,
+                                "plan_id": plan_id,
+                                "agent": agent_id,
+                                "status": "would_fail" if dry_run else "failed",
+                                "command": [],
+                                "workspace": workspace,
+                                "started_at": now_iso,
+                                "finished_at": now_iso,
+                                "exit_code": None,
+                                "session_id": resolved_session,
+                                "log_file": None,
+                                "error": build_error,
+                            }
+                            if not dry_run:
+                                state["thread_hops"][thread_id] = hop_rec
+                                state["dispatched"][key] = fail_record
+                                self._save_state_unlocked(state)
+                            running_record = fail_record
+
+                    if build_error is None:
                         if dry_run:
                             if dry_run_hop_offsets is not None:
                                 dry_run_hop_offsets[thread_id] = (
                                     int(dry_run_hop_offsets.get(thread_id, 0)) + 1
                                 )
                         else:
-                            # Atomically reserve hop + mark 'running' before spawning subprocess
+                            # Atomically reserve hop + mark 'running' before dispatching
                             hop_rec["count"] = hop_count_before + 1
                             hop_rec["updated_at"] = utc_now_iso()
                             state["thread_hops"][thread_id] = hop_rec
@@ -1344,10 +1759,7 @@ class MailWatcher:
                                 "plan_id": plan_id,
                                 "agent": agent_id,
                                 "status": "running",
-                                "command": [
-                                    f"<prompt:{len(prompt)} chars>" if part == prompt else part
-                                    for part in cmd
-                                ],
+                                "command": cmd_preview,
                                 "workspace": workspace,
                                 "started_at": started_at,
                                 "finished_at": None,
@@ -1405,10 +1817,7 @@ class MailWatcher:
                     "session_id": resolved_session,
                     "hops_after": hop_count_before + 1,
                     "max_auto_hops": max_auto_hops,
-                    "command": [
-                        f"<prompt:{len(prompt)} chars>" if part == prompt else part
-                        for part in cmd
-                    ],
+                    "command": cmd_preview,
                 }
 
             timeout_val = agent_cfg.get("timeout_seconds")
@@ -1423,71 +1832,115 @@ class MailWatcher:
                 f"thread={thread_id[:12]} hop={hop_count_before + 1}/{max_auto_hops} ws={workspace}"
             )
 
-            stdout = ""
-            stderr = ""
             exit_code: Optional[int] = None
+            http_status: Optional[int] = None
             status = "succeeded"
             error_msg: Optional[str] = None
-            cwd = workspace if Path(workspace).is_dir() else os.getcwd()
+            final_session: Optional[str] = resolved_session
 
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=cwd,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds if timeout_seconds > 0 else None,
+            if adapter == "agy-desktop" and desktop_env is not None:
+                http_timeout = (
+                    min(timeout_seconds, AGY_DESKTOP_MAX_HTTP_TIMEOUT)
+                    if timeout_seconds > 0
+                    else AGY_DESKTOP_MAX_HTTP_TIMEOUT
                 )
-                stdout = proc.stdout or ""
-                stderr = proc.stderr or ""
-                exit_code = proc.returncode
-                if exit_code != 0:
+                (
+                    status,
+                    http_status,
+                    exit_code,
+                    conversation_id,
+                    response_body,
+                    stderr_text,
+                    error_msg,
+                ) = self._dispatch_agy_desktop(
+                    url=desktop_env["url"],
+                    csrf_token=desktop_env["csrf_token"],
+                    payload=desktop_payload,
+                    timeout_seconds=http_timeout,
+                )
+                finished_at = utc_now_iso()
+                final_session = conversation_id or resolved_session
+                try:
+                    self._write_agy_desktop_dispatch_log(
+                        log_path=log_path,
+                        agent_id=agent_id,
+                        msg=msg,
+                        workspace=workspace,
+                        preview=cmd_preview,
+                        http_status=http_status,
+                        exit_code=exit_code,
+                        conversation_id=final_session,
+                        response_body=response_body,
+                        stderr=stderr_text,
+                        error=error_msg,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                except OSError:
+                    pass
+            else:
+                stdout = ""
+                stderr = ""
+                cwd = workspace if Path(workspace).is_dir() else os.getcwd()
+
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=cwd,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds if timeout_seconds > 0 else None,
+                    )
+                    stdout = proc.stdout or ""
+                    stderr = proc.stderr or ""
+                    exit_code = proc.returncode
+                    if exit_code != 0:
+                        status = "failed"
+                        detail = (stderr or stdout).strip().splitlines()
+                        tail = detail[-1] if detail else f"exit code {exit_code}"
+                        error_msg = f"Process exited with code {exit_code}: {tail[:240]}"
+                except subprocess.TimeoutExpired as exc:
+                    stdout = (
+                        exc.stdout.decode("utf-8", errors="replace")
+                        if isinstance(exc.stdout, bytes)
+                        else (exc.stdout or "")
+                    )
+                    stderr = (
+                        exc.stderr.decode("utf-8", errors="replace")
+                        if isinstance(exc.stderr, bytes)
+                        else (exc.stderr or "")
+                    )
+                    status = "timeout"
+                    error_msg = f"Timed out after {timeout_seconds}s"
+                except OSError as exc:
                     status = "failed"
-                    detail = (stderr or stdout).strip().splitlines()
-                    tail = detail[-1] if detail else f"exit code {exit_code}"
-                    error_msg = f"Process exited with code {exit_code}: {tail[:240]}"
-            except subprocess.TimeoutExpired as exc:
-                stdout = (
-                    exc.stdout.decode("utf-8", errors="replace")
-                    if isinstance(exc.stdout, bytes)
-                    else (exc.stdout or "")
-                )
-                stderr = (
-                    exc.stderr.decode("utf-8", errors="replace")
-                    if isinstance(exc.stderr, bytes)
-                    else (exc.stderr or "")
-                )
-                status = "timeout"
-                error_msg = f"Timed out after {timeout_seconds}s"
-            except OSError as exc:
-                status = "failed"
-                error_msg = f"Failed to execute command: {exc}"
+                    error_msg = f"Failed to execute command: {exc}"
 
-            finished_at = utc_now_iso()
-            extracted_sid = extract_session_id(adapter, stdout)
-            final_session = extracted_sid or resolved_session
+                finished_at = utc_now_iso()
+                extracted_sid = extract_session_id(adapter, stdout)
+                final_session = extracted_sid or resolved_session
 
-            try:
-                self._write_dispatch_log(
-                    log_path=log_path,
-                    agent_id=agent_id,
-                    msg=msg,
-                    workspace=workspace,
-                    command=cmd,
-                    prompt=prompt,
-                    stdout=stdout,
-                    stderr=stderr,
-                    exit_code=exit_code,
-                    session_id=final_session,
-                    error=error_msg,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                )
-            except OSError:
-                pass
+                try:
+                    self._write_dispatch_log(
+                        log_path=log_path,
+                        agent_id=agent_id,
+                        msg=msg,
+                        workspace=workspace,
+                        command=cmd,
+                        prompt=prompt,
+                        stdout=stdout,
+                        stderr=stderr,
+                        exit_code=exit_code,
+                        session_id=final_session,
+                        error=error_msg,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                except OSError:
+                    pass
 
-            final_record = {
+            final_record: Dict[str, Any] = {
                 "msg_id": msg_id,
                 "thread_id": thread_id,
                 "plan_id": plan_id,
@@ -1502,8 +1955,10 @@ class MailWatcher:
                 "log_file": str(log_path),
                 "error": error_msg,
             }
+            if adapter == "agy-desktop":
+                final_record["http_status"] = http_status
 
-            with self._state_lock:
+            with self._state_guard(create_lock=True):
                 state = self._load_state_unlocked()
                 state["dispatched"][key] = final_record
                 if final_session and bool(self.config.get("remember_sessions", True)):
@@ -1606,7 +2061,14 @@ class MailWatcher:
 
                 results.sort(key=lambda r: (str(r.get("msg_id") or ""), str(r.get("agent") or "")))
 
-        if do_sync_after and not dry_run and results:
+        if (
+            do_sync_after
+            and not dry_run
+            and any(
+                r.get("status") not in ("skipped", "skipped_already_dispatched")
+                for r in results
+            )
+        ):
             try:
                 sync_after_result = sync_store(
                     home=self.store.home,
@@ -1690,7 +2152,7 @@ class MailWatcher:
 
     def get_status(self, limit: int = 20) -> Dict[str, Any]:
         """Return current watch configuration summary, recent dispatches, hops, and sessions."""
-        with self._state_lock:
+        with self._state_guard(create_lock=False):
             state = self._load_state_unlocked()
 
         dispatched_map = state.get("dispatched") or {}
@@ -1737,7 +2199,7 @@ class MailWatcher:
             resolved_tid = str(thread.get("thread_id") or query)
         except AgentMailError:
             # Allow resetting a thread ID present directly in local state even if not resolved
-            with self._state_lock:
+            with self._state_guard(create_lock=False):
                 state = self._load_state_unlocked()
                 hops_keys = list((state.get("thread_hops") or {}).keys())
             q_upper = query.upper()
@@ -1748,7 +2210,7 @@ class MailWatcher:
         escalate_to = str(self.config.get("escalate_to") or DEFAULT_ESCALATE_TO).strip()
         latest_human = self._latest_human_msg_id(resolved_tid, escalate_to)
 
-        with self._state_lock:
+        with self._state_guard(create_lock=True):
             state = self._load_state_unlocked()
             prev = (state.get("thread_hops") or {}).get(resolved_tid)
             updated = {
@@ -1818,6 +2280,15 @@ def register_watch_subparsers(
         "--escalate-to",
         default=DEFAULT_ESCALATE_TO,
         help=f"Agent/human ID to notify when circuit breaker trips (default: {DEFAULT_ESCALATE_TO})",
+    )
+    p_init.add_argument(
+        "--agy-adapter",
+        choices=("agy-desktop", "agy"),
+        default=None,
+        help=(
+            "Adapter for agy agent ('agy-desktop' or 'agy'; default auto-selects "
+            "'agy-desktop' if ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are set, else 'agy')"
+        ),
     )
     p_init.add_argument("--config", default=None, help="Explicit path to write watch config JSON")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing watch config")
@@ -1915,12 +2386,22 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
                 f"Watch config already exists at {cfg_path} (pass --force to overwrite)"
             )
         agents = _normalize_list(args.agents) if args.agents else list(DEFAULT_AGENTS)
+        agy_adapter = getattr(args, "agy_adapter", None)
+        if not agy_adapter:
+            if (
+                os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+                and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+            ):
+                agy_adapter = "agy-desktop"
+            else:
+                agy_adapter = "agy"
         cfg = default_watch_config(
             agents=agents,
             workspace=args.workspace or "",
             poll_interval=args.interval,
             max_auto_hops=args.max_hops,
             escalate_to=args.escalate_to,
+            agy_adapter=agy_adapter,
         )
         saved_path = save_watch_config(cfg, home=store.home, config_path=cfg_path)
         result = {
@@ -1928,13 +2409,17 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
             "config_path": str(saved_path),
             "home": str(store.home),
             "agents": list(cfg["agents"].keys()),
+            "agy_adapter": agy_adapter,
             "config": cfg,
         }
         if as_json:
             _print_json(result)
         else:
             print(f"Initialized watch config: {saved_path}")
-            print(f"  agents: {', '.join(result['agents'])}")
+            agent_desc = ", ".join(
+                f"{aid} ({cfg['agents'][aid]['adapter']})" for aid in result["agents"]
+            )
+            print(f"  agents: {agent_desc}")
             print(f"  max_auto_hops: {cfg['max_auto_hops']}  escalate_to: {cfg['escalate_to']}")
         return 0
 
@@ -1954,7 +2439,7 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
                 state_str = "READY" if info["available"] else "MISSING"
                 if not info["enabled"]:
                     state_str = "DISABLED"
-                bin_str = info["detected_binary"] or "(not found)"
+                bin_str = info.get("detected_binary") or info.get("binary") or "(not found)"
                 print(f"    - {aid} [{state_str}] adapter={info['adapter']} bin={bin_str}")
                 for issue in info.get("issues") or []:
                     print(f"        issue: {issue}")
@@ -1989,6 +2474,8 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
                         f"  - {_short_id(item.get('msg_id', ''))} -> {item.get('agent')} "
                         f"[{item.get('status')}] ws={item.get('workspace') or '-'}"
                     )
+                    if item.get("reason"):
+                        print(f"      reason: {item['reason']}")
                     if item.get("error"):
                         print(f"      error: {item['error']}")
             return 0
