@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Union
+
+try:
+    import fcntl
+except ImportError:  # Windows: no cross-process lock
+    fcntl = None  # type: ignore[assignment]
 
 from .ids import default_node
 from .models import utc_now_iso
@@ -144,6 +150,26 @@ def init_git_sync(
     }
 
 
+@contextmanager
+def _sync_lock(home: Path) -> Iterator[None]:
+    """Serialize syncs of one store across processes on this machine.
+
+    Several monitors and agents sync the same store; two git rebases at once
+    fail with errors like "Cannot rebase onto multiple branches".
+    """
+    if fcntl is None:
+        yield
+        return
+    lock_path = home / "tmp" / "sync.lock"  # tmp/ is never synced
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def sync_store(
     home: Optional[Union[str, Path]] = None,
     remote: str = "origin",
@@ -159,7 +185,18 @@ def sync_store(
             f"Store at {resolved_home} is not a git repository. "
             "Run `amail init --git` first."
         )
+    with _sync_lock(resolved_home):
+        return _sync_store_locked(resolved_home, remote, branch, commit_message, pull_only, node)
 
+
+def _sync_store_locked(
+    resolved_home: Path,
+    remote: str,
+    branch: Optional[str],
+    commit_message: Optional[str],
+    pull_only: bool,
+    node: Optional[str],
+) -> Dict[str, Any]:
     _ensure_git_identity(resolved_home)
 
     target_branch = (branch or "").strip() or _current_branch(resolved_home, fallback="main")
