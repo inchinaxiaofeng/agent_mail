@@ -2,6 +2,10 @@ name: Build Android APK
 
 on:
   push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
     paths:
       - "android/**"
       - "mobile_web/**"
@@ -12,6 +16,14 @@ on:
       - "mobile_web/**"
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version tag (e.g. v0.2.0) to publish or update a GitHub Release"
+        required: false
+        type: string
+
+permissions:
+  contents: write
 
 jobs:
   build-debug-apk:
@@ -37,9 +49,99 @@ jobs:
         working-directory: android
         run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
 
-      - name: Upload Debug APK artifact
+      - name: Package APK asset
+        id: apk
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            PUBLISH_RELEASE="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_RELEASE_TAG}" ]]; then
+            VERSION="${INPUT_RELEASE_TAG}"
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
+            PUBLISH_RELEASE="true"
+          else
+            VERSION="dev-${GITHUB_SHA:0:7}"
+            RELEASE_TAG=""
+            PUBLISH_RELEASE="false"
+          fi
+
+          mkdir -p dist
+          APK_PATH="dist/agent-mail-${VERSION}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_PATH}"
+
+          APK_BYTES=$(stat -c%s "${APK_PATH}")
+          APK_MB=$(awk -v b="${APK_BYTES}" 'BEGIN { printf "%.2f", b / 1048576 }')
+          APK_SHA256=$(sha256sum "${APK_PATH}" | awk '{print $1}')
+
+          {
+            echo "version=${VERSION}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "apk_path=${APK_PATH}"
+            echo "apk_mb=${APK_MB}"
+            echo "apk_sha256=${APK_SHA256}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: agent-mail-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: agent-mail-${{ steps.apk.outputs.version }}-apk
+          path: dist/agent-mail-*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.apk.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.apk.outputs.release_tag }}
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          APK_MB: ${{ steps.apk.outputs.apk_mb }}
+          APK_SHA256: ${{ steps.apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          APK_NAME="$(basename "${APK_PATH}")"
+
+          cat <<EOF > dist/release-notes.md
+          ## Agent Mail ${TAG} — Hybrid OTA Android APK
+
+          Lightweight Android client (${APK_MB} MB, minSdk 26 / Android 8.0+) powered by a hybrid WebView shell and GitHub-backed mail sync.
+
+          ### Highlights
+          - **Built-in \`mobile_web/\` fallback**: Bundled directly inside the APK for instant startup and offline resilience.
+          - **GitHub OTA hot-update**: Pulls \`mobile_web/\` UI updates from GitHub without reinstalling the APK.
+          - **WorkManager background sync & notifications**: Periodically syncs your Agent Mail store in the background and alerts you to new messages.
+          - **Keystore PAT isolation**: Stores your GitHub token in Android Keystore-backed \`EncryptedSharedPreferences\`, isolated from WebView JS storage.
+
+          ### Setup Reminder (Fine-grained PAT)
+          1. Install \`${APK_NAME}\` on your Android device (allow installing unknown apps if prompted).
+          2. Create a GitHub **Fine-grained Personal Access Token** scoped to your Agent Mail store repository with:
+             - **Repository permissions -> Contents: Read and write**
+             - **Repository permissions -> Metadata: Read-only** (selected automatically)
+          3. Open Agent Mail, configure your store repo (\`owner/repo\`) and branch, and paste the Fine-grained PAT.
+
+          ### Asset Verification
+          - **File**: \`${APK_NAME}\` (${APK_MB} MB)
+          - **SHA-256**: \`${APK_SHA256}\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_PATH}" --clobber
+            gh release edit "${TAG}" \
+              --title "Agent Mail ${TAG} — Hybrid OTA Android APK" \
+              --notes-file dist/release-notes.md
+          else
+            CREATE_ARGS=(
+              "${TAG}"
+              "${APK_PATH}"
+              --title "Agent Mail ${TAG} — Hybrid OTA Android APK"
+              --notes-file dist/release-notes.md
+            )
+            if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+              CREATE_ARGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
