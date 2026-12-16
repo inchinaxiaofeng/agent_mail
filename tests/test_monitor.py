@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import tempfile
 import time
 import unittest
+from typing import List
 
+from agent_mail.monitor import main as monitor_main
 from agent_mail.monitor import (
     OWNER_STALE_SECONDS,
     format_event,
@@ -41,13 +45,34 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("Re: handoff", format_event(batch[0]))
         self.assertEqual(new_messages(self.store, "cc", [mine["thread_id"]], None, seen), [])
 
-    def test_no_thread_filter_reports_all_unread(self) -> None:
+    def test_reading_does_not_hide_a_message_only_ack_does(self) -> None:
         a = self.send(from_agent="agy", to=["cc"], subject="a", body="b")
         b = self.send(from_agent="codex", to=["cc"], subject="b", body="b")
         self.store.mark_messages("cc", [a["id"]], read=True)
+        self.store.mark_messages("cc", [b["id"]], ack=True)
         batch = new_messages(self.store, "cc", [], None, set())
-        self.assertEqual([m["id"] for m in batch], [b["id"]])
+        self.assertEqual([m["id"] for m in batch], [a["id"]])
 
+    def run_once(self) -> List[str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(monitor_main(["--as", "cc", "--once", "--sync-every", "0",
+                                           "--interval", "0", "--home", self.tmp.name]), 0)
+        return out.getvalue().splitlines()
+
+    def test_rearm_does_not_repeat_and_first_run_skips_history(self) -> None:
+        old = self.send(from_agent="agy", to=["cc"], subject="old", body="b")
+        self.store.mark_messages("cc", [old["id"]], read=True)  # seen under the old rule
+        first = self.send(from_agent="agy", to=["cc"], subject="first", body="b")
+
+        lines = self.run_once()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(first["id"][:12], lines[0])
+
+        second = self.send(from_agent="agy", to=["cc"], subject="second", body="b")
+        lines = self.run_once()  # a fresh process, like a re-armed Monitor
+        self.assertEqual(len(lines), 1)
+        self.assertIn(second["id"][:12], lines[0])
 
     def test_inbox_mode_skips_live_owned_threads_until_stale(self) -> None:
         mine = self.send(from_agent="cc", to=["agy"], subject="handoff", body="b")

@@ -439,7 +439,7 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                     },
                     "mark_read": {
                         "type": "boolean",
-                        "description": "Mark message as read for agent (default: true when agent is known).",
+                        "description": "Mark message as read for agent (default: false, same as the CLI).",
                     },
                     "ack": {
                         "type": "boolean",
@@ -853,12 +853,12 @@ class AgentMailMCPServer:
         if not msg_id:
             raise ValidationError("msg_id is required")
         agent_id = self._resolve_agent(args.get("agent"), required=False)
-        mark_read_raw = args.get("mark_read")
-        mark_read = (
-            bool(agent_id)
-            if mark_read_raw is None
-            else _as_bool(mark_read_raw, default=bool(agent_id))
-        )
+        # Same default as the CLI: reading never hides a message from others' monitors.
+        mark_read = _as_bool(args.get("mark_read"), default=False)
+        if mark_read and not agent_id:
+            raise ValidationError(
+                "agent is required when mark_read=true (pass 'agent' or configure --agent / AGENT_MAIL_AGENT)"
+            )
         ack = _as_bool(args.get("ack"), default=False)
         if ack and not agent_id:
             raise ValidationError(

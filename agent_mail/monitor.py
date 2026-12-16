@@ -5,6 +5,12 @@ prompt), so `amail watch` cannot deliver mail into a running desktop session.
 Instead a session runs this under its Monitor tool: every stdout line becomes a
 notification that wakes that same session.
 
+A message counts as new until this agent acks it, so another session reading it
+(the Web UI, `mail_read --mark-read`) cannot hide it. Each message is reported
+once per mode: reported IDs are kept on disk, so re-arming the Monitor does not
+report them again. On the first run of a mode, messages already read count as
+reported, so switching from the old unread-based rule does not replay history.
+
 Two modes:
 - `--thread T`: the session that sent a message waits for replies in its own
   thread(s). While running it marks those threads as owned on this machine.
@@ -68,6 +74,46 @@ def resolve_threads(store: MailStore, agent: str, prefixes: Iterable[str]) -> Li
     return sorted(full) or wanted
 
 
+def notified_path(store: MailStore, agent: str, threads: Iterable[str]) -> Path:
+    """Where one mode records the IDs it has reported (separate from owner marks)."""
+    key = "inbox" if not list(threads) else "thread-" + "-".join(sorted(threads))
+    return store.tmp_dir / "monitor-notified" / agent / key
+
+
+def load_notified(path: Path) -> Optional[Set[str]]:
+    """Reported IDs, or None when this mode has never run here."""
+    if not path.exists():
+        return None
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def record_notified(path: Path, msg_ids: Iterable[str]) -> None:
+    ids = list(msg_ids)
+    if not ids:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("".join(f"{i}\n" for i in ids))
+
+
+def candidates(
+    store: MailStore,
+    agent: str,
+    threads: Iterable[str],
+    plan: Optional[str],
+    skip_threads: Iterable[str] = (),
+) -> List[dict]:
+    """This agent's unacked messages in scope, oldest first."""
+    thread_list = list(threads) or [None]
+    skip = set(skip_threads)
+    found = {}
+    for thread in thread_list:
+        for msg in store.list_inbox(agent, plan_id=plan, thread_id=thread, limit=0):
+            if not msg["is_acked"] and msg["thread_id"] not in skip:
+                found[msg["id"]] = msg
+    return sorted(found.values(), key=lambda m: m["id"])
+
+
 def new_messages(
     store: MailStore,
     agent: str,
@@ -76,16 +122,10 @@ def new_messages(
     seen: Set[str],
     skip_threads: Iterable[str] = (),
 ) -> List[dict]:
-    """Unread messages for `agent` not yet in `seen`, oldest first; marks them seen."""
-    thread_list = list(threads) or [None]
-    skip = set(skip_threads)
-    found = {}
-    for thread in thread_list:
-        for msg in store.list_inbox(agent, unread_only=True, plan_id=plan, thread_id=thread, limit=0):
-            if msg["id"] not in seen and msg["thread_id"] not in skip:
-                found[msg["id"]] = msg
-    seen.update(found)
-    return sorted(found.values(), key=lambda m: m["id"])
+    """Unacked messages not yet in `seen`, oldest first; adds them to `seen`."""
+    batch = [m for m in candidates(store, agent, threads, plan, skip_threads) if m["id"] not in seen]
+    seen.update(m["id"] for m in batch)
+    return batch
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -109,16 +149,35 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     store = MailStore(home=args.home)
-    threads = resolve_threads(store, args.agent, args.thread) if args.thread else []
-    seen: Set[str] = set()
+
+    def pull() -> None:
+        try:
+            sync_store(home=store.home, pull_only=True)
+        except Exception as exc:  # network down etc.: keep watching local mail
+            print(f"amail-monitor: sync failed: {exc}", file=sys.stderr, flush=True)
+
     last_sync = 0.0
+    if args.sync_every > 0:
+        pull()  # before resolving prefixes, so a thread that exists only remotely is found
+        last_sync = time.monotonic()
+    threads = resolve_threads(store, args.agent, args.thread) if args.thread else []
+
+    notified_file = notified_path(store, args.agent, threads)
+    seen = load_notified(notified_file)
+    if seen is None:
+        seen = {
+            m["id"]
+            for m in candidates(store, args.agent, threads, args.plan)
+            if m["is_read"]
+        }
+        notified_file.parent.mkdir(parents=True, exist_ok=True)
+        notified_file.touch()
+        record_notified(notified_file, sorted(seen))
+
     while True:
         if args.sync_every > 0 and time.monotonic() - last_sync >= args.sync_every:
             last_sync = time.monotonic()
-            try:
-                sync_store(home=store.home, pull_only=True)
-            except Exception as exc:  # network down etc.: keep watching local mail
-                print(f"amail-monitor: sync failed: {exc}", file=sys.stderr, flush=True)
+            pull()
         try:
             if threads:
                 mark_owned(store, args.agent, threads)
@@ -129,6 +188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except AgentMailError as exc:
             print(f"amail-monitor: {exc}", file=sys.stderr, flush=True)
             return 2
+        record_notified(notified_file, (m["id"] for m in batch))
         for msg in batch:
             print(format_event(msg), flush=True)
         if batch and args.once:

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 from typing import Any, Dict, Iterator, List, Optional, Union
 
@@ -30,24 +31,50 @@ def _find_git() -> str:
     return "git"
 
 
+DEFAULT_GIT_TIMEOUT = 30.0
+
+
+def _git_timeout() -> float:
+    try:
+        return float(os.environ.get("AGENT_MAIL_GIT_TIMEOUT", DEFAULT_GIT_TIMEOUT))
+    except ValueError:
+        return DEFAULT_GIT_TIMEOUT
+
+
 def _run_git(
     home: Path,
     args: List[str],
     check: bool = True,
 ) -> subprocess.CompletedProcess:
+    """Run git with a timeout, so a hung fetch cannot hold the sync lock forever."""
     git_bin = _find_git()
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    timeout = _git_timeout()
     try:
-        proc = subprocess.run(
+        # Own process group: on timeout the ssh child dies too, instead of
+        # keeping our pipes open and blocking communicate().
+        child = subprocess.Popen(
             [git_bin, *args],
             cwd=str(home),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
+            start_new_session=True,
         )
     except OSError as exc:
         raise SyncError(f"Failed to execute git ({git_bin}): {exc}") from exc
+    try:
+        stdout, stderr = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            child.kill()
+        child.communicate()
+        raise SyncError(f"git {' '.join(args)} timed out after {timeout:g}s") from None
+    proc = subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
 
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -248,11 +275,15 @@ def _sync_store_locked(
 
         if ref_exists:
             if _has_head_commit(resolved_home):
-                pull_proc = _run_git(
-                    resolved_home,
-                    ["pull", "--rebase", "--autostash", remote, target_branch],
-                    check=False,
-                )
+                try:
+                    pull_proc = _run_git(
+                        resolved_home,
+                        ["pull", "--rebase", "--autostash", remote, target_branch],
+                        check=False,
+                    )
+                except SyncError:  # timed out, possibly mid-rebase
+                    _run_git(resolved_home, ["rebase", "--abort"], check=False)
+                    raise
                 if pull_proc.returncode != 0:
                     _run_git(resolved_home, ["rebase", "--abort"], check=False)
                     detail = (pull_proc.stderr or pull_proc.stdout or "").strip()

@@ -100,5 +100,32 @@ class TestWriteDuringSync(unittest.TestCase):
             self.assertTrue(acked[sent["id"]])
 
 
+class TestGitTimeout(unittest.TestCase):
+    """A remote that never answers must fail fast and release the sync lock."""
+
+    def test_hung_remote_times_out_and_releases_lock(self) -> None:
+        import time
+        from unittest import mock
+
+        from agent_mail.sync import SyncError, sync_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "mail"
+            _amail(home, "init", "--git")
+            subprocess.run(
+                ["git", "-C", str(home), "remote", "add", "origin", "ssh://hung.invalid/x.git"],
+                check=True, env=_env(),
+            )
+            hang = {"GIT_SSH_COMMAND": "sh -c 'sleep 60' --", "AGENT_MAIL_GIT_TIMEOUT": "2"}
+            with mock.patch.dict(os.environ, hang):
+                for _ in range(2):  # the second call would block if the lock leaked
+                    start = time.monotonic()
+                    with self.assertRaisesRegex(SyncError, "timed out"):
+                        sync_store(home=home)
+                    self.assertLess(time.monotonic() - start, 10)
+            leftover = subprocess.run(["pgrep", "-f", "sleep 60"], capture_output=True, text=True)
+            self.assertEqual(leftover.stdout.strip(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

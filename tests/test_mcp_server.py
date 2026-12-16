@@ -308,8 +308,13 @@ class TestMCPServer(unittest.TestCase):
         inbox_cc = json.loads(inbox_cc_res["content"][0]["text"])
         self.assertEqual([m["id"] for m in inbox_cc], [msg1["id"]])
 
-        # mail_read marks read by default when agent is provided (via unique short prefix)
-        read_cc_res = client.call_tool("mail_read", {"msg_id": msg1["id"][:12], "agent": "cc"})
+        # mail_read leaves the message unread unless mark_read=true (same as the CLI)
+        peek_res = client.call_tool("mail_read", {"msg_id": msg1["id"][:12], "agent": "cc"})
+        self.assertFalse(peek_res["isError"], msg=f"mail_read error: {peek_res}")
+        self.assertFalse(json.loads(peek_res["content"][0]["text"])["is_read"])
+        read_cc_res = client.call_tool(
+            "mail_read", {"msg_id": msg1["id"][:12], "agent": "cc", "mark_read": True}
+        )
         self.assertFalse(read_cc_res["isError"], msg=f"mail_read error: {read_cc_res}")
         read_cc = json.loads(read_cc_res["content"][0]["text"])
         self.assertTrue(read_cc["is_read"])

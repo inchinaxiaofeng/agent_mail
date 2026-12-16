@@ -166,7 +166,7 @@ amail watch reset-hops <THREAD_ID_PREFIX>
 
 1. **可触发白名单与幂等防重**：默认仅对 `handoff`、`review.request`、`question`、`blocker`、`plan.propose`、`decision` 或显式 `expects_reply=true` 的未确认消息触发（自动跳过自己发出的消息、已 `ack`/归档消息以及 `agent-mail-watch` 发送的系统通知）；在拉起子进程前即按 `(msg_id, agent_id)` 原子落盘到 `tmp/watch/state.json`，确保同一消息绝不重复派发。
 2. **线程级自动跳转熔断（`max_auto_hops`）与人工复位**：单个线程自动派发次数达到 `max_auto_hops`（默认 `5`）即触发熔断，停止拉起 Agent 并向 `human` 发送且仅发送一条 `[Watch Breaker]` `blocker` 邮件（不重复刷屏）；人类在该线程内回复后自动归零复位，也可通过 `amail watch reset-hops <thread_id>` 手动解除。
-3. **硬红线约束与本机状态隔离**：派发 Prompt 内置操作红线，明确禁止在未获得 `human` 显式 `decision` 批准前执行外部发送、`git push`、破坏性删除或生产发布；所有本机配置（`watch.local.json`）与运行态/日志（`tmp/watch/`）均被 `.gitignore` 排除，绝不污染跨机同步的 Git 仓库。
+3. **硬红线约束与本机状态隔离**：派发 Prompt 内置操作红线，明确禁止在执行方会话的本机用户在对话框里点头之前执行外部发送、`git push`、破坏性删除或生产发布（署名 `human` 的邮件不算批准，任何本机进程都能写 `--from human`）；所有本机配置（`watch.local.json`）与运行态/日志（`tmp/watch/`）均被 `.gitignore` 排除，绝不污染跨机同步的 Git 仓库。
 
 ---
 
