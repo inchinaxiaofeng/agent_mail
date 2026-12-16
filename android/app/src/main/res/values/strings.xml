@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Mail</string>
+    <string name="notification_channel_name">Agent Mail Alerts</string>
+    <string name="notification_channel_description">Notifications for unread blockers, questions, review requests, and actionable agent messages.</string>
+</resources>

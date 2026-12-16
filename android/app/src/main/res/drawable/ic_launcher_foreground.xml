@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized envelope + peer node badge -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M28,36C25.8,36 24,37.8 24,40V68C24,70.2 25.8,72 28,72H80C82.2,72 84,70.2 84,68V40C84,37.8 82.2,36 80,36H28ZM28,42L54,57L80,42V68H28V42ZM31.5,40H76.5L54,53L31.5,40Z" />
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M54,55L29,40.5L29,43.8L54,58.5L79,43.8L79,40.5Z" />
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M78,30m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
+</vector>

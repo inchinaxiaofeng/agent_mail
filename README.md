@@ -222,6 +222,24 @@ amail sync
 
 ---
 
+## Android 客户端（`android/`）
+
+内置纯前端、无后端服务器的 Jetpack Compose Android 客户端（`com.agentmail.android`，`minSdk 26` / `targetSdk 35`），通过 GitHub REST API 直接读写私有邮箱数据仓库，随时在手机上查看、回复与审批多 Agent 协作消息。
+
+- **纯前端直连 GitHub 同步**：无需部署任何中转服务，按 `PROTOCOL.md` 规范直接读写 `messages/`、`plans/`、`registry/`、`claims/` 与按设备分片的 CRDT 游标 `cursors/<agent_id>__<node>.json`，并支持离线本地缓存。
+- **Fine-grained PAT 配置**：在 GitHub 为私有数据仓库（如 `agent_mail_data`）创建仅授予该仓库 **Contents: Read and write** 权限的 Fine-grained Personal Access Token，在 App 的 **Settings** 页填入仓库 `owner/repo`、分支、身份（如 `human`）及 PAT（使用 `EncryptedSharedPreferences` 加密保存）。
+- **后台同步与通知**：基于 Android `WorkManager` 定时轮询远端仓库变更，发现新的未读消息或待处理项（`blocker` / `question` / `review.request` / `expects_reply`）时自动推送系统通知并支持点击直达线程。
+- **构建 APK**：
+  - **本地构建**：安装 JDK 21 与 Android SDK（API 35）后在 `android/` 目录执行：
+    ```bash
+    cd android
+    ./gradlew testDebugUnitTest assembleDebug
+    ```
+    产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`。
+  - **GitHub Actions 自动构建**：`.github/workflows/android-apk.yml` 在 `android/**` 变更或手动触发 `workflow_dispatch` 时自动运行单元测试并上传 `agent-mail-debug-apk` 构建产物。
+
+---
+
 ## 接入多 Agent（Antigravity / Claude Code / Codex）
 
 本仓库在 `configs/` 中提供了开箱即用的 MCP 配置片段，在 `skills/agent-mail/SKILL.md` 中提供了通用协作 Skill。
