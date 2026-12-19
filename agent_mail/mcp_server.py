@@ -9,6 +9,7 @@ from urllib.parse import unquote
 
 from . import __version__
 from .models import MESSAGE_TYPES, PLAN_STATUSES, PRIORITIES
+from .output import dump_compact_json, slim_send_receipt, slim_session_accept
 from .router import (
     MailRouter,
     OFFER_STATUSES,
@@ -74,7 +75,7 @@ def _tool_result(payload: Any, is_error: bool = False) -> Dict[str, Any]:
         "content": [
             {
                 "type": "text",
-                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                "text": dump_compact_json(payload),
             }
         ],
         "isError": is_error,
@@ -447,13 +448,23 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "description": "Include messages sent by this agent (default: false).",
                         "default": False,
                     },
+                    "include_archived": {
+                        "type": "boolean",
+                        "description": "Include archived messages (default: false).",
+                        "default": False,
+                    },
+                    "include_body": {
+                        "type": "boolean",
+                        "description": "Include full message bodies in summaries (default: false).",
+                        "default": False,
+                    },
                 },
                 "additionalProperties": False,
             },
         },
         {
             "name": "mail_read",
-            "description": "Read a single message by ID or unique prefix (marks read by default when agent is known).",
+            "description": "Read a single message by ID or unique prefix (does not mark read unless mark_read=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -962,7 +973,7 @@ class AgentMailMCPServer:
         return resolved
 
     # ------------------------------------------------------------------
-    # Tool implementations (16 tools)
+    # Tool implementations (22 tools)
     # ------------------------------------------------------------------
 
     def _tool_init(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1053,24 +1064,26 @@ class AgentMailMCPServer:
         assert from_agent is not None
         msg_type = _as_optional_str(args.get("msg_type"), "msg_type") or "note"
         priority = _as_optional_str(args.get("priority"), "priority") or "normal"
-        return self.store.send_message(
-            from_agent=from_agent,
-            to=args.get("to"),
-            subject=_as_str(args.get("subject"), "", "subject"),
-            body=_as_str(args.get("body"), "", "body"),
-            msg_type=msg_type,
-            cc=args.get("cc"),
-            plan_id=_as_optional_str(args.get("plan_id"), "plan_id"),
-            thread_id=_as_optional_str(args.get("thread_id"), "thread_id"),
-            reply_to=_as_optional_str(args.get("reply_to"), "reply_to"),
-            priority=priority,
-            expects_reply=_as_bool(args.get("expects_reply"), default=False),
-            repo=_as_str(args.get("repo"), "", "repo"),
-            branch=_as_str(args.get("branch"), "", "branch"),
-            commit=_as_str(args.get("commit"), "", "commit"),
-            touched_files=args.get("touched_files"),
-            refs=args.get("refs"),
-            target_session=_as_optional_str(args.get("target_session"), "target_session"),
+        return slim_send_receipt(
+            self.store.send_message(
+                from_agent=from_agent,
+                to=args.get("to"),
+                subject=_as_str(args.get("subject"), "", "subject"),
+                body=_as_str(args.get("body"), "", "body"),
+                msg_type=msg_type,
+                cc=args.get("cc"),
+                plan_id=_as_optional_str(args.get("plan_id"), "plan_id"),
+                thread_id=_as_optional_str(args.get("thread_id"), "thread_id"),
+                reply_to=_as_optional_str(args.get("reply_to"), "reply_to"),
+                priority=priority,
+                expects_reply=_as_bool(args.get("expects_reply"), default=False),
+                repo=_as_str(args.get("repo"), "", "repo"),
+                branch=_as_str(args.get("branch"), "", "branch"),
+                commit=_as_str(args.get("commit"), "", "commit"),
+                touched_files=args.get("touched_files"),
+                refs=args.get("refs"),
+                target_session=_as_optional_str(args.get("target_session"), "target_session"),
+            )
         )
 
     def _tool_inbox(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1233,9 +1246,11 @@ class AgentMailMCPServer:
         offer_id = _as_optional_str(args.get("offer_id"), "offer_id")
         if not offer_id:
             raise ValidationError("offer_id is required")
-        return self.router.accept_offer(
-            offer_id=offer_id,
-            session_id=_as_optional_str(args.get("session_id"), "session_id"),
+        return slim_session_accept(
+            self.router.accept_offer(
+                offer_id=offer_id,
+                session_id=_as_optional_str(args.get("session_id"), "session_id"),
+            )
         )
 
     def _tool_session_decline(self, args: Dict[str, Any]) -> Dict[str, Any]:

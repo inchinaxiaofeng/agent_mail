@@ -116,14 +116,18 @@ class TestGitTimeout(unittest.TestCase):
                 ["git", "-C", str(home), "remote", "add", "origin", "ssh://hung.invalid/x.git"],
                 check=True, env=_env(),
             )
-            hang = {"GIT_SSH_COMMAND": "sh -c 'sleep 60' --", "AGENT_MAIL_GIT_TIMEOUT": "2"}
+            marker = f"amail_git_timeout_test_{os.getpid()}"
+            hang = {
+                "GIT_SSH_COMMAND": f"sh -c 'sleep 60 # {marker}' --",
+                "AGENT_MAIL_GIT_TIMEOUT": "2",
+            }
             with mock.patch.dict(os.environ, hang):
                 for _ in range(2):  # the second call would block if the lock leaked
                     start = time.monotonic()
                     with self.assertRaisesRegex(SyncError, "timed out"):
                         sync_store(home=home)
                     self.assertLess(time.monotonic() - start, 10)
-            leftover = subprocess.run(["pgrep", "-f", "sleep 60"], capture_output=True, text=True)
+            leftover = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True)
             self.assertEqual(leftover.stdout.strip(), "")
 
 
