@@ -80,6 +80,18 @@
       </div>
     </header>
 
+    <!-- Global Claim Conflict Warning Banner -->
+    <div id="global-claim-conflicts-banner" class="global-conflict-banner" role="alert" hidden>
+      <div class="global-conflict-content">
+        <span class="global-conflict-icon" aria-hidden="true">&#9888;</span>
+        <div id="global-claim-conflicts-text" class="global-conflict-text"></div>
+      </div>
+      <div class="global-conflict-actions">
+        <button id="btn-view-claim-conflicts" class="btn btn-xs btn-danger-outline" type="button">Inspect Claims</button>
+        <button id="btn-dismiss-claim-conflicts" class="icon-btn icon-btn-xs" type="button" aria-label="Dismiss claim conflict warning" title="Dismiss">&times;</button>
+      </div>
+    </div>
+
     <!-- Main Body: Sidebar + Content -->
     <div class="workspace-shell">
       <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
@@ -403,6 +415,8 @@
                 </button>
               </div>
 
+              <div id="claims-active-conflicts-banner" class="conflict-banner" style="margin-bottom:12px" hidden></div>
+
               <div id="claims-container" class="claims-table-wrap"></div>
             </div>
           </div>
@@ -705,6 +719,9 @@
   <!-- Toast Stack -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
+  <script src="/static/vendor/marked.min.js" defer></script>
+  <script src="/static/vendor/purify.min.js" defer></script>
+  <script src="/static/vendor/mermaid.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

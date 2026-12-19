@@ -124,6 +124,9 @@ class TestWebStaticAndRouting(unittest.TestCase, _LiveWebServerMixin):
         self.assertIn(b"Agent Mail", body)
         self.assertIn(b"/static/app.js", body)
         self.assertIn(b"/static/app.css", body)
+        self.assertIn(b"/static/vendor/marked.min.js", body)
+        self.assertIn(b"/static/vendor/purify.min.js", body)
+        self.assertIn(b"/static/vendor/mermaid.min.js", body)
 
         status, headers, body = self._request_raw(self.base_url, "GET", "/index.html")
         self.assertEqual(status, 200)
@@ -138,6 +141,21 @@ class TestWebStaticAndRouting(unittest.TestCase, _LiveWebServerMixin):
         self.assertEqual(status, 200)
         self.assertIn("application/javascript", headers.get("Content-Type", ""))
         self.assertGreater(len(js), 100)
+
+        for vendor_file in ("marked.min.js", "purify.min.js", "mermaid.min.js"):
+            v_status, v_headers, v_js = self._request_raw(
+                self.base_url, "GET", f"/static/vendor/{vendor_file}"
+            )
+            self.assertEqual(v_status, 200)
+            self.assertIn("application/javascript", v_headers.get("Content-Type", ""))
+            self.assertGreater(len(v_js), 1000)
+
+            vh_status, vh_headers, vh_body = self._request_raw(
+                self.base_url, "HEAD", f"/static/vendor/{vendor_file}"
+            )
+            self.assertEqual(vh_status, 200)
+            self.assertEqual(vh_body, b"")
+            self.assertEqual(int(vh_headers.get("Content-Length", "0")), len(v_js))
 
         status, headers, head_body = self._request_raw(self.base_url, "HEAD", "/static/app.js")
         self.assertEqual(status, 200)
@@ -168,6 +186,15 @@ class TestWebStaticAndRouting(unittest.TestCase, _LiveWebServerMixin):
         status, data = self._request_json(self.base_url, "GET", "/static/..%5cweb.py")
         self.assertEqual(status, 403)
         self.assertEqual(data["code"], "forbidden")
+
+        # Vendor directory traversal & directory request
+        status, data = self._request_json(self.base_url, "GET", "/static/vendor/%2e%2e/%2e%2e/web.py")
+        self.assertEqual(status, 403)
+        self.assertEqual(data["code"], "forbidden")
+
+        status, data = self._request_json(self.base_url, "GET", "/static/vendor/")
+        self.assertEqual(status, 404)
+        self.assertEqual(data["code"], "not_found")
 
         # Missing static file -> 404
         status, data = self._request_json(self.base_url, "GET", "/static/missing-file.js")
@@ -240,6 +267,7 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
             {"is_repo", "remote", "branch", "commit", "dirty"},
         )
         self.assertFalse(ov["git"]["is_repo"])
+        self.assertEqual(ov["claim_conflicts"], [])
         self.assertEqual(
             ov["counts"],
             {
@@ -248,6 +276,7 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
                 "total_messages": 0,
                 "active_plans": 0,
                 "active_claims": 0,
+                "claim_conflicts": 0,
                 "peers": 0,
             },
         )
@@ -751,7 +780,7 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         self.assertEqual(len(pd["recent_messages"]), 3)
         self.assertEqual(len(pd["updates"]), 1)
 
-        # GET /api/claims with filters
+        # GET /api/claims with filters (also surfaces overlapping active conflicts)
         status, claims_res = self._request_json(
             self.base_url,
             "GET",
@@ -760,6 +789,18 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         )
         self.assertEqual(status, 200)
         self.assertEqual(len(claims_res["claims"]), 2)
+        self.assertEqual(len(claims_res["conflicts"]), 1)
+        self.assertEqual(set(claims_res["conflicts"][0]["agents"]), {"cc", "agy"})
+        self.assertEqual(claims_res["conflicts"][0]["repo"], "agent_mail")
+
+        # GET /api/overview also surfaces active claim conflicts
+        status, ov_conf = self._request_json(
+            self.base_url, "GET", "/api/overview", params={"agent": "human"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(ov_conf["counts"]["claim_conflicts"], 1)
+        self.assertEqual(len(ov_conf["claim_conflicts"]), 1)
+        self.assertEqual(set(ov_conf["claim_conflicts"][0]["agents"]), {"cc", "agy"})
 
         # Release by non-owner without force -> 400
         status, bad_rel = self._request_json(

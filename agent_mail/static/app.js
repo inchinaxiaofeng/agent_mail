@@ -1,6 +1,6 @@
 /* ==========================================================================
    Agent Mail — Human-in-the-Loop Mission Control Frontend
-   Zero-dependency vanilla JS, XSS-safe Markdown, live polling & TTL radar
+   Offline-first vanilla JS, XSS-safe GFM Markdown, Mermaid diagrams & TTL radar
    ========================================================================== */
 
 (function () {
@@ -50,6 +50,9 @@
     planDetail: null,
     peers: [],
     claims: [],
+    claimConflicts: [],
+    claimsConflicts: [],
+    dismissedConflictSig: "",
     claimsFilter: {
       repo: "",
       plan_id: "",
@@ -328,9 +331,218 @@
   }
 
   // --------------------------------------------------------------------------
-  // Strictly XSS-Safe Markdown Renderer
+  // Theme Helpers, GFM Markdown (marked + DOMPurify) & Mermaid Renderer
   // --------------------------------------------------------------------------
-  function renderInlineMarkdown(escapedLine) {
+  function getCurrentTheme() {
+    return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  }
+
+  function getMermaidTheme() {
+    return getCurrentTheme() === "dark" ? "dark" : "default";
+  }
+
+  const SAFE_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+  const SAFE_IMAGE_DATA_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=]+$/i;
+  const STANDARD_HTML_TAG_RE = /^<\/?(?:a|abbr|b|blockquote|br|code|dd|del|details|div|dl|dt|em|embed|form|h[1-6]|hr|i|iframe|img|input|ins|kbd|li|link|mark|meta|object|ol|option|p|pre|q|s|samp|script|select|small|span|strong|style|sub|summary|sup|table|tbody|td|textarea|th|thead|tr|u|ul)(?=[\s/>]|$)/i;
+
+  function isSafeHref(rawHref) {
+    const href = String(rawHref || "").replace(/[\u0000-\u001F\u007F]+/g, "").trim();
+    if (!href || href.startsWith("//")) return false;
+    if (href.startsWith("#") || href.startsWith("/") || href.startsWith("./") || href.startsWith("../")) {
+      return true;
+    }
+    const schemeMatch = href.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    if (!schemeMatch) {
+      return true;
+    }
+    const scheme = schemeMatch[1].toLowerCase() + ":";
+    if (!SAFE_URL_PROTOCOLS.has(scheme)) {
+      return false;
+    }
+    if (typeof URL === "function") {
+      try {
+        const parsed = new URL(href);
+        return SAFE_URL_PROTOCOLS.has(parsed.protocol);
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isSafeImageSrc(rawSrc) {
+    const src = String(rawSrc || "").replace(/[\u0000-\u001F\u007F]+/g, "").trim();
+    if (!src || src.startsWith("//")) return false;
+    if (SAFE_IMAGE_DATA_RE.test(src)) return true;
+    if (src.startsWith("/") || src.startsWith("./") || src.startsWith("../")) {
+      return true;
+    }
+    const schemeMatch = src.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    if (!schemeMatch) {
+      return true;
+    }
+    const scheme = schemeMatch[1].toLowerCase() + ":";
+    if (scheme !== "http:" && scheme !== "https:") {
+      return false;
+    }
+    if (typeof URL === "function") {
+      try {
+        const parsed = new URL(src);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  let markedInstance = null;
+  let domPurifyHooked = false;
+
+  function getMarkedInstance() {
+    if (markedInstance) return markedInstance;
+    if (typeof window.marked === "undefined" || !window.marked.Marked || !window.marked.Renderer) {
+      return null;
+    }
+
+    const renderer = new window.marked.Renderer();
+
+    renderer.code = function ({ text, lang }) {
+      const codeStr = String(text == null ? "" : text).replace(/\n$/, "");
+      const langToken = String(lang || "").trim().split(/\s+/)[0] || "";
+      if (langToken.toLowerCase() === "mermaid") {
+        return (
+          `<div class="md-mermaid-block" data-mermaid-state="pending">` +
+            `<div class="md-mermaid-header">` +
+              `<span class="md-mermaid-label">mermaid</span>` +
+              `<div class="md-mermaid-actions">` +
+                `<button type="button" class="md-mermaid-toggle" aria-expanded="false" title="Toggle Mermaid source">Source</button>` +
+                `<button type="button" class="md-mermaid-copy" title="Copy Mermaid source">Copy</button>` +
+              `</div>` +
+            `</div>` +
+            `<div class="md-mermaid-viewport"><div class="md-mermaid-loading">Rendering diagram…</div></div>` +
+            `<pre class="md-mermaid-source" hidden><code>${escapeHtml(codeStr)}</code></pre>` +
+          `</div>`
+        );
+      }
+      const cleanLang = escapeHtml(langToken || "code");
+      const langClass = langToken ? ` class="language-${escapeHtml(langToken)}"` : "";
+      return (
+        `<div class="md-code-block">` +
+          `<div class="md-code-header"><span>${cleanLang}</span><button type="button" class="md-code-copy">Copy</button></div>` +
+          `<pre><code${langClass}>${escapeHtml(codeStr)}</code></pre>` +
+        `</div>`
+      );
+    };
+
+    renderer.link = function ({ href, title, text, tokens, autolink }) {
+      const labelHtml = autolink
+        ? escapeHtml(text || "")
+        : (tokens ? this.parser.parseInline(tokens) : escapeHtml(text || ""));
+      if (!isSafeHref(href)) {
+        return labelHtml;
+      }
+      const cleanHref = String(href).trim();
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+      const isExternal = /^https?:\/\//i.test(cleanHref);
+      const targetAttr = isExternal ? ` target="_blank" rel="noopener noreferrer"` : ` rel="noopener noreferrer"`;
+      return `<a href="${escapeHtml(cleanHref)}"${titleAttr}${targetAttr}>${labelHtml}</a>`;
+    };
+
+    renderer.image = function ({ href, title, text, tokens }) {
+      const altText = tokens
+        ? this.parser.parseInline(tokens, this.parser.textRenderer)
+        : String(text || "");
+      if (!isSafeImageSrc(href)) {
+        return altText ? escapeHtml(`[image: ${altText}]`) : "";
+      }
+      const cleanSrc = String(href).trim();
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+      return `<img src="${escapeHtml(cleanSrc)}" alt="${escapeHtml(altText)}"${titleAttr} loading="lazy">`;
+    };
+
+    renderer.listitem = function (item) {
+      const cls = item && item.task ? ` class="task-item"` : "";
+      return `<li${cls}>${this.parser.parse(item.tokens || [])}</li>\n`;
+    };
+
+    renderer.html = function ({ text }) {
+      const raw = String(text == null ? "" : text);
+      if (/^\s*<!--[\s\S]*-->\s*$/.test(raw)) {
+        return "";
+      }
+      if (STANDARD_HTML_TAG_RE.test(raw.trim())) {
+        return raw;
+      }
+      return escapeHtml(raw);
+    };
+
+    markedInstance = new window.marked.Marked({
+      gfm: true,
+      breaks: true,
+      renderer,
+    });
+    return markedInstance;
+  }
+
+  function ensureDomPurifyConfigured() {
+    if (typeof window.DOMPurify === "undefined" || typeof window.DOMPurify.sanitize !== "function") {
+      return false;
+    }
+    if (!domPurifyHooked && typeof window.DOMPurify.addHook === "function") {
+      domPurifyHooked = true;
+      window.DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+        if (!node || !node.tagName) return;
+        const tag = node.tagName.toLowerCase();
+        if (tag === "a") {
+          const href = node.getAttribute("href");
+          if (href && !isSafeHref(href)) {
+            node.removeAttribute("href");
+          }
+          if (node.getAttribute("target") === "_blank") {
+            node.setAttribute("rel", "noopener noreferrer");
+          }
+        } else if (tag === "img") {
+          const src = node.getAttribute("src");
+          if (!src || !isSafeImageSrc(src)) {
+            node.remove();
+          }
+        } else if (tag === "input") {
+          const type = (node.getAttribute("type") || "").toLowerCase();
+          if (type !== "checkbox") {
+            node.remove();
+          } else {
+            node.setAttribute("disabled", "");
+          }
+        }
+      });
+    }
+    return true;
+  }
+
+  function sanitizeHtml(dirtyHtml) {
+    if (!ensureDomPurifyConfigured()) return null;
+    return window.DOMPurify.sanitize(dirtyHtml, {
+      FORBID_TAGS: [
+        "script",
+        "style",
+        "iframe",
+        "object",
+        "embed",
+        "form",
+        "textarea",
+        "select",
+        "option",
+        "meta",
+        "link",
+        "base",
+      ],
+      FORBID_ATTR: ["style"],
+      ADD_ATTR: ["target"],
+    });
+  }
+
+  function renderInlineFallbackMarkdown(escapedLine) {
     const codeSpans = [];
     let s = escapedLine.replace(/`([^`\n]+)`/g, (_, code) => {
       const idx = codeSpans.length;
@@ -359,7 +571,7 @@
     return s;
   }
 
-  function renderMarkdown(rawText) {
+  function renderFallbackMarkdown(rawText) {
     const src = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
     if (!src.trim()) {
       return `<p class="markdown-empty">No content.</p>`;
@@ -380,7 +592,6 @@
       return `\n\u0000CODEBLOCK_${idx}\u0000\n`;
     });
 
-    // Store raw code texts on a weakly accessible map? Better: copy from DOM sibling <pre><code>
     const lines = escapeHtml(withPlaceholders).split("\n");
     const html = [];
     let i = 0;
@@ -393,7 +604,7 @@
       let trimmed = line.trim();
       if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
       if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-      return trimmed.split("|").map((c) => renderInlineMarkdown(c.trim()));
+      return trimmed.split("|").map((c) => renderInlineFallbackMarkdown(c.trim()));
     }
 
     while (i < lines.length) {
@@ -424,7 +635,7 @@
       const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
       if (hMatch) {
         const level = hMatch[1].length;
-        html.push(`<h${level}>${renderInlineMarkdown(hMatch[2])}</h${level}>`);
+        html.push(`<h${level}>${renderInlineFallbackMarkdown(hMatch[2])}</h${level}>`);
         i++;
         continue;
       }
@@ -450,7 +661,7 @@
       if (/^&gt;\s?/.test(trimmed)) {
         const quoteLines = [];
         while (i < lines.length && /^&gt;\s?/.test(lines[i].trim())) {
-          quoteLines.push(renderInlineMarkdown(lines[i].trim().replace(/^&gt;\s?/, "")));
+          quoteLines.push(renderInlineFallbackMarkdown(lines[i].trim().replace(/^&gt;\s?/, "")));
           i++;
         }
         html.push(`<blockquote>${quoteLines.join("<br>")}</blockquote>`);
@@ -465,9 +676,9 @@
           const taskMatch = itemText.match(/^\[([ xX])\]\s+(.*)$/);
           if (taskMatch) {
             const checked = taskMatch[1].toLowerCase() === "x" ? " checked" : "";
-            items.push(`<li class="task-item"><input type="checkbox" disabled${checked}>${renderInlineMarkdown(taskMatch[2])}</li>`);
+            items.push(`<li class="task-item"><input type="checkbox" disabled${checked}>${renderInlineFallbackMarkdown(taskMatch[2])}</li>`);
           } else {
-            items.push(`<li>${renderInlineMarkdown(itemText)}</li>`);
+            items.push(`<li>${renderInlineFallbackMarkdown(itemText)}</li>`);
           }
           i++;
         }
@@ -480,7 +691,7 @@
         const items = [];
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
           const itemText = lines[i].trim().replace(/^\d+\.\s+/, "");
-          items.push(`<li>${renderInlineMarkdown(itemText)}</li>`);
+          items.push(`<li>${renderInlineFallbackMarkdown(itemText)}</li>`);
           i++;
         }
         html.push(`<ol>${items.join("")}</ol>`);
@@ -502,13 +713,157 @@
         if (lines[i].includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
           break;
         }
-        paraLines.push(renderInlineMarkdown(lines[i]));
+        paraLines.push(renderInlineFallbackMarkdown(lines[i]));
         i++;
       }
       html.push(`<p>${paraLines.join("<br>")}</p>`);
     }
 
     return html.join("\n");
+  }
+
+  function renderMarkdown(rawText) {
+    const src = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
+    if (!src.trim()) {
+      return `<p class="markdown-empty">No content.</p>`;
+    }
+
+    const md = getMarkedInstance();
+    if (md && ensureDomPurifyConfigured()) {
+      try {
+        const parsed = md.parse(src);
+        const clean = sanitizeHtml(parsed);
+        if (typeof clean === "string") {
+          return clean || `<p class="markdown-empty">No content.</p>`;
+        }
+      } catch (err) {
+        console.warn("Markdown render error, falling back:", err);
+      }
+    }
+    return renderFallbackMarkdown(src);
+  }
+
+  const mermaidSvgCache = new Map();
+  let mermaidInitTheme = null;
+  let mermaidRenderCounter = 0;
+  let mermaidGenCounter = 0;
+  let mermaidQueue = Promise.resolve();
+
+  function cleanupMermaidTempNodes(renderId) {
+    try {
+      const el = document.getElementById(renderId);
+      if (el) el.remove();
+      const dEl = document.getElementById(`d${renderId}`);
+      if (dEl) dEl.remove();
+    } catch (_) {}
+  }
+
+  function renderMermaidDiagrams(root, { force = false } = {}) {
+    if (!root) return Promise.resolve();
+    const blocks = $$(".md-mermaid-block", root);
+    if (!blocks.length) return Promise.resolve();
+
+    if (typeof window.mermaid === "undefined" || typeof window.mermaid.render !== "function") {
+      for (const block of blocks) {
+        const viewport = block.querySelector(".md-mermaid-viewport");
+        const srcPre = block.querySelector(".md-mermaid-source");
+        const toggleBtn = block.querySelector(".md-mermaid-toggle");
+        if (viewport) {
+          viewport.innerHTML = `<div class="md-mermaid-loading">Mermaid renderer unavailable — showing source.</div>`;
+        }
+        if (srcPre) srcPre.hidden = false;
+        if (toggleBtn) {
+          toggleBtn.textContent = "Hide Source";
+          toggleBtn.setAttribute("aria-expanded", "true");
+        }
+        block.dataset.mermaidState = "fallback";
+      }
+      return Promise.resolve();
+    }
+
+    const gen = String(++mermaidGenCounter);
+    root.dataset.mermaidGen = gen;
+    const mTheme = getMermaidTheme();
+    const pending = [];
+
+    for (const block of blocks) {
+      if (!force && block.dataset.mermaidState === "done" && block.dataset.mermaidRenderedTheme === mTheme) {
+        continue;
+      }
+      const codeEl = block.querySelector(".md-mermaid-source code");
+      const viewport = block.querySelector(".md-mermaid-viewport");
+      if (!codeEl || !viewport) continue;
+
+      const source = codeEl.textContent || "";
+      const cacheKey = `${mTheme}\n${source}`;
+      if (mermaidSvgCache.has(cacheKey)) {
+        viewport.innerHTML = mermaidSvgCache.get(cacheKey);
+        block.dataset.mermaidState = "done";
+        block.dataset.mermaidRenderedTheme = mTheme;
+        const srcPre = block.querySelector(".md-mermaid-source");
+        const toggleBtn = block.querySelector(".md-mermaid-toggle");
+        if (srcPre && toggleBtn && toggleBtn.getAttribute("aria-expanded") !== "true") {
+          srcPre.hidden = true;
+        }
+      } else {
+        pending.push({ block, viewport, source, cacheKey });
+      }
+    }
+
+    if (!pending.length) return Promise.resolve();
+
+    mermaidQueue = mermaidQueue
+      .then(async () => {
+        if (root.dataset.mermaidGen !== gen || !root.isConnected) return;
+        if (mermaidInitTheme !== mTheme) {
+          window.mermaid.initialize({
+            startOnLoad: false,
+            theme: mTheme,
+            securityLevel: "strict",
+            suppressErrorRendering: true,
+          });
+          mermaidInitTheme = mTheme;
+        }
+
+        for (const item of pending) {
+          if (root.dataset.mermaidGen !== gen || !item.block.isConnected) return;
+          const renderId = `amail-mermaid-${++mermaidRenderCounter}`;
+          try {
+            const result = await window.mermaid.render(renderId, item.source);
+            if (root.dataset.mermaidGen !== gen || !item.block.isConnected) return;
+            const svgHtml = result && typeof result.svg === "string" ? result.svg : "";
+            if (!svgHtml) throw new Error("Empty SVG output from Mermaid");
+            mermaidSvgCache.set(item.cacheKey, svgHtml);
+            item.viewport.innerHTML = svgHtml;
+            if (result && typeof result.bindFunctions === "function") {
+              result.bindFunctions(item.viewport);
+            }
+            item.block.dataset.mermaidState = "done";
+            item.block.dataset.mermaidRenderedTheme = mTheme;
+          } catch (err) {
+            cleanupMermaidTempNodes(renderId);
+            if (root.dataset.mermaidGen !== gen || !item.block.isConnected) return;
+            const msg = err && err.message ? err.message : String(err || "Invalid Mermaid syntax");
+            item.viewport.innerHTML =
+              `<div class="md-mermaid-error">` +
+                `<div class="md-mermaid-error-title">Mermaid syntax error</div>` +
+                `<div class="md-mermaid-error-msg">${escapeHtml(msg)}</div>` +
+              `</div>`;
+            item.block.dataset.mermaidState = "error";
+            item.block.dataset.mermaidRenderedTheme = mTheme;
+            const srcPre = item.block.querySelector(".md-mermaid-source");
+            const toggleBtn = item.block.querySelector(".md-mermaid-toggle");
+            if (srcPre) srcPre.hidden = false;
+            if (toggleBtn) {
+              toggleBtn.textContent = "Hide Source";
+              toggleBtn.setAttribute("aria-expanded", "true");
+            }
+          }
+        }
+      })
+      .catch(() => {});
+
+    return mermaidQueue;
   }
 
   // --------------------------------------------------------------------------
@@ -586,8 +941,13 @@
     try {
       localStorage.setItem("agent_mail_theme", next);
     } catch (_) {}
-    // Re-render views so custom deterministic agent HSL hues adapt to new theme
+    // Re-render views so custom deterministic agent HSL hues and Mermaid diagrams adapt to new theme
     renderCurrentView();
+    const composeModal = $("modal-compose");
+    const composePreview = $("compose-body-preview");
+    if (composeModal && !composeModal.hidden && composePreview && !composePreview.hidden) {
+      renderMermaidDiagrams(composePreview, { force: true });
+    }
   }
 
   function renderPersonaSelect() {
@@ -670,6 +1030,50 @@
     setBadge("count-total", c.total_messages || 0, false);
     setBadge("count-plans", c.active_plans || 0, false);
     setBadge("count-claims", c.active_claims || 0, false);
+
+    // Overlapping active claim conflicts banner
+    state.claimConflicts = Array.isArray(ov.claim_conflicts) ? ov.claim_conflicts : [];
+    renderGlobalClaimConflictsBanner();
+  }
+
+  function conflictSignature(conflicts) {
+    return (conflicts || [])
+      .map((c) => `${c.repo || ""}:${(c.claim_ids || []).join(",")}`)
+      .sort()
+      .join("|");
+  }
+
+  function renderGlobalClaimConflictsBanner() {
+    const banner = $("global-claim-conflicts-banner");
+    const textEl = $("global-claim-conflicts-text");
+    if (!banner || !textEl) return;
+
+    const conflicts = state.claimConflicts || [];
+    if (!conflicts.length) {
+      state.dismissedConflictSig = "";
+      banner.hidden = true;
+      textEl.innerHTML = "";
+      return;
+    }
+
+    const sig = conflictSignature(conflicts);
+    if (state.dismissedConflictSig && state.dismissedConflictSig === sig) {
+      banner.hidden = true;
+      return;
+    }
+
+    const summaryItems = conflicts.slice(0, 2).map((conf) => {
+      const agents = (conf.agents || []).map((a) => escapeHtml(a)).join(" vs ");
+      const paths = (conf.overlapping_paths || [])
+        .slice(0, 2)
+        .map((p) => `<code>${escapeHtml(p.path_a === p.path_b ? p.path_a : `${p.path_a} ↔ ${p.path_b}`)}</code>`)
+        .join(", ");
+      return `<strong>${escapeHtml(conf.repo || "repo")}</strong> (${agents}${paths ? `: ${paths}` : ""})`;
+    });
+    const extra = conflicts.length > 2 ? ` +${conflicts.length - 2} more` : "";
+    const countLabel = `${conflicts.length} overlapping active claim conflict${conflicts.length === 1 ? "" : "s"}`;
+    textEl.innerHTML = `<strong>${escapeHtml(countLabel)}:</strong> ${summaryItems.join(" · ")}${escapeHtml(extra)}`;
+    banner.hidden = false;
   }
 
   function setBadge(id, value, isAttention) {
@@ -905,7 +1309,7 @@
       if (isSwitchingThread) {
         populateReplyDefaultsFromThread(messages);
       }
-      renderThreadDetail({ scrollToBottom });
+      renderThreadDetail({ scrollToBottom, preserveScroll: !isSwitchingThread });
 
       if (markRead) {
         // Refresh unread counts & message list subtly after marking read
@@ -961,7 +1365,7 @@
     $("reply-expects").checked = false;
   }
 
-  function renderThreadDetail({ scrollToBottom = false } = {}) {
+  function renderThreadDetail({ scrollToBottom = false, preserveScroll = false } = {}) {
     const msgs = state.threadMessages;
     if (!msgs.length) {
       $("thread-empty-state").hidden = false;
@@ -1015,7 +1419,9 @@
     btnArchive.title = allArchived ? "Thread is archived" : "Archive thread (E)";
 
     const listEl = $("thread-messages");
+    const prevScrollTop = listEl.scrollTop;
     listEl.innerHTML = msgs.map((m) => renderThreadMessageCard(m)).join("");
+    const mermaidPromise = renderMermaidDiagrams(listEl);
 
     updateReplyHint();
     renderReplyChips();
@@ -1023,6 +1429,15 @@
 
     if (scrollToBottom) {
       listEl.scrollTop = listEl.scrollHeight;
+      if (mermaidPromise && typeof mermaidPromise.then === "function") {
+        mermaidPromise.then(() => {
+          if (listEl.isConnected) listEl.scrollTop = listEl.scrollHeight;
+        });
+      }
+    } else if (preserveScroll) {
+      listEl.scrollTop = prevScrollTop;
+    } else {
+      listEl.scrollTop = 0;
     }
   }
 
@@ -1365,6 +1780,23 @@
       .join("");
   }
 
+  function planDetailSignature(p) {
+    if (!p) return "";
+    return JSON.stringify([
+      p.plan_id,
+      p.status,
+      p.title,
+      p.body,
+      p.updated_at,
+      p.participants,
+      p.updates.map((u) => [u.id, u.note, u.status]),
+      p.active_claims.map((c) => [c.claim_id, c.status, c.expires_at]),
+      p.recent_messages.map((m) => [m.id, m.timestamp]),
+      state.persona,
+      getCurrentTheme(),
+    ]);
+  }
+
   async function openPlanDetail(planId, { silent = false } = {}) {
     if (!planId) return;
     state.selectedPlanId = planId;
@@ -1372,8 +1804,12 @@
     renderPlansList();
     try {
       const data = await apiRequest(`/api/plans/${encodeURIComponent(planId)}?recent_messages=30`);
-      state.planDetail = normPlan(data.plan);
-      renderPlanDetail();
+      const nextPlan = normPlan(data.plan);
+      const unchanged = silent && state.planDetail && planDetailSignature(state.planDetail) === planDetailSignature(nextPlan);
+      state.planDetail = nextPlan;
+      if (!unchanged) {
+        renderPlanDetail();
+      }
     } catch (err) {
       if (!silent) showToast(`Failed to load plan: ${err.message}`, "error");
     }
@@ -1594,6 +2030,8 @@
         btn.textContent = "Post Plan Update";
       }
     });
+
+    renderMermaidDiagrams(shell);
   }
 
   function filterMailByPlan(planId) {
@@ -1643,6 +2081,7 @@
     };
     const data = await apiRequest(`/api/claims${qs(params)}`);
     state.claims = (data.claims || []).map(normClaim);
+    state.claimsConflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
     if (state.section === "peers") renderClaimsTable();
   }
 
@@ -1707,7 +2146,39 @@
     return `<span class="ttl-badge ${cls}" data-claim-expires="${escapeHtml(c.expires_at)}" title="Expires ${escapeHtml(formatExactTime(c.expires_at))}">${escapeHtml(formatDurationRemaining(rem))}</span>`;
   }
 
+  function renderClaimsActiveConflicts() {
+    const banner = $("claims-active-conflicts-banner");
+    if (!banner) return;
+    const conflicts = state.claimsConflicts || [];
+    if (!conflicts.length) {
+      banner.hidden = true;
+      banner.innerHTML = "";
+      return;
+    }
+    banner.innerHTML = `
+      <div class="conflict-banner-title">Overlapping Active Claim Conflicts (${conflicts.length})</div>
+      ${conflicts
+        .map((conf) => {
+          const agents = (conf.agents || []).map((a) => renderAgentBadge(a, "agent-sm")).join(" vs ");
+          const overlaps = (conf.overlapping_paths || [])
+            .map((p) => `<code>${escapeHtml(p.path_a === p.path_b ? p.path_a : `${p.path_a} ↔ ${p.path_b}`)}</code>`)
+            .join(", ");
+          return `
+            <div class="conflict-item">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="mono" style="font-weight:600">${escapeHtml(conf.repo || "")}</span>
+                ${agents}
+              </div>
+              <div>Overlapping paths: ${overlaps}</div>
+            </div>`;
+        })
+        .join("")}
+    `;
+    banner.hidden = false;
+  }
+
   function renderClaimsTable() {
+    renderClaimsActiveConflicts();
     const wrap = $("claims-container");
     if (!state.claims.length) {
       wrap.innerHTML = `
@@ -1907,6 +2378,7 @@
       pv.innerHTML = renderMarkdown(ta.value);
       ta.hidden = true;
       pv.hidden = false;
+      renderMermaidDiagrams(pv);
     } else {
       ta.hidden = false;
       pv.hidden = true;
@@ -2273,7 +2745,7 @@
     renderPersonaSelect();
     if (state.section === "mail") {
       renderMailList();
-      if (state.threadMessages.length) renderThreadDetail();
+      if (state.threadMessages.length) renderThreadDetail({ preserveScroll: true });
     } else if (state.section === "plans") {
       renderPlansList();
       if (state.planDetail) renderPlanDetail();
@@ -2466,6 +2938,33 @@
         return;
       }
 
+      // Mermaid source copy button
+      const copyMermaidBtn = e.target.closest(".md-mermaid-copy");
+      if (copyMermaidBtn) {
+        const srcCode = copyMermaidBtn.closest(".md-mermaid-block")?.querySelector(".md-mermaid-source code");
+        if (srcCode && navigator.clipboard) {
+          navigator.clipboard.writeText(srcCode.textContent || "").then(() => {
+            copyMermaidBtn.textContent = "Copied";
+            setTimeout(() => (copyMermaidBtn.textContent = "Copy"), 1400);
+          });
+        }
+        return;
+      }
+
+      // Mermaid source toggle button
+      const toggleMermaidBtn = e.target.closest(".md-mermaid-toggle");
+      if (toggleMermaidBtn) {
+        const block = toggleMermaidBtn.closest(".md-mermaid-block");
+        const srcPre = block?.querySelector(".md-mermaid-source");
+        if (srcPre) {
+          const isOpen = !srcPre.hidden;
+          srcPre.hidden = isOpen;
+          toggleMermaidBtn.textContent = isOpen ? "Source" : "Hide Source";
+          toggleMermaidBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
+        }
+        return;
+      }
+
       // Copy text chip (commit SHA, plan ID)
       const copyTextBtn = e.target.closest("[data-copy-text]");
       if (copyTextBtn) {
@@ -2560,6 +3059,22 @@
     });
 
     // Peers & Claims View
+    const btnViewConflicts = $("btn-view-claim-conflicts");
+    if (btnViewConflicts) {
+      btnViewConflicts.addEventListener("click", () => {
+        navigate("peers");
+        const claimsEl = $("claims-active-conflicts-banner") || $("claims-container");
+        if (claimsEl) claimsEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+    const btnDismissConflicts = $("btn-dismiss-claim-conflicts");
+    if (btnDismissConflicts) {
+      btnDismissConflicts.addEventListener("click", () => {
+        state.dismissedConflictSig = conflictSignature(state.claimConflicts);
+        const banner = $("global-claim-conflicts-banner");
+        if (banner) banner.hidden = true;
+      });
+    }
     $("btn-quick-register-human").addEventListener("click", quickRegisterCurrentPersona);
     $("btn-open-register-peer").addEventListener("click", openRegisterPeerModal);
     $("btn-open-acquire-claim").addEventListener("click", () => openAcquireClaimModal());
