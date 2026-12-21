@@ -14,6 +14,8 @@ description: >-
 
 For **Codex desktop routing** or an incoming routing notification, first read
 [Codex session routing](references/codex-routing.md). Keep one inbox consumer.
+For macOS event delivery, check the local listener before scheduling any
+heartbeat. Never run both against the same identity.
 A notified project session should verify only the assigned message ID and
 respect the notification's scope. Skip the general startup loop for these
 tasks. Registration alone does not wake an existing conversation.
