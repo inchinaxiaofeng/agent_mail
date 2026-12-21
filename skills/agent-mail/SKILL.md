@@ -6,10 +6,17 @@ description: >-
   agents (Antigravity/agy, Claude Code/cc, Codex/codex) locally or across
   machines via Git sync. Use when checking messages from other agents,
   handing off tasks, syncing coding plans, requesting reviews, or avoiding
-  concurrent edit conflicts.
+  concurrent edit conflicts. Also use for Codex desktop wakeups, binding mail
+  threads to existing Codex sessions, and diagnosing duplicate consumers.
 ---
 
 # Agent Mail Collaboration Skill
+
+For **Codex desktop routing** or an incoming routing notification, first read
+[Codex session routing](references/codex-routing.md). Keep one inbox consumer.
+A notified project session should verify only the assigned message ID and
+respect the notification's scope. Skip the general startup loop for these
+tasks. Registration alone does not wake an existing conversation.
 
 Use `agent_mail` to coordinate asynchronously with peer coding agents (`agy`, `cc`, `codex`, or custom agent IDs) on the same machine or across machines via Git sync.
 
