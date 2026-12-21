@@ -135,6 +135,10 @@ $AMAIL claim release <CLAIM_ID_PREFIX> --as cc
 - **Peers & File Claims 雷达**：查看已注册节点/成员并一键登记当前身份，实时倒计时监控活跃文件租约 TTL，支持申请租约（冲突时高亮 `409` 详情并允许强制覆盖）及释放/强制释放。
 - **Git Sync**：顶部栏实时展示仓库分支、提交与脏状态，支持一键触发 `Sync Now`（commit → `pull --rebase` → push）与 5 秒自动轮询刷新。
 
+### macOS 悬浮窗
+
+[Agent Mail Float](./macos/README.md) 在 macOS 26 及以上版本使用原生 Liquid Glass 显示 `human` 邮箱。可独立使用，也可接入 Clawd Float 共享灵动岛。沿用默认端口的本机 Web 服务。
+
 ---
 
 ## 邮件自动触发（`amail watch`）

@@ -1,0 +1,234 @@
+import Cocoa
+import WebKit
+
+// Never follow a service redirect, including while the web view is suspended.
+private final class LocalOnly: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+struct MailStatus: Equatable {
+    var unread = 0
+    var online = false
+    var expanded = false
+    var payload: [String:Any] { ["unread":unread, "expanded":expanded, "online":online] }
+}
+
+@MainActor final class Island {
+    static let host = Notification.Name("local.clawdstudio.island.host.v1")
+    static let command = Notification.Name("local.clawdstudio.island.command.v1")
+    static let mail = Notification.Name("local.clawdstudio.island.mail.v1")
+    var anchor: NSRect?
+    var lastSeen: Date?
+    var standaloneVisible = true
+    var startup = true
+    var presented = false
+    var folded = false
+    var status = MailStatus()
+    var lastPost: MailStatus?
+    var lastOverview = Date.distantPast
+    var refreshing = false
+    var pulse: Timer?
+    var expiry: Timer?
+    let session = URLSession(configuration: .ephemeral, delegate: LocalOnly(), delegateQueue: nil)
+    #if TEST
+    var simulatedPosts = [[String:Any]]()
+    #endif
+
+    static func bool(_ value: Any?) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
+    static func screen(_ rect: NSRect) -> NSScreen? {
+        func area(_ screen: NSScreen) -> CGFloat {
+            let part = screen.frame.intersection(rect)
+            return part.isNull ? 0 : part.width * part.height
+        }
+        return NSScreen.screens.filter { area($0) > 0 }.max { area($0) < area($1) }
+    }
+
+    static func frame(_ value: Any?) -> NSRect? {
+        guard let text = value as? String, text.count < 200, text.hasPrefix("{{"), text.hasSuffix("}}") else { return nil }
+        let rect = NSRectFromString(text)
+        guard [rect.minX,rect.minY,rect.width,rect.height].allSatisfy({ $0.isFinite && abs($0)<100000 }),
+              rect.width > 0, rect.height > 0, screen(rect) != nil else { return nil }
+        return rect
+    }
+
+    static func layout(_ anchor: NSRect, in bounds: NSRect, height: CGFloat) -> NSRect {
+        let w = min(width,bounds.width)
+        let x = max(bounds.minX,min(anchor.midX - w/2,bounds.maxX-w))
+        let top = min(bounds.maxY,anchor.minY-6)
+        let below = top-bounds.minY
+        let above = bounds.maxY-anchor.maxY-6
+        if below >= height {
+            return NSRect(x:x,y:top-height,width:w,height:height)
+        }
+        if anchor.maxX+6+w <= bounds.maxX || anchor.minX-6-w >= bounds.minX {
+            let side = anchor.maxX+6+w <= bounds.maxX ? anchor.maxX+6 : anchor.minX-6-w
+            let h = min(height,bounds.height)
+            return NSRect(x:side,y:max(bounds.minY,min(bounds.maxY,anchor.maxY)-h),width:w,height:h)
+        }
+        let h = min(height,max(min(90,bounds.height),below,above))
+        let y = above > below ? anchor.maxY+6 : top-h
+        return NSRect(x:x,y:max(bounds.minY,min(y,bounds.maxY-h)),width:w,height:h)
+    }
+}
+
+extension PanelApp {
+    func connectIsland() {
+        #if !TEST
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector:#selector(hostChanged(_:)), name:Island.host, object:nil, suspensionBehavior:.deliverImmediately)
+        center.addObserver(self, selector:#selector(commandReceived(_:)), name:Island.command, object:nil, suspensionBehavior:.deliverImmediately)
+        let pulse = Timer(timeInterval:2, repeats:true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.heartbeat() }
+        }
+        island.pulse = pulse
+        RunLoop.main.add(pulse,forMode:.common)
+        DispatchQueue.main.asyncAfter(deadline:.now()+2.25) { [weak self] in self?.finishStartup() }
+        publish()
+        #endif
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        #if !TEST
+        DistributedNotificationCenter.default().removeObserver(self)
+        #endif
+        island.pulse?.invalidate()
+        island.expiry?.invalidate()
+        island.session.invalidateAndCancel()
+    }
+
+    func finishStartup() {
+        guard island.startup else { return }
+        island.startup = false
+        if island.anchor == nil && island.standaloneVisible { present(true) }
+    }
+
+    @objc func hostChanged(_ note: Notification) {
+        guard let info = note.userInfo, let visible = Island.bool(info["visible"]) else { return }
+        if !visible { detach(); return }
+        guard let expanded = Island.bool(info["expanded"]), let rect = Island.frame(info["frame"]) else { return }
+        attach(rect)
+        if expanded && island.presented { present(false) }
+    }
+
+    @objc func commandReceived(_ note: Notification) {
+        guard let info = note.userInfo, info["target"] as? String == "mail",
+              let action = info["action"] as? String, action == "show" || action == "hide",
+              let rect = Island.frame(info["frame"]) else { return }
+        attach(rect)
+        present(action == "show")
+    }
+
+    func attach(_ rect: NSRect) {
+        let first = island.anchor == nil
+        let changed = rect != island.anchor
+        island.anchor = rect
+        island.lastSeen = Date()
+        island.startup = false
+        #if !TEST
+        island.expiry?.invalidate()
+        let timer = Timer(timeInterval:6.01,repeats:false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.expire(at:Date()) }
+        }
+        island.expiry = timer
+        RunLoop.main.add(timer,forMode:.common)
+        #endif
+        if first {
+            grip.isHidden = true
+            if island.folded { present(false) }
+        }
+        if changed { resize(requested) }
+    }
+
+    func expire(at date: Date) {
+        if let seen = island.lastSeen, date.timeIntervalSince(seen) > 6 { detach() }
+    }
+
+    func detach() {
+        guard island.anchor != nil else { return }
+        island.expiry?.invalidate()
+        island.anchor = nil
+        island.lastSeen = nil
+        grip.isHidden = false
+        restore()
+        if !island.presented && island.standaloneVisible {
+            setFolded(true)
+            present(true)
+        }
+    }
+
+    func setFolded(_ fold: Bool) {
+        island.folded = fold
+        if fold { resize(52) }
+        if booted {
+            web.evaluateJavaScript("window.amSetFolded?.(\(fold))")
+        }
+    }
+
+    func present(_ visible: Bool) {
+        island.startup = false
+        if island.anchor == nil { island.standaloneVisible = visible }
+        if visible && island.anchor != nil && island.folded { setFolded(false) }
+        island.presented = visible
+        #if !TEST
+        if visible {
+            if !panel.isVisible { panel.orderFrontRegardless() }
+        } else { panel.orderOut(nil) }
+        #endif
+        publish()
+    }
+
+    func publish(force: Bool = false) {
+        island.status.expanded = island.presented && !island.folded
+        let status = island.status
+        guard force || status != island.lastPost else { return }
+        island.lastPost = status
+        #if TEST
+        island.simulatedPosts.append(status.payload)
+        #else
+        DistributedNotificationCenter.default().postNotificationName(Island.mail, object:nil,
+            userInfo:status.payload, deliverImmediately:true)
+        #endif
+    }
+
+    func heartbeat() {
+        expire(at:Date())
+        publish(force:true)
+        // The web app skips overview refreshes when hidden or editing.
+        if Date().timeIntervalSince(island.lastOverview) >= 5 && !island.refreshing {
+            island.refreshing = true
+            Task { await refreshCount(); island.refreshing = false }
+        }
+    }
+
+    func recordCount(_ count: Int?) {
+        island.lastOverview = Date()
+        island.status.online = count != nil
+        if let n = count, n >= 0 {
+            island.status.unread = n
+            badge(n)
+        }
+        publish()
+    }
+
+    func refreshCount() async {
+        let previous = island.lastOverview
+        let url = URL(string:"api/overview?agent=human",relativeTo:home)!.absoluteURL
+        let request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:4)
+        struct Overview: Decodable {
+            struct Counts: Decodable { let unread: Int }
+            let counts: Counts
+        }
+        var count: Int?
+        if let (data,response) = try? await island.session.data(for:request),
+           (response as? HTTPURLResponse)?.statusCode == 200,
+           let n = try? JSONDecoder().decode(Overview.self, from:data).counts.unread, n >= 0 { count = n }
+        if previous == island.lastOverview { recordCount(count) }
+    }
+}

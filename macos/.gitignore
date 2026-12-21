@@ -1,0 +1,4 @@
+*.app/
+FloatingPanel/.build.*/
+FloatingPanel/.previous.*/
+FloatingPanel/demo-*.png
