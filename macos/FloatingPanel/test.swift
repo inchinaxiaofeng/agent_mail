@@ -16,6 +16,44 @@ extension PanelApp {
                 print(try await web.evaluateJavaScript("document.body.innerText.slice(0,480)") ?? "")
                 exit(1)
             }
+            // Use AppKit events: DOM click() bypasses first-mouse handling.
+            @MainActor func firstClick(_ selector: String) async throws {
+                // WebKit needs an ordered window. Keep the fixture invisible and
+                // send events directly to it, never to the system event queue.
+                panel.alphaValue = 0
+                panel.ignoresMouseEvents = true
+                panel.orderFrontRegardless()
+                try await Task.sleep(nanoseconds:160_000_000)
+                defer { panel.orderOut(nil) }
+                let js = """
+                    (() => {
+                        const target = document.querySelector('\(selector)');
+                        window.fixtureClicks = 0;
+                        // A visibility refresh can replace individual mail cards.
+                        document.addEventListener('click', e => {
+                            if (e.isTrusted && e.target.closest('\(selector)')) window.fixtureClicks++;
+                        }, true);
+                        const r = target.getBoundingClientRect();
+                        return [r.left+r.width/2, r.top+r.height/2];
+                    })()
+                    """
+                let point = try await web.evaluateJavaScript(js) as! [CGFloat]
+                let local = NSPoint(x:point[0], y:web.isFlipped ? point[1] : web.bounds.height-point[1])
+                let pos = web.convert(local, to:nil)
+                let hit = panel.contentView!.hitTest(pos)!
+                precondition(!panel.isKeyWindow && hit.isDescendant(of:web))
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    let event = NSEvent.mouseEvent(with:type, location:pos, modifierFlags:[],
+                        timestamp:ProcessInfo.processInfo.systemUptime, windowNumber:panel.windowNumber,
+                        context:nil, eventNumber:1, clickCount:1, pressure:type == .leftMouseDown ? 1 : 0)!
+                    if type == .leftMouseDown && !hit.acceptsFirstMouse(for:event) {
+                        print("FAILED: first click rejected",selector,Swift.type(of:hit))
+                        exit(1)
+                    }
+                    panel.sendEvent(event)
+                }
+                try await wait("window.fixtureClicks === 1")
+            }
             @MainActor func snap(_ name:String) async throws {
                 try await Task.sleep(nanoseconds:300_000_000)
                 let image = try await web.takeSnapshot(configuration:nil)
@@ -27,9 +65,13 @@ extension PanelApp {
                 _ = try await web.evaluateJavaScript("window.I=id=>document.getElementById(id);window.Q=s=>document.querySelector(s);true")
                 try await wait("I('persona-select').value==='human' && I('persona-select').disabled && I('count-unread').textContent==='4'")
                 guard let glass = panel.contentView as? NSGlassEffectView else { fatalError("no glass") }
+                precondition(glass.cornerRadius == 26 && glass.layer?.cornerCurve == .continuous && panel.hasShadow)
+                #if compiler(>=6.4)
+                if #available(macOS 27.0, *) { precondition(glass.effectIsInteractive) }
+                #endif
                 precondition(glass.contentView === web.superview && !panel.isOpaque && web.underPageBackgroundColor.alphaComponent == 0)
                 precondition((web.value(forKey:"drawsBackground") as? Bool) == false)
-                try await wait("['html','body','#app','.main-stage','#mail-list-pane','#mail-list'].every(s=>getComputedStyle(Q(s)).backgroundColor==='rgba(0, 0, 0, 0)')")
+                try await wait("['html','#app','.main-stage','#mail-list-pane','#mail-list'].every(s=>getComputedStyle(Q(s)).backgroundColor==='rgba(0, 0, 0, 0)')")
                 let bounds = NSScreen.screens.first!.visibleFrame.insetBy(dx:5,dy:5)
                 let rect = NSRect(x:bounds.midX.rounded()-90,y:bounds.maxY-38,width:180,height:38)
                 @MainActor func host(_ visible:Bool, _ expanded:Bool=false, _ r:NSRect?=nil) -> Notification {
@@ -37,6 +79,11 @@ extension PanelApp {
                 }
                 @MainActor func command(_ action:String,_ target:String="mail") -> Notification {
                     Notification(name:Island.command,userInfo:["target":target,"action":action,"frame":NSStringFromRect(rect)])
+                }
+                @MainActor func replacing(_ note: Notification) -> Notification {
+                    var info = note.userInfo!
+                    info["mailReplacesIsland"] = true
+                    return Notification(name: note.name, userInfo: info)
                 }
                 precondition(island.status.online && island.status.unread == 4)
                 hostChanged(host(true))
@@ -52,6 +99,22 @@ extension PanelApp {
                 hostChanged(host(true,false,shifted))
                 precondition(abs(panel.frame.midX-shifted.midX)<1 && abs(panel.frame.maxY-shifted.minY+6)<1)
                 hostChanged(host(true))
+                hostChanged(replacing(host(true)))
+                precondition(island.status.expanded && abs(panel.frame.maxY-rect.maxY)<1)
+                commandReceived(replacing(command("hide")))
+                hostChanged(replacing(host(true)))
+                precondition(!island.presented && !island.status.expanded && grip.isHidden)
+                commandReceived(replacing(command("show")))
+                precondition(abs(panel.frame.midX-rect.midX)<1 && abs(panel.frame.maxY-rect.maxY)<1)
+                let noEcho = island.simulatedPosts.count
+                for _ in 0..<5 { hostChanged(replacing(host(true))) }
+                precondition(island.simulatedPosts.count == noEcho && island.status.expanded)
+                hostChanged(replacing(host(true,false,shifted)))
+                precondition(abs(panel.frame.midX-shifted.midX)<1 && abs(panel.frame.maxY-shifted.maxY)<1)
+                hostChanged(host(true,false,shifted))
+                precondition(!island.replacesIsland && abs(panel.frame.maxY-shifted.minY+6)<1)
+                hostChanged(replacing(host(true)))
+                print("OK island replacement, no feedback loop, legacy host fallback")
                 let before = island.simulatedPosts.count
                 heartbeat()
                 precondition(island.simulatedPosts.count == before+1)
@@ -64,51 +127,131 @@ extension PanelApp {
                 hostChanged(host(false))
                 precondition(!grip.isHidden && island.presented && island.folded && !island.status.expanded)
                 try await wait("innerHeight===52")
+                precondition(glass.cornerRadius == 25 && glass.layer?.masksToBounds == true && !panel.hasShadow)
                 try await wait("innerHeight>400","I('am-fold').click()")
+                precondition(glass.cornerRadius == 26 && glass.layer?.masksToBounds == false && panel.hasShadow)
+                try await wait("getComputedStyle(Q('.msg-card')).borderRadius==='13px' && getComputedStyle(I('am-nav')).borderRadius==='11px'")
+                try await wait("I('am-nav').scrollWidth<=I('am-nav').clientWidth && I('am-bar').scrollWidth<=innerWidth")
+                try await wait("I('mail-list').scrollHeight<=I('mail-list').clientHeight+1 || innerHeight>=630")
                 for x in [-1280.0,-960,-200] {
                     for y in [-240.0,120,410] {
                         let screen = NSRect(x:-1280,y:-240,width:1280,height:700)
                         let hostRect = NSRect(x:x,y:y,width:160,height:38)
                         let result = Island.layout(hostRect,in:screen,height:690)
                         precondition(screen.contains(result) && !result.intersects(hostRect))
+                        let replacement = Island.layout(hostRect,in:screen,height:720,replacesIsland:true)
+                        precondition(screen.contains(replacement) && replacement.height == screen.height)
                     }
                 }
                 print("OK native glass, startup, host and command filtering, heartbeat, geometry")
+                // Bound text contrast on both extremes of the glass backdrop.
+                let originalTheme = try await web.evaluateJavaScript("document.documentElement.dataset.theme") as! String
+                for theme in ["dark","light"] {
+                    _ = try await web.evaluateJavaScript("document.documentElement.dataset.theme='\(theme)'")
+                    try await Task.sleep(nanoseconds:200_000_000)
+                    let check = #"""
+                    (() => {
+                      const rgba = css => {
+                        const parts = css.match(/[\d.]+/g).map(Number);
+                        return css.startsWith('color(srgb ') ? parts.map((v,i)=>i<3 ? 255*v : v) : parts;
+                      };
+                      const over = (base, [r,g,b,a=1]) => [r,g,b].map((x,i)=>x*a+base[i]*(1-a));
+                      const lum = rgb => rgb.reduce((n,x,i)=>{
+                        const s=x/255;
+                        return n+[.2126,.7152,.0722][i]*(s<=.04045?s/12.92:((s+.055)/1.055)**2.4);
+                      }, .05);
+                      const alpha = rgba(getComputedStyle(document.body).backgroundColor)[3];
+                      if (!(alpha>0 && alpha<1)) throw Error('Expected translucent glass fill');
+                      const cases = [];
+                      const theme = getComputedStyle(document.documentElement);
+                      const active = getComputedStyle(Q('#am-nav [aria-pressed=true]'));
+                      const token = name => {
+                        const span = document.createElement('span');
+                        span.style.color = theme.getPropertyValue(name);
+                        document.body.append(span);
+                        const color = getComputedStyle(span).color;
+                        span.remove();
+                        return color;
+                      };
+                      if (active.color !== token('--accent-text') || active.backgroundColor !== token('--accent-soft')
+                          || !getComputedStyle(Q('.am-logo')).backgroundImage.includes(token('--accent')))
+                        throw Error('Web palette mismatch');
+                      const probe = document.createElement('div');
+                      probe.innerHTML='<span id="am-link-probe" style="color:var(--am-link)">查看收件箱</span><span class="pill pill-acked">✓ 已确认</span><span class="pill pill-type-neutral">进度</span>';
+                      I('app').append(probe);
+                      for (const el of document.querySelectorAll('#am-link-probe,.msg-subject,.msg-preview,.msg-time,.msg-recipients-text,.agent-badge.agent-sm,.pill,#am-nav button,#am-bar strong,.am-role,#am-compose,#mail-search-input,#filter-unread-btn,#btn-refresh-mail')) {
+                        if (!el.getClientRects().length) continue;
+                        const stack=[];
+                        for(let cur=el;cur;cur=cur.parentElement) stack.unshift(rgba(getComputedStyle(cur).backgroundColor));
+                        const color=rgba(getComputedStyle(el,el.id==='mail-search-input'?'::placeholder':null).color);
+                        for (const level of [0,255]) {
+                          const bg=stack.reduce(over,[level,level,level]);
+                          const ratio=lum(over(bg,color))/lum(bg);
+                          cases.push([Math.max(ratio,1/ratio), el.className||el.id, level]);
+                        }
+                      }
+                      probe.remove();
+                      if (cases.length < 30) throw Error('Missing fixture text');
+                      return cases.sort((a,b)=>a[0]-b[0])[0];
+                    })()
+                    """#
+                    let minCase = try await web.evaluateJavaScript(check) as! [Any]
+                    print("Contrast minimum", theme, minCase)
+                    guard let ratio = minCase[0] as? Double, ratio >= 4.5 else { exit(1) }
+                    _ = try await web.evaluateJavaScript("document.documentElement.style.backgroundColor='white'")
+                    try await snap("white-"+theme)
+                    _ = try await web.evaluateJavaScript("document.documentElement.style.backgroundColor=''")
+                }
+                _ = try await web.evaluateJavaScript("document.documentElement.dataset.theme='\(originalTheme)'")
                 try await snap("inbox")
+                if ProcessInfo.processInfo.environment["AMAIL_NATIVE_PREVIEW"] == "1" {
+                    panel.ignoresMouseEvents = true
+                    panel.orderFrontRegardless()
+                    try await Task.sleep(nanoseconds:2_500_000_000)
+                    panel.orderOut(nil)
+                }
                 precondition(booted && panel.level == .floating && !panel.hidesOnDeactivate)
                 try await wait("innerHeight===52", "I('am-fold').click()")
                 try await wait("innerHeight>400", "I('am-fold').click()")
-                try await wait("I('am-sent').ariaPressed==='true' && !!Q('.am-done')","I('am-sent').click()")
+                try await firstClick("#am-sent")
+                try await wait("I('am-sent').ariaPressed==='true' && !!Q('.am-done')")
                 try await snap("empty")
                 try await wait("!!Q('.msg-card') && !I('mail-list').innerText.includes('PRIVATE_FIXTURE')","I('am-inbox').click()")
                 try await wait("I('mail-list').childElementCount===1 && I('mail-list').innerText.includes('时间')","I('mail-search-input').value='本周'; I('mail-search-input').dispatchEvent(new Event('input'))")
                 try await wait("I('mail-list').childElementCount===4","I('btn-search-clear').click()")
-                try await wait("!I('thread-active-shell').hidden && I('thread-messages').innerText.includes('评审')","Q('#mail-list .msg-card').click()")
+                hostChanged(replacing(host(true)))
+                commandReceived(replacing(command("hide")))
+                commandReceived(replacing(command("show")))
+                try await firstClick("#mail-list .msg-card")
+                try await wait("!I('thread-active-shell').hidden && I('thread-messages').innerText.includes('评审')")
+                precondition(abs(panel.frame.maxY-rect.maxY)<1 && island.replacesIsland)
                 try await snap("detail")
                 try await wait("window.amHasDraft()","I('reply-body').value='模拟回复'")
                 try await wait("!I('modal-compose').hidden && I('compose-from-pill').innerText.includes('human')","I('am-compose').click()")
                 try await wait("getComputedStyle(I('app')).visibility==='hidden' && getComputedStyle(Q('#modal-compose .modal-card')).backgroundColor==='rgba(0, 0, 0, 0)'")
+                precondition(abs(panel.frame.maxY-rect.maxY)<1 && island.replacesIsland)
                 try await snap("compose")
+                hostChanged(host(false))
                 try await wait("innerHeight===52","I('compose-body').value='草稿';I('am-fold').click()")
-                hostChanged(host(true))
+                hostChanged(replacing(host(true)))
                 precondition(!island.presented)
-                commandReceived(command("show"))
+                commandReceived(replacing(command("show")))
                 try await wait("innerHeight>500 && I('compose-body').value==='草稿'")
-                commandReceived(command("hide"))
-                hostChanged(host(true))
+                commandReceived(replacing(command("hide")))
+                hostChanged(replacing(host(true)))
                 precondition(!island.presented && !island.status.expanded)
                 recordCount(nil)
                 precondition(!island.status.online && island.status.unread == 4)
                 await refreshCount()
                 precondition(island.status.online && island.status.unread == 4 && !island.presented)
-                commandReceived(command("show"))
+                commandReceived(replacing(command("show")))
                 try await wait("I('compose-body').value==='草稿' && I('reply-body').value==='模拟回复'","I('am-fold').click()")
                 precondition(!island.presented && !island.folded)
                 let seen = island.lastSeen!
                 expire(at:seen.addingTimeInterval(6))
                 precondition(island.anchor != nil)
                 expire(at:seen.addingTimeInterval(6.1))
-                precondition(island.anchor == nil && island.presented && island.folded)
+                precondition(island.anchor == nil && !island.replacesIsland && island.presented && island.folded)
                 try await wait("innerHeight===52")
                 try await wait("innerHeight>500 && I('compose-body').value==='草稿' && I('reply-body').value==='模拟回复'","I('am-fold').click()")
                 hostChanged(host(true))

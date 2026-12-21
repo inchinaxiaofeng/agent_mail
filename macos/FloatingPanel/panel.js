@@ -134,7 +134,11 @@
         if(active==='attention')link.addEventListener('click',e=>{e.stopImmediatePropagation();$('am-inbox').click()},true);
       }
     }
-    const h = folded?52:modal?690:detail?638:empty?288:Math.min(600,145+Array.from(list.children).slice(0,4).reduce((n,v)=>n+v.getBoundingClientRect().height,0));
+    // Include the actual tile gaps and footer inset so a short list never clips its last row.
+    const rows = Array.from(list.children).slice(0,4);
+    const listHeight = rows.reduce((n,v)=>n+v.getBoundingClientRect().height+parseFloat(getComputedStyle(v).marginTop),0);
+    const headerHeight = bar.offsetHeight + nav.offsetHeight + toolbar.offsetHeight;
+    const h = folded?52:modal?690:detail?638:empty?288:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
     const key=h+':'+unread;
     if(last!==key){last=key;post({height:h});}
   }

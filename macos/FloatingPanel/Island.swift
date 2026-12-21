@@ -21,6 +21,7 @@ struct MailStatus: Equatable {
     static let command = Notification.Name("local.clawdstudio.island.command.v1")
     static let mail = Notification.Name("local.clawdstudio.island.mail.v1")
     var anchor: NSRect?
+    var replacesIsland = false
     var lastSeen: Date?
     var standaloneVisible = true
     var startup = true
@@ -58,9 +59,17 @@ struct MailStatus: Equatable {
         return rect
     }
 
-    static func layout(_ anchor: NSRect, in bounds: NSRect, height: CGFloat) -> NSRect {
+    static func layout(_ anchor: NSRect, in bounds: NSRect, height: CGFloat,
+                       replacesIsland: Bool = false) -> NSRect {
         let w = min(width,bounds.width)
         let x = max(bounds.minX,min(anchor.midX - w/2,bounds.maxX-w))
+        // A capable host vacates the compact frame, but keeps its logical
+        // anchor alive. Legacy hosts still need space above the mail panel.
+        if replacesIsland {
+            let h = min(height, bounds.height)
+            let y = max(bounds.minY, min(anchor.maxY, bounds.maxY) - h)
+            return NSRect(x:x, y:y, width:w, height:h)
+        }
         let top = min(bounds.maxY,anchor.minY-6)
         let below = top-bounds.minY
         let above = bounds.maxY-anchor.maxY-6
@@ -95,6 +104,8 @@ extension PanelApp {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Release the compact slot immediately on a normal quit.
+        if island.replacesIsland && island.presented { present(false) }
         #if !TEST
         DistributedNotificationCenter.default().removeObserver(self)
         #endif
@@ -113,7 +124,7 @@ extension PanelApp {
         guard let info = note.userInfo, let visible = Island.bool(info["visible"]) else { return }
         if !visible { detach(); return }
         guard let expanded = Island.bool(info["expanded"]), let rect = Island.frame(info["frame"]) else { return }
-        attach(rect)
+        attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         if expanded && island.presented { present(false) }
     }
 
@@ -121,13 +132,14 @@ extension PanelApp {
         guard let info = note.userInfo, info["target"] as? String == "mail",
               let action = info["action"] as? String, action == "show" || action == "hide",
               let rect = Island.frame(info["frame"]) else { return }
-        attach(rect)
+        attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         present(action == "show")
     }
 
-    func attach(_ rect: NSRect) {
+    func attach(_ rect: NSRect, replacesIsland: Bool) {
         let first = island.anchor == nil
-        let changed = rect != island.anchor
+        let changed = rect != island.anchor || replacesIsland != island.replacesIsland
+        island.replacesIsland = replacesIsland
         island.anchor = rect
         island.lastSeen = Date()
         island.startup = false
@@ -154,6 +166,7 @@ extension PanelApp {
         guard island.anchor != nil else { return }
         island.expiry?.invalidate()
         island.anchor = nil
+        island.replacesIsland = false
         island.lastSeen = nil
         grip.isHidden = false
         restore()

@@ -10,8 +10,8 @@ for size in [16,32,128,256,512] {
         tx.scale(by:CGFloat(n)/100)
         tx.concat()
         let bg = NSBezierPath(roundedRect:NSRect(x:8,y:8,width:84,height:84), xRadius:20,yRadius:20)
-        NSGradient(starting:NSColor(srgbRed:0.09,green:0.71,blue:0.63,alpha:1),
-                   ending:NSColor(srgbRed:0.02,green:0.34,blue:0.33,alpha:1))!.draw(in:bg,angle:-65)
+        NSGradient(starting:NSColor(srgbRed:99/255,green:102/255,blue:241/255,alpha:1),
+                   ending:NSColor(srgbRed:124/255,green:58/255,blue:237/255,alpha:1))!.draw(in:bg,angle:-45)
         NSColor.white.setStroke()
         let env = NSBezierPath(roundedRect:NSRect(x:23,y:30,width:54,height:40),xRadius:6,yRadius:6)
         env.lineWidth=5

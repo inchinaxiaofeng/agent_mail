@@ -28,6 +28,12 @@ final class HUD: NSPanel {
     }
 }
 
+// The island opens without taking focus. Let WebKit receive the initial
+// mouse event as-is, without activating the app or replaying a click.
+final class MailWebView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class Grip: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
@@ -42,6 +48,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     let panel = HUD(contentRect: NSRect(x: 0, y: 0, width: width, height: 90),
                     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let island = Island()
+    let glass = NSGlassEffectView()
     lazy var item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let menu = NSMenu()
     let grip = Grip()
@@ -74,10 +81,17 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.delegate = self
-        let glass = NSGlassEffectView(frame:panel.contentView!.bounds)
+        panel.acceptsMouseMovedEvents = true
+        glass.frame = panel.contentView!.bounds
+        glass.wantsLayer = true
+        glass.layer?.cornerCurve = .continuous
         glass.style = .regular
-        glass.cornerRadius = 18
+        glass.cornerRadius = 26
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) { glass.effectIsInteractive = true }
+        #endif
         let root = NSView(frame:glass.bounds)
+        root.wantsLayer = true
         root.autoresizingMask = [.width,.height]
         glass.contentView = root
         panel.contentView = glass
@@ -99,7 +113,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             }
             controller.addUserScript(WKUserScript(source: js, injectionTime: when, forMainFrameOnly: true))
         }
-        web = WKWebView(frame: root.bounds, configuration: config)
+        web = MailWebView(frame: root.bounds, configuration: config)
         web.underPageBackgroundColor = .clear
         web.setValue(false, forKey:"drawsBackground")
         web.autoresizingMask = [.width, .height]
@@ -236,6 +250,17 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         apply(frame)
     }
     func apply(_ frame: NSRect) {
+        // Match the shared island. Preserve the native rim when expanded,
+        // clipping the outside stroke only on the standalone compact bar.
+        let compact = frame.height == 52
+        let raised = !compact
+        if panel.hasShadow != raised { panel.hasShadow = raised }
+        let radius: CGFloat = compact ? 25 : 26
+        if glass.cornerRadius != radius {
+            glass.cornerRadius = radius
+            glass.layer?.cornerRadius = compact ? radius : 0
+            glass.layer?.masksToBounds = compact
+        }
         if panel.frame != frame {
             moving = true
             panel.setFrame(frame, display:true)
@@ -246,7 +271,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     func resize(_ height:CGFloat) {
         requested = height
         if let anchor = island.anchor, let screen = Island.screen(anchor) {
-            apply(Island.layout(anchor, in:screen.visibleFrame.insetBy(dx:5,dy:5),height:height))
+            apply(Island.layout(anchor, in:screen.visibleFrame.insetBy(dx:5,dy:5),
+                                height:height, replacesIsland:island.replacesIsland))
         } else if let screen = panel.screen ?? NSScreen.main {
             place(NSPoint(x:panel.frame.minX, y:panel.frame.maxY), on:screen)
         }
