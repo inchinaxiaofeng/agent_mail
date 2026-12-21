@@ -1,10 +1,9 @@
 # Codex desktop session routing
 
-Use one local Codex heartbeat to check mail and notify existing project chats.
-The helper reserves notifications and records outcomes. The desktop scheduler
-wakes the router, and the desktop thread messaging tool wakes the target.
-Polling depends on the device, scheduler and thread availability. Cross-machine
-mail must already have reached this store.
+Use one local router. On macOS prefer file events for on-demand wakeups.
+A scheduled heartbeat is an alternative for environments without a compatible
+CLI. Both use the same local map and delivery ledger. Cross-machine mail must
+already have reached this store. Keep the two consumers mutually exclusive.
 
 ## Receiving a notification
 
@@ -30,7 +29,7 @@ ACK. Report findings in the project chat. Leave whole-inbox polling to the route
    mode 0700. For an existing installation pass `--state-dir /private/path`
    before every subcommand and keep the same database across upgrades.
 3. Create `sessions.json` there. Replace both example UUIDs with verified local
-   thread IDs. Include the router. Use the repository basename for `project`
+   thread IDs. Include the router. Use the actual project directory basename for `project`
    and specific terms for `keywords`. Remove archived targets.
 
 ```json
@@ -43,23 +42,49 @@ ACK. Report findings in the project chat. Leave whole-inbox polling to the route
 }
 ```
 
-4. Run the [helper](../scripts/codex_router.py) with Python 3.9+ from this skill's
-   checkout or with the matching `agent_mail` package installed. Use absolute
-   paths in the schedule. The router chat's actual `CODEX_THREAD_ID` must match
-   the map for every operation except `status`. Never spoof the binding.
+4. Use the [helper](../scripts/codex_router.py) from this checkout or with the
+   matching `agent_mail` package installed. Check current state using
+   `python3 -B scripts/codex_router.py --state-dir /private/path status`.
+   Pick exactly one of the following modes.
+
+## macOS event delivery
+
+With user authorization, pause any scheduled inbox check before starting
+[the event listener](../scripts/codex_events.py). Use Python 3.9+ with
+`websocket-client` installed, the same local store, and a compatible Codex CLI
+with `queue --remote --resume` and Unix app-server support. Validate against a
+disposable thread first. Example foreground command from the skill directory:
 
 ```sh
-python3 -B scripts/codex_router.py heartbeat
-python3 -B scripts/codex_router.py status
+python3 -IB scripts/codex_events.py --state-dir /private/path --codex /absolute/path/to/codex
 ```
 
-5. After authorization, create or update one local heartbeat bound to that router
-   chat. Five minutes is a suggested interval, below the 15-minute session TTL.
+For login startup, use a user LaunchAgent with absolute arguments, a private
+log, an explicit `AGENT_MAIL_HOME` and a restart throttle. Verify that it holds
+`events.lock` and watches the store's `messages` directory. On launch it catches up
+once, then waits for directory changes via kqueue. Idle registration renewal
+does not scan the inbox or call a model. A quiet `last_scan` is normal.
+
+Only validated IDs go into fixed notifications. The listener uses a temporary
+local app-server over a private Unix socket to queue input and verify a matching
+completed turn. The CLI exit code alone cannot verify delivery. The desktop
+may already own the session and process a queue item despite a resume warning.
+A busy target is deferred before enqueueing for up to 30 minutes. After an
+uncertain send, inspect the delivery log and the original conversation. Never
+blindly requeue. The listener does not ACK. Keep the same ledger on rollback,
+and unload the LaunchAgent before reactivating scheduled checks.
+
+## Scheduled fallback
+
+The router chat's actual `CODEX_THREAD_ID` must match the map for the
+heartbeat CLI. Never spoof this binding. Run `heartbeat` to register.
+After authorization, create or update one local heartbeat bound to the router
+chat. Five minutes is a suggested interval, below the 15-minute session TTL.
    Verify its target, enabled state and subsequent `last_scan`. Pause the
    heartbeat before switching owners. Let the registration expire or unregister
    that router. Do not add a concurrent watch, monitor or independent CLI resume.
 
-## Heartbeat procedure
+### Heartbeat procedure
 
 - Run `scan` once. It renews the router and reserves up to eight unacknowledged
   messages, including read ones. Use `status` for diagnostics. Stay quiet on
