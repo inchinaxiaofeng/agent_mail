@@ -333,10 +333,16 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(thread_data["count"], 2)
         self.assertEqual([m["id"] for m in thread_data["messages"]], [msg1["id"], msg2["id"]])
 
-        # mail_ack acknowledges msg1 for codex
+        # mail_ack acknowledges msg1 for codex (explicit force because codex has not replied)
         ack_res = client.call_tool(
             "mail_ack",
-            {"agent": "codex", "msg_ids": [msg1["id"][:12]], "ack": True},
+            {
+                "agent": "codex",
+                "msg_ids": [msg1["id"][:12]],
+                "ack": True,
+                "force": True,
+                "reason": "test fixture",
+            },
         )
         self.assertFalse(ack_res["isError"])
         ack_data = json.loads(ack_res["content"][0]["text"])

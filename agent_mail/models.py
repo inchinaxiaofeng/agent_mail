@@ -20,6 +20,8 @@ MESSAGE_TYPES: Tuple[str, ...] = (
     "note",
 )
 
+REPLY_REQUIRED_TYPES: Tuple[str, ...] = ("question", "review.request", "blocker")
+
 PRIORITIES: Tuple[str, ...] = ("low", "normal", "high", "urgent")
 
 PLAN_STATUSES: Tuple[str, ...] = ("active", "paused", "done", "archived")

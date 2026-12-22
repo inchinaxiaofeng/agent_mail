@@ -28,7 +28,7 @@ from .router import (
     WAKE_MODES,
     format_offer_event,
 )
-from .store import AgentMailError, ClaimConflictError, MailStore
+from .store import AgentMailError, ClaimConflictError, MailStore, ValidationError
 from .sync import init_git_sync, sync_store
 
 
@@ -277,11 +277,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional target session ID for L1 explicit routing",
     )
+    p_reply.add_argument(
+        "--ack",
+        action="store_true",
+        help="Also mark the replied-to message as read and acknowledged after sending",
+    )
 
     # inbox
     p_inbox = sub.add_parser("inbox", parents=[common], help="List inbox messages for an agent")
     p_inbox.add_argument("--as", "--agent", dest="agent_id", required=True, help="Agent ID")
     p_inbox.add_argument("--unread", action="store_true", help="Show only unread messages")
+    p_inbox.add_argument("--unacked", action="store_true", help="Show only unacknowledged messages")
+    p_inbox.add_argument(
+        "--unreplied",
+        action="store_true",
+        help="Show only messages that still need a reply from this agent",
+    )
     p_inbox.add_argument("--plan", dest="plan_id", default=None, help="Filter by plan ID")
     p_inbox.add_argument("--type", dest="msg_type", default=None, choices=MESSAGE_TYPES, help="Filter by message type")
     p_inbox.add_argument("--from", dest="from_agent", default=None, help="Filter by sender")
@@ -297,6 +308,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--as", "--agent", dest="agent_id", default=None, help="Reader agent ID")
     p_read.add_argument("--mark-read", action="store_true", help="Mark message as read for --as agent")
     p_read.add_argument("--ack", action="store_true", help="Acknowledge message for --as agent")
+    p_read.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass the unreplied-message ack guardrail when using --ack",
+    )
+    p_read.add_argument(
+        "--reason",
+        default="",
+        help="Audit reason when bypassing the ack guardrail with --force",
+    )
 
     # thread
     p_thread = sub.add_parser("thread", parents=[common], help="Read a full message thread")
@@ -308,6 +329,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ack = sub.add_parser("ack", parents=[common], help="Acknowledge one or more messages")
     p_ack.add_argument("msg_ids", nargs="+", help="Message IDs (or unique prefixes)")
     p_ack.add_argument("--as", "--agent", dest="agent_id", required=True, help="Agent ID")
+    p_ack.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass the unreplied-message ack guardrail",
+    )
+    p_ack.add_argument(
+        "--reason",
+        default="",
+        help="Audit reason when bypassing the ack guardrail with --force",
+    )
 
     # mark-read
     p_mr = sub.add_parser("mark-read", parents=[common], help="Mark one or more messages as read")
@@ -792,6 +823,10 @@ def _print_message_detail(msg: Dict[str, Any]) -> None:
         flags.append("read" if msg["is_read"] else "UNREAD")
         if msg.get("is_acked"):
             flags.append("acked")
+        if msg.get("is_replied"):
+            flags.append("replied")
+        if msg.get("needs_reply"):
+            flags.append("NEEDS_REPLY")
         if msg.get("is_archived"):
             flags.append("archived")
         print(f"State:    {', '.join(flags)}")
@@ -1005,6 +1040,10 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if cmd == "reply":
         body = _read_text_arg(args.body, args.body_file)
+        if not body.strip():
+            raise ValidationError(
+                "Reply body must be non-empty; provide --body or --body-file"
+            )
         msg = store.send_message(
             from_agent=args.from_agent,
             to=args.to if args.to else None,
@@ -1021,13 +1060,15 @@ def _dispatch(args: argparse.Namespace) -> int:
             touched_files=args.touched_files,
             refs=args.refs,
             target_session=args.target_session,
+            ack_reply_to=args.ack,
         )
         if as_json:
             _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
+            acked_note = " (acked)" if msg.get("acked_reply_to") else ""
             print(
                 f"Replied {msg['id']} -> {msg['reply_to']} [{msg['type']}] "
-                f"{msg['from']} -> {', '.join(msg['to'])}: {msg['subject']}"
+                f"{msg['from']} -> {', '.join(msg['to'])}: {msg['subject']}{acked_note}"
             )
         return 0
 
@@ -1035,6 +1076,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         items = store.list_inbox(
             agent_id=args.agent_id,
             unread_only=args.unread,
+            unacked_only=args.unacked,
+            unreplied_only=args.unreplied,
             plan_id=args.plan_id,
             msg_type=args.msg_type,
             from_agent=args.from_agent,
@@ -1055,7 +1098,12 @@ def _dispatch(args: argparse.Namespace) -> int:
                     ack_mark = "A" if item.get("is_acked") else " "
                     pri = f"!{item['priority']}" if item.get("priority") not in ("normal", None) else ""
                     plan_tag = f" plan={item['plan_id']}" if item.get("plan_id") else ""
-                    reply_tag = " [reply?]" if item.get("expects_reply") else ""
+                    if item.get("needs_reply"):
+                        reply_tag = " [NEEDS_REPLY]"
+                    elif item.get("is_replied"):
+                        reply_tag = " [replied]"
+                    else:
+                        reply_tag = ""
                     print(
                         f"{unread_mark}{ack_mark} {_short_id(item['id'])} [{item['type']}] {pri} "
                         f"{item['from']} -> {','.join(item['to'])}{plan_tag}{reply_tag} | {item['subject']}"
@@ -1070,6 +1118,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             agent_id=args.agent_id,
             mark_read=args.mark_read,
             ack=args.ack,
+            force=args.force,
+            reason=args.reason,
         )
         if as_json:
             _emit_json(msg)
@@ -1099,6 +1149,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             msg_ids=args.msg_ids,
             read=True,
             ack=True,
+            force=args.force,
+            reason=args.reason,
         )
         if as_json:
             _emit_json(res)

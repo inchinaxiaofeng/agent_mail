@@ -288,7 +288,7 @@ class TestCrossMachineGitSync(unittest.TestCase):
         self.run_amail(
             self.home_a,
             "macbook",
-            ["ack", msg_proposal["id"], "--as", "cc"],
+            ["ack", msg_proposal["id"], "--as", "cc", "--force", "--reason", "test fixture"],
         )
 
         # Machine B (linux-box) concurrent offline actions:
@@ -348,7 +348,7 @@ class TestCrossMachineGitSync(unittest.TestCase):
         self.run_amail(
             self.home_b,
             "linux-box",
-            ["ack", msg_proposal["id"], "--as", "codex"],
+            ["ack", msg_proposal["id"], "--as", "codex", "--force", "--reason", "test fixture"],
         )
         # Same logical agent `cc` reads DIFFERENT message (msg_cc_note) on linux-box -> cursors/cc__linux-box.json
         self.run_amail(

@@ -402,13 +402,18 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Optional target session ID for L1 explicit routing.",
                     },
+                    "ack_reply_to": {
+                        "type": "boolean",
+                        "description": "When reply_to is set, also mark the parent message as read and acknowledged after sending (default: false).",
+                        "default": False,
+                    },
                 },
                 "additionalProperties": False,
             },
         },
         {
             "name": "mail_inbox",
-            "description": "List compact inbox message summaries for an agent (newest first, unread by default).",
+            "description": "List compact inbox message summaries for an agent (newest first, unacknowledged by default so read-but-unreplied messages stay visible).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -418,8 +423,17 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                     },
                     "unread_only": {
                         "type": "boolean",
-                        "description": "Return only unread messages (default: true).",
-                        "default": True,
+                        "description": "Return only unread messages (default: false).",
+                        "default": False,
+                    },
+                    "unacked_only": {
+                        "type": "boolean",
+                        "description": "Return only unacknowledged messages (default: true when none of unread_only/unacked_only/unreplied_only is specified).",
+                    },
+                    "unreplied_only": {
+                        "type": "boolean",
+                        "description": "Return only messages that still need a reply from this agent (includes read or force-acked messages; default: false).",
+                        "default": False,
                     },
                     "plan_id": {
                         "type": "string",
@@ -485,6 +499,16 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "description": "Also acknowledge message for agent (default: false).",
                         "default": False,
                     },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Bypass the unreplied-message ack guardrail when ack=true (default: false).",
+                        "default": False,
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional audit reason when bypassing the ack guardrail with force=true.",
+                        "default": "",
+                    },
                 },
                 "required": ["msg_id"],
                 "additionalProperties": False,
@@ -542,6 +566,16 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "type": "boolean",
                         "description": "Mark messages as archived (default: false).",
                         "default": False,
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Bypass the unreplied-message ack guardrail (default: false).",
+                        "default": False,
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional audit reason when bypassing the ack guardrail with force=true.",
+                        "default": "",
                     },
                 },
                 "required": ["msg_ids"],
@@ -1083,15 +1117,29 @@ class AgentMailMCPServer:
                 touched_files=args.get("touched_files"),
                 refs=args.get("refs"),
                 target_session=_as_optional_str(args.get("target_session"), "target_session"),
+                ack_reply_to=_as_bool(args.get("ack_reply_to"), default=False),
             )
         )
 
     def _tool_inbox(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
         agent_id = self._resolve_agent(args.get("agent"), required=True)
         assert agent_id is not None
+        has_unread = args.get("unread_only") is not None
+        has_unacked = args.get("unacked_only") is not None
+        has_unreplied = args.get("unreplied_only") is not None
+        if not has_unread and not has_unacked and not has_unreplied:
+            unread_only = False
+            unacked_only = True
+            unreplied_only = False
+        else:
+            unread_only = _as_bool(args.get("unread_only"), default=False)
+            unacked_only = _as_bool(args.get("unacked_only"), default=False)
+            unreplied_only = _as_bool(args.get("unreplied_only"), default=False)
         return self.store.list_inbox(
             agent_id=agent_id,
-            unread_only=_as_bool(args.get("unread_only"), default=True),
+            unread_only=unread_only,
+            unacked_only=unacked_only,
+            unreplied_only=unreplied_only,
             plan_id=_as_optional_str(args.get("plan_id"), "plan_id"),
             msg_type=_as_optional_str(args.get("msg_type"), "msg_type"),
             from_agent=_as_optional_str(args.get("from_agent"), "from_agent"),
@@ -1123,6 +1171,8 @@ class AgentMailMCPServer:
             agent_id=agent_id,
             mark_read=mark_read,
             ack=ack,
+            force=_as_bool(args.get("force"), default=False),
+            reason=_as_str(args.get("reason"), "", "reason"),
         )
 
     def _tool_thread(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1153,6 +1203,8 @@ class AgentMailMCPServer:
             read=_as_bool(args.get("read"), default=True),
             ack=_as_bool(args.get("ack"), default=True),
             archive=_as_bool(args.get("archive"), default=False),
+            force=_as_bool(args.get("force"), default=False),
+            reason=_as_str(args.get("reason"), "", "reason"),
         )
 
     def _tool_claim_acquire(self, args: Dict[str, Any]) -> Dict[str, Any]:

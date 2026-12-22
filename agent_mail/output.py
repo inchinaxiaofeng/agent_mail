@@ -7,6 +7,8 @@ PRESERVE_BOOL_KEYS: FrozenSet[str] = frozenset(
     {
         "is_read",
         "is_acked",
+        "is_replied",
+        "needs_reply",
         "is_active",
         "ok",
         "created",

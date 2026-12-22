@@ -16,6 +16,7 @@ from .models import (
     PLAN_STATUSES,
     PRIORITIES,
     PROTOCOL_VERSION,
+    REPLY_REQUIRED_TYPES,
     AgentRegistration,
     Claim,
     CursorState,
@@ -93,6 +94,65 @@ def _normalize_list_arg(
 def _recipient_matches_agent(recipient: str, agent_id: str) -> bool:
     base_agent, _session_id = parse_recipient_address(recipient)
     return base_agent == agent_id
+
+
+_ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+
+
+def _is_standard_ulid(msg_id: str) -> bool:
+    return bool(_ULID_RE.match(msg_id or ""))
+
+
+def _message_is_after(candidate: Message, target: Message) -> bool:
+    """Return True if ``candidate`` chronologically follows ``target``."""
+    if candidate.id == target.id:
+        return False
+    if _is_standard_ulid(candidate.id) and _is_standard_ulid(target.id):
+        if candidate.id != target.id:
+            return candidate.id > target.id
+    return (candidate.created_at, candidate.id) > (target.created_at, target.id)
+
+
+def message_requires_reply(msg: Message, agent_id: str) -> bool:
+    """Return True when ``agent_id`` owes a reply to ``msg``."""
+    clean_agent = (agent_id or "").strip()
+    if not clean_agent or msg.from_agent == clean_agent:
+        return False
+    if any(_recipient_matches_agent(r, clean_agent) for r in msg.to):
+        return bool(msg.expects_reply or msg.type in REPLY_REQUIRED_TYPES)
+    if any(r in ("all", "*") for r in msg.to):
+        return bool(msg.expects_reply)
+    return False
+
+
+class _ReplyLookup:
+    """Single-pass reply index for computing per-agent ``is_replied``."""
+
+    def __init__(self, messages: Sequence[Message]) -> None:
+        self._direct_replies: Dict[Tuple[str, str], Set[str]] = {}
+        self._by_thread_sender: Dict[Tuple[str, str], List[Message]] = {}
+        for m in messages:
+            if m.reply_to:
+                self._direct_replies.setdefault((m.reply_to, m.from_agent), set()).add(m.id)
+            tid = m.thread_id or m.id
+            self._by_thread_sender.setdefault((tid, m.from_agent), []).append(m)
+
+    def is_replied(self, msg: Message, agent_id: str) -> bool:
+        clean_agent = (agent_id or "").strip()
+        if not clean_agent:
+            return False
+        direct_ids = self._direct_replies.get((msg.id, clean_agent))
+        if direct_ids and any(rid != msg.id for rid in direct_ids):
+            return True
+        tid = msg.thread_id or msg.id
+        candidates = self._by_thread_sender.get((tid, clean_agent))
+        if not candidates:
+            return False
+        return any(r.id != msg.id and _message_is_after(r, msg) for r in candidates)
+
+
+def _build_reply_lookup(messages: Sequence[Message]) -> _ReplyLookup:
+    return _ReplyLookup(messages)
 
 
 _REPO_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]+/(.+)$")
@@ -278,6 +338,8 @@ def paths_overlap(path_a: str, path_b: str) -> bool:
 
 class MailStore:
     """File-backed, cross-machine conflict-free mailbox store."""
+
+    message_requires_reply = staticmethod(message_requires_reply)
 
     def __init__(
         self,
@@ -728,6 +790,8 @@ class MailStore:
         read: bool = True,
         ack: bool = False,
         archive: bool = False,
+        force: bool = False,
+        reason: str = "",
     ) -> Dict[str, Any]:
         """Update this node's CRDT cursor file for agent_id (never touches other nodes)."""
         self._ensure_initialized()
@@ -737,10 +801,36 @@ class MailStore:
             raise ValidationError("At least one message ID is required")
 
         resolved_ids: List[str] = []
+        resolved_msgs: List[Message] = []
         for raw_id in raw_ids:
             msg, _path = self._resolve_message(raw_id)
             if msg.id not in resolved_ids:
                 resolved_ids.append(msg.id)
+                resolved_msgs.append(msg)
+
+        if ack and not force:
+            all_messages = list(self._iter_messages(reverse=False))
+            reply_lookup = _build_reply_lookup(all_messages)
+            blocked: List[Tuple[str, str]] = []
+            for msg in resolved_msgs:
+                if message_requires_reply(msg, clean_agent) and not reply_lookup.is_replied(
+                    msg, clean_agent
+                ):
+                    why_parts: List[str] = []
+                    if msg.expects_reply:
+                        why_parts.append("expects_reply=true")
+                    if msg.type in REPLY_REQUIRED_TYPES:
+                        why_parts.append(f"type={msg.type}")
+                    blocked.append((msg.id, ", ".join(why_parts) or "reply_required"))
+            if blocked:
+                sample_id = blocked[0][0]
+                listed = "; ".join(f"{mid} ({why})" for mid, why in blocked)
+                raise ValidationError(
+                    f"Cannot ack unreplied message(s) for {clean_agent}: {listed}. "
+                    f"Reply first via `amail reply {sample_id} --from {clean_agent} --ack` "
+                    f"or `mail_send(reply_to={sample_id!r}, ack_reply_to=true)`, "
+                    f'or pass `--force --reason "..."` to bypass.'
+                )
 
         cursor_file = self._cursor_path(clean_agent)
         if cursor_file.exists():
@@ -768,7 +858,7 @@ class MailStore:
         state.updated_at = utc_now_iso()
 
         self._atomic_write_json(cursor_file, state.to_dict())
-        return {
+        result: Dict[str, Any] = {
             "agent_id": clean_agent,
             "node": self.node,
             "updated_ids": resolved_ids,
@@ -777,6 +867,12 @@ class MailStore:
             "archive": bool(archive),
             "updated_at": state.updated_at,
         }
+        if force:
+            result["forced"] = True
+            clean_reason = (reason or "").strip()
+            if clean_reason:
+                result["reason"] = clean_reason
+        return result
 
     # ------------------------------------------------------------------
     # Messages
@@ -827,7 +923,11 @@ class MailStore:
         is_read: Optional[bool] = None,
         is_acked: Optional[bool] = None,
         is_archived: Optional[bool] = None,
+        is_replied: Optional[bool] = None,
+        needs_reply: Optional[bool] = None,
         include_body: bool = False,
+        agent_id: Optional[str] = None,
+        reply_lookup: Optional[_ReplyLookup] = None,
     ) -> Dict[str, Any]:
         summary: Dict[str, Any] = {
             "id": msg.id,
@@ -861,6 +961,18 @@ class MailStore:
             summary["is_acked"] = is_acked
         if is_archived is not None:
             summary["is_archived"] = is_archived
+        if agent_id and (is_replied is None or needs_reply is None):
+            clean_agent = self._validate_agent_id(agent_id)
+            lookup = reply_lookup or _build_reply_lookup(list(self._iter_messages(reverse=False)))
+            computed_replied = lookup.is_replied(msg, clean_agent)
+            if is_replied is None:
+                is_replied = computed_replied
+            if needs_reply is None:
+                needs_reply = message_requires_reply(msg, clean_agent) and not computed_replied
+        if is_replied is not None:
+            summary["is_replied"] = is_replied
+        if needs_reply is not None:
+            summary["needs_reply"] = needs_reply
         if include_body:
             summary["body"] = msg.body
         return summary
@@ -884,6 +996,7 @@ class MailStore:
         touched_files: Optional[Union[str, Sequence[str]]] = None,
         refs: Optional[Union[str, Sequence[str]]] = None,
         target_session: Optional[str] = None,
+        ack_reply_to: bool = False,
     ) -> Dict[str, Any]:
         """Write an immutable append-only message into messages/."""
         self._ensure_initialized()
@@ -891,6 +1004,10 @@ class MailStore:
         to_list = _normalize_list_arg(to)
         cc_list = _normalize_list_arg(cc)
 
+        if (body or "").strip() == "-":
+            raise ValidationError(
+                "Message body cannot be literal '-'; did you mean '--body-file -' to read from stdin?"
+            )
         if msg_type not in MESSAGE_TYPES:
             raise ValidationError(
                 f"Invalid msg_type {msg_type!r}; expected one of {MESSAGE_TYPES}"
@@ -961,7 +1078,16 @@ class MailStore:
             target,
             dump_frontmatter(msg.to_frontmatter(), msg.body),
         )
-        return msg.to_dict(include_body=True)
+        result = msg.to_dict(include_body=True)
+        if ack_reply_to and resolved_reply_to:
+            self.mark_messages(
+                clean_from,
+                [resolved_reply_to],
+                read=True,
+                ack=True,
+            )
+            result["acked_reply_to"] = resolved_reply_to
+        return result
 
     def list_inbox(
         self,
@@ -975,6 +1101,8 @@ class MailStore:
         include_sent: bool = False,
         include_archived: bool = False,
         include_body: bool = False,
+        unacked_only: bool = False,
+        unreplied_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """List messages addressed to agent_id (newest-first, compact summary)."""
         clean_agent = self._validate_agent_id(agent_id)
@@ -986,10 +1114,13 @@ class MailStore:
         read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
         agent_plans: Optional[Set[str]] = None
 
+        all_messages = list(self._iter_messages(reverse=True))
+        reply_lookup = _build_reply_lookup(all_messages)
+
         thread_prefix = thread_id.strip().upper() if thread_id else None
         results: List[Dict[str, Any]] = []
 
-        for msg in self._iter_messages(reverse=True):
+        for msg in all_messages:
             if plan_id and msg.plan_id != plan_id:
                 continue
             if msg_type and msg.type != msg_type:
@@ -1032,10 +1163,16 @@ class MailStore:
 
             is_acked = msg.id in acked_ids
             is_archived = msg.id in archived_ids
+            is_replied = reply_lookup.is_replied(msg, clean_agent)
+            needs_reply = message_requires_reply(msg, clean_agent) and not is_replied
 
             if is_archived and not include_archived:
                 continue
             if unread_only and is_read:
+                continue
+            if unacked_only and is_acked:
+                continue
+            if unreplied_only and not needs_reply:
                 continue
 
             results.append(
@@ -1044,6 +1181,8 @@ class MailStore:
                     is_read=is_read,
                     is_acked=is_acked,
                     is_archived=is_archived,
+                    is_replied=is_replied,
+                    needs_reply=needs_reply,
                     include_body=include_body,
                 )
             )
@@ -1058,11 +1197,20 @@ class MailStore:
         agent_id: Optional[str] = None,
         mark_read: bool = False,
         ack: bool = False,
+        force: bool = False,
+        reason: str = "",
     ) -> Dict[str, Any]:
         """Read a single message by exact ID or unique prefix."""
         msg, _path = self._resolve_message(msg_id)
         if agent_id and (mark_read or ack):
-            self.mark_messages(agent_id, [msg.id], read=True, ack=ack)
+            self.mark_messages(
+                agent_id,
+                [msg.id],
+                read=True,
+                ack=ack,
+                force=force,
+                reason=reason,
+            )
 
         data = msg.to_dict(include_body=True)
         if agent_id:
@@ -1076,6 +1224,10 @@ class MailStore:
                 data["is_read"] = msg.id in read_ids
             data["is_acked"] = msg.id in acked_ids
             data["is_archived"] = msg.id in archived_ids
+            reply_lookup = _build_reply_lookup(list(self._iter_messages(reverse=False)))
+            is_replied = reply_lookup.is_replied(msg, clean_agent)
+            data["is_replied"] = is_replied
+            data["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
         return data
 
     def get_thread(
@@ -1131,9 +1283,11 @@ class MailStore:
         read_ids: Set[str] = set()
         acked_ids: Set[str] = set()
         archived_ids: Set[str] = set()
+        reply_lookup: Optional[_ReplyLookup] = None
         clean_agent = self._validate_agent_id(agent_id) if agent_id else None
         if clean_agent:
             read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
+            reply_lookup = _build_reply_lookup(all_messages)
 
         rendered_msgs: List[Dict[str, Any]] = []
         plan_id: Optional[str] = None
@@ -1150,6 +1304,10 @@ class MailStore:
                     item["is_read"] = msg.id in read_ids
                 item["is_acked"] = msg.id in acked_ids
                 item["is_archived"] = msg.id in archived_ids
+                assert reply_lookup is not None
+                is_replied = reply_lookup.is_replied(msg, clean_agent)
+                item["is_replied"] = is_replied
+                item["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
             rendered_msgs.append(item)
 
         return {

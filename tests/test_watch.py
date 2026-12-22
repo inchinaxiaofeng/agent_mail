@@ -538,7 +538,9 @@ class TestWatchFiltering(unittest.TestCase):
             body="Handled already",
             expects_reply=True,
         )
-        self.store.mark_messages(agent_id="cc", msg_ids=[m_acked["id"]], ack=True)
+        self.store.mark_messages(
+            agent_id="cc", msg_ids=[m_acked["id"]], ack=True, force=True, reason="test fixture"
+        )
 
         # 6. Archived message should NOT trigger
         m_archived = self.store.send_message(

@@ -24,6 +24,9 @@ from .store import (
     MailStore,
     NotFoundError,
     ValidationError,
+    _build_reply_lookup,
+    _recipient_matches_agent,
+    message_requires_reply,
 )
 from .sync import SyncError, _find_git, sync_store
 
@@ -236,10 +239,10 @@ def _get_git_status(home: Path) -> Dict[str, Any]:
 
 def _is_addressed_to(msg: Message, agent_id: str, agent_plans: Set[str]) -> bool:
     if msg.from_agent == agent_id:
-        return agent_id in msg.to
+        return any(_recipient_matches_agent(r, agent_id) for r in msg.to)
 
     all_recipients = set(msg.to) | set(msg.cc)
-    if agent_id in all_recipients:
+    if any(_recipient_matches_agent(r, agent_id) for r in all_recipients):
         return True
     if "all" in all_recipients or "*" in all_recipients:
         return True
@@ -258,7 +261,9 @@ def _message_flags(
     acked_ids: Set[str],
     archived_ids: Set[str],
 ) -> Tuple[bool, bool, bool]:
-    if msg.from_agent == agent_id and agent_id not in msg.to:
+    if msg.from_agent == agent_id and not any(
+        _recipient_matches_agent(r, agent_id) for r in msg.to
+    ):
         is_read = True
     else:
         is_read = msg.id in read_ids
@@ -413,6 +418,7 @@ class AgentMailWebAPI:
             )
 
         all_msgs = list(self.store._iter_messages(reverse=True))
+        reply_lookup = _build_reply_lookup(all_msgs)
         thread_counts: Dict[str, int] = {}
         for msg in all_msgs:
             tid = msg.thread_id or msg.id
@@ -460,11 +466,15 @@ class AgentMailWebAPI:
 
             total += 1
             if limit <= 0 or len(matched) < limit:
+                is_replied = reply_lookup.is_replied(msg, agent_id)
+                needs_reply = message_requires_reply(msg, agent_id) and not is_replied
                 summary = self.store._message_summary(
                     msg,
                     is_read=is_read,
                     is_acked=is_acked,
                     is_archived=is_archived,
+                    is_replied=is_replied,
+                    needs_reply=needs_reply,
                     include_body=False,
                 )
                 summary["body_preview"] = msg.body_preview(max_chars=180)
@@ -484,6 +494,8 @@ class AgentMailWebAPI:
         agent: Optional[str] = None,
         mark_read: bool = False,
         ack: bool = False,
+        force: bool = False,
+        reason: str = "",
     ) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
         msg = self.store.read_message(
@@ -491,6 +503,8 @@ class AgentMailWebAPI:
             agent_id=agent_id,
             mark_read=mark_read,
             ack=ack,
+            force=force,
+            reason=reason,
         )
         return {"message": msg}
 
@@ -521,6 +535,7 @@ class AgentMailWebAPI:
         commit = _body_str(payload, "commit", "")
         touched_files = _body_str_list(payload, "touched_files")
         refs = _body_str_list(payload, "refs")
+        ack_reply_to = _body_bool(payload, "ack_reply_to", default=False)
 
         has_to = False
         if isinstance(to_raw, str):
@@ -550,6 +565,7 @@ class AgentMailWebAPI:
             commit=commit,
             touched_files=touched_files,
             refs=refs,
+            ack_reply_to=ack_reply_to,
         )
         return {"message": msg}
 
@@ -561,6 +577,8 @@ class AgentMailWebAPI:
         read = _body_bool(payload, "read", default=True)
         ack = _body_bool(payload, "ack", default=False)
         archive = _body_bool(payload, "archive", default=False)
+        force = _body_bool(payload, "force", default=False)
+        reason = _body_str(payload, "reason", "")
 
         cursor = self.store.mark_messages(
             agent_id=agent_id,
@@ -568,6 +586,8 @@ class AgentMailWebAPI:
             read=read,
             ack=ack,
             archive=archive,
+            force=force,
+            reason=reason,
         )
         return {"cursor": cursor}
 
@@ -1003,6 +1023,8 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 agent=_query_str(qs, "agent"),
                 mark_read=_query_bool(qs, "mark_read", default=False),
                 ack=_query_bool(qs, "ack", default=False),
+                force=_query_bool(qs, "force", default=False),
+                reason=_query_str(qs, "reason", "") or "",
             )
 
         # GET /api/threads/<thread_id>
