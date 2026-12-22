@@ -161,7 +161,9 @@ extension PanelApp {
                         return n+[.2126,.7152,.0722][i]*(s<=.04045?s/12.92:((s+.055)/1.055)**2.4);
                       }, .05);
                       const alpha = rgba(getComputedStyle(document.body).backgroundColor)[3];
-                      if (!(alpha>0 && alpha<1)) throw Error('Expected translucent glass fill');
+                      const reduced = matchMedia('(prefers-contrast: more), (prefers-reduced-transparency: reduce)').matches;
+                      if (!(reduced ? alpha >= .95 : alpha >= .25 && alpha <= .35))
+                        throw Error('Unexpected glass fill: '+alpha);
                       const cases = [];
                       const theme = getComputedStyle(document.documentElement);
                       const active = getComputedStyle(Q('#am-nav [aria-pressed=true]'));
@@ -177,20 +179,29 @@ extension PanelApp {
                           || !getComputedStyle(Q('.am-logo')).backgroundImage.includes(token('--accent')))
                         throw Error('Web palette mismatch');
                       const probe = document.createElement('div');
-                      probe.innerHTML='<span id="am-link-probe" style="color:var(--am-link)">查看收件箱</span><span class="pill pill-acked">✓ 已确认</span><span class="pill pill-type-neutral">进度</span>';
-                      I('app').append(probe);
-                      for (const el of document.querySelectorAll('#am-link-probe,.msg-subject,.msg-preview,.msg-time,.msg-recipients-text,.agent-badge.agent-sm,.pill,#am-nav button,#am-bar strong,.am-role,#am-compose,#mail-search-input,#filter-unread-btn,#btn-refresh-mail')) {
+                      probe.className='list-empty-state';
+                      probe.innerHTML='<p>没有待处理的邮件</p><button>查看收件箱</button>';
+                      I('mail-list').append(probe);
+                      const badges = document.createElement('div');
+                      badges.innerHTML='<span class="pill pill-acked">✓ 已确认</span><span class="pill pill-type-neutral">进度</span>';
+                      Q('#mail-list .msg-card').append(badges);
+                      for (const el of document.querySelectorAll('.list-empty-state p,.list-empty-state button,.msg-subject,.msg-preview,.msg-time,.msg-recipients-text,.agent-badge.agent-sm,.pill,#am-nav button,#am-bar strong,.am-role,#am-compose,#mail-search-input,#filter-unread-btn,#btn-refresh-mail')) {
                         if (!el.getClientRects().length) continue;
                         const stack=[];
                         for(let cur=el;cur;cur=cur.parentElement) stack.unshift(rgba(getComputedStyle(cur).backgroundColor));
-                        const color=rgba(getComputedStyle(el,el.id==='mail-search-input'?'::placeholder':null).color);
+                        const style=getComputedStyle(el,el.id==='mail-search-input'?'::placeholder':null);
+                        // The fill covers the inner half of the stroke. Require a pixel outside.
+                        if (style.paintOrder.startsWith('stroke') && parseFloat(style.webkitTextStrokeWidth)*devicePixelRatio>=2)
+                          stack.push(rgba(style.webkitTextStrokeColor));
+                        const color=rgba(style.color);
                         for (const level of [0,255]) {
                           const bg=stack.reduce(over,[level,level,level]);
                           const ratio=lum(over(bg,color))/lum(bg);
-                          cases.push([Math.max(ratio,1/ratio), el.className||el.id, level]);
+                          cases.push([Math.max(ratio,1/ratio), el.className||el.id||el.tagName, level]);
                         }
                       }
                       probe.remove();
+                      badges.remove();
                       if (cases.length < 30) throw Error('Missing fixture text');
                       return cases.sort((a,b)=>a[0]-b[0])[0];
                     })()

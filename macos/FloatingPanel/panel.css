@@ -4,16 +4,17 @@
   --topbar-h:52px;
   --am-action:var(--accent); --am-action-hover:var(--accent-hover);
   --am-link:var(--accent-text);
-  --am-base:rgba(247,248,250,.82);
-  --text-primary:#101b2a; --text-secondary:#233549; --text-muted:#334458; --text-faint:#3b4b60;
+  --am-base:rgba(247,248,250,.30);
+  --am-halo:rgba(255,255,255,.70);
+  --text-primary:#101b2a; --text-secondary:#1b2c40; --text-muted:#24354b; --text-faint:#2a3a50;
   --border:#142c493d; --border-subtle:#142c4926; --border-strong:#142c4966;
-  --success:#004b36; --warning:#653000;
-  --agent-agy-fg:#33277c; --agent-human-fg:#771336; --agent-cc-fg:#633006; --agent-codex-fg:#004b36;
+  --success:#003d2a; --warning:#552400;
+  --agent-agy-fg:#291e6c; --agent-human-fg:#6a0e2d; --agent-cc-fg:#542500; --agent-codex-fg:var(--success);
   --type-question-fg:var(--warning); --type-decision-fg:var(--success);
-  --type-review-req-fg:#581887; --type-review-res-fg:#004545; --type-handoff-fg:#153c89;
+  --type-review-req-fg:#4b126f; --type-review-res-fg:#003e3e; --type-handoff-fg:#0b306f;
   --type-plan-fg:#302873; --type-neutral-fg:#25394c; --type-blocker-fg:#801313;
-  --am-segment:rgba(231,233,240,.74); --am-stroke:#13131c1c;
-  --am-field:#ffffff86; --am-card:#ffffff70;
+  --am-segment:rgba(237,239,246,.86); --am-stroke:#13131c1c;
+  --am-field:#ffffff86; --am-card:#ffffff8c;
 }
 html[data-theme=dark] {
   color-scheme:dark;
@@ -21,7 +22,8 @@ html[data-theme=dark] {
   --am-action:color-mix(in srgb,var(--accent) 98%,black);
   --am-action-hover:color-mix(in srgb,var(--accent-hover) 82%,black);
   --am-link:color-mix(in srgb,var(--accent-text) 69%,white);
-  --am-base:rgba(21,26,35,.74);
+  --am-base:rgba(21,26,35,.32);
+  --am-halo:rgba(9,12,20,.66);
   --text-primary:#fafcff; --text-secondary:#e6edf6; --text-muted:#d2dfec; --text-faint:#c3d1e1;
   --border:#d0e5ff40; --border-subtle:#d0e5ff29; --border-strong:#d0e5ff66;
   --success:#95f5ce; --warning:#ffe49a;
@@ -29,11 +31,10 @@ html[data-theme=dark] {
   --type-question-fg:var(--warning); --type-decision-fg:var(--success);
   --type-review-req-fg:#ecd9ff; --type-review-res-fg:#a1fff1; --type-handoff-fg:#c1e0ff;
   --type-plan-fg:#dfe4ff; --type-neutral-fg:#e3ecf8; --type-blocker-fg:#ffd7d7;
-  --am-segment:rgba(40,44,56,.74); --am-stroke:#ffffff1a;
-  --am-field:#181e28b0; --am-card:#151a2366;
+  --am-segment:rgba(36,39,52,.89); --am-stroke:#ffffff1a;
+  --am-field:#181e28b0; --am-card:#10152199;
 }
-/* A single translucent fill bounds the brightness behind the text. Let the
-   native glass show through without stacking tints on each mail pane. */
+/* Keep the native glass visible. Accessibility preferences take precedence. */
 @media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
   html:root:not([data-theme=dark]) {--am-base:rgba(247,248,250,.96)}
   html:root[data-theme=dark] {--am-base:rgba(21,26,35,.96)}
@@ -45,6 +46,15 @@ html:root,html:root[data-theme] {
 }
 html,body {margin:0; background:transparent; overflow:hidden; color:var(--text-primary)}
 body {display:block;background:var(--am-base);-webkit-font-smoothing:antialiased}
+/* Keep a single physical pixel of separation on Retina displays. */
+@media (min-resolution:2dppx) {
+  :root {--am-edge:1px}
+}
+:is(#am-bar strong,.am-role,#am-status,.list-empty-state p,.list-empty-state button,
+    .thread-subject,.form-label,.modal-title,#am-options) {
+  paint-order:stroke fill;
+  -webkit-text-stroke:var(--am-edge,2px) var(--am-halo);
+}
 /* Hidden web views can pause color transitions partway through a theme change. */
 body :is(button,input,textarea,select) {transition-property:box-shadow,opacity}
 #mail-list-pane .pane-toolbar :is(button,input) {transition-property:box-shadow,opacity}
@@ -86,6 +96,7 @@ body:has(.modal-overlay:not([hidden])) #app {visibility:hidden}
 .search-box {flex:1;min-width:0}
 .search-input {height:28px;padding-left:30px;border:1px solid var(--border-subtle);background:var(--bg-subtle);font-size:12px;border-radius:10px}
 #filter-unread-btn {height:27px;min-width:46px;justify-content:center}
+#filter-unread-btn:not([aria-pressed=true]),#btn-refresh-mail {background-color:var(--am-field);color:var(--text-secondary)}
 #filter-unread-btn[aria-pressed=true] {background:var(--am-segment);color:var(--accent-text);border-color:var(--accent)}
 #mail-list {padding:0 13px 13px}
 #mail-list .msg-card {margin:0;padding:9px 11px;border-radius:13px;border:1px solid var(--am-stroke);
