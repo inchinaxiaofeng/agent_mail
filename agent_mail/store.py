@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from .frontmatter import dump_frontmatter, parse_frontmatter
@@ -93,8 +95,105 @@ def _recipient_matches_agent(recipient: str, agent_id: str) -> bool:
     return base_agent == agent_id
 
 
+_REPO_URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]+/(.+)$")
+_REPO_SCP_RE = re.compile(r"^[^@/\s]+@[^:/\s]+:(.+)$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:/")
+
+
+@dataclass(frozen=True)
+class RepoIdentity:
+    """Canonical repository identity for alias-aware comparison."""
+
+    name: str
+    namespace: str = ""
+
+
 def _normalize_repo(repo: str) -> str:
     return repo.strip().rstrip("/")
+
+
+def _strip_git_suffix(value: str) -> str:
+    if value.lower().endswith(".git") and len(value) > 4:
+        return value[:-4]
+    return value
+
+
+def parse_repo_identity(repo: str) -> RepoIdentity:
+    """Parse a repo name, org/repo, remote URL, or local path into ``RepoIdentity``."""
+    cleaned = (repo or "").strip().replace("\\", "/")
+    if not cleaned:
+        return RepoIdentity(name="", namespace="")
+
+    if cleaned.lower().startswith("file://"):
+        cleaned = cleaned[7:]
+        is_local_path = True
+    else:
+        is_local_path = cleaned.startswith(("/", "~/", "./", "../")) or bool(
+            _WINDOWS_DRIVE_RE.match(cleaned)
+        )
+
+    if is_local_path:
+        parts = [p for p in cleaned.rstrip("/").split("/") if p]
+        if not parts:
+            return RepoIdentity(name="", namespace="")
+        return RepoIdentity(name=_strip_git_suffix(parts[-1]).lower(), namespace="")
+
+    url_match = _REPO_URL_RE.match(cleaned)
+    scp_match = None if url_match else _REPO_SCP_RE.match(cleaned)
+    if url_match:
+        path_part = url_match.group(1)
+    elif scp_match:
+        path_part = scp_match.group(1)
+    else:
+        path_part = cleaned
+
+    parts = [p for p in path_part.strip().strip("/").split("/") if p]
+    if not parts:
+        return RepoIdentity(name="", namespace="")
+
+    name = _strip_git_suffix(parts[-1]).lower()
+    if len(parts) == 1:
+        return RepoIdentity(name=name, namespace="")
+
+    ns_parts = parts[:-1]
+    if not url_match and not scp_match and len(ns_parts) >= 2 and "." in ns_parts[0]:
+        ns_parts = ns_parts[1:]
+    namespace = "/".join(p.lower() for p in ns_parts)
+    return RepoIdentity(name=name, namespace=namespace)
+
+
+def repos_match(repo_a: str, repo_b: str) -> bool:
+    """Return True if two repo identifiers denote the same repo or a short-name alias.
+
+    Two explicitly qualified repos with different namespaces (e.g. ``org1/app``
+    vs ``org2/app``) do not match, whereas a short name or local path basename
+    (``app`` or ``/work/app``) matches ``org/app``.
+    """
+    id_a = parse_repo_identity(repo_a)
+    id_b = parse_repo_identity(repo_b)
+    if not id_a.name or not id_b.name or id_a.name != id_b.name:
+        return False
+    if id_a.namespace and id_b.namespace:
+        return id_a.namespace == id_b.namespace
+    return True
+
+
+def _preferred_conflict_repo(repo_a: str, repo_b: str) -> str:
+    id_a = parse_repo_identity(repo_a)
+    id_b = parse_repo_identity(repo_b)
+    norm_a = _normalize_repo(repo_a)
+    norm_b = _normalize_repo(repo_b)
+    if id_a.namespace and not id_b.namespace:
+        return norm_a
+    if id_b.namespace and not id_a.namespace:
+        return norm_b
+    if not id_a.namespace and not id_b.namespace:
+        if "/" not in norm_a:
+            return norm_a
+        if "/" not in norm_b:
+            return norm_b
+        return id_a.name
+    return norm_a
 
 
 def _normalize_path(path: str) -> str:
@@ -750,6 +849,10 @@ class MailStore:
             summary["repo"] = msg.repo
         if msg.branch:
             summary["branch"] = msg.branch
+        if msg.commit:
+            summary["commit"] = msg.commit
+        if msg.touched_files:
+            summary["touched_files"] = list(msg.touched_files)
         if msg.target_session:
             summary["target_session"] = msg.target_session
         if is_read is not None:
@@ -881,7 +984,7 @@ class MailStore:
             )
 
         read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
-        agent_plans = self._plan_ids_for_agent(clean_agent)
+        agent_plans: Optional[Set[str]] = None
 
         thread_prefix = thread_id.strip().upper() if thread_id else None
         results: List[Dict[str, Any]] = []
@@ -906,9 +1009,6 @@ class MailStore:
                 _recipient_matches_agent(r, clean_agent) for r in all_recipients
             )
             is_broadcast = "all" in all_recipients or "*" in all_recipients
-            is_plan_addressed = any(
-                r.startswith("@plan:") and r[6:] in agent_plans for r in all_recipients
-            )
 
             if msg.from_agent == clean_agent:
                 # Keep sent messages out of sender's inbox/unread unless explicitly in `to`
@@ -916,8 +1016,18 @@ class MailStore:
                     continue
                 is_read = (msg.id in read_ids) if explicit_in_to else True
             else:
-                if not (addressed_directly or is_broadcast or is_plan_addressed):
-                    continue
+                if not (addressed_directly or is_broadcast):
+                    is_plan_addressed = False
+                    if any(r == "@plan" or r.startswith("@plan:") for r in all_recipients):
+                        if agent_plans is None:
+                            agent_plans = self._plan_ids_for_agent(clean_agent)
+                        is_plan_addressed = any(
+                            (r.startswith("@plan:") and r[6:] in agent_plans)
+                            or (r == "@plan" and bool(msg.plan_id) and msg.plan_id in agent_plans)
+                            for r in all_recipients
+                        )
+                    if not is_plan_addressed:
+                        continue
                 is_read = msg.id in read_ids
 
             is_acked = msg.id in acked_ids
@@ -1121,7 +1231,7 @@ class MailStore:
                 continue
             if existing.agent_id == clean_agent:
                 continue
-            if _normalize_repo(existing.repo) != clean_repo:
+            if not repos_match(existing.repo, clean_repo):
                 continue
 
             overlapping_pairs: List[Tuple[str, str]] = []
@@ -1186,7 +1296,7 @@ class MailStore:
         for claim, _path in self._load_all_claims():
             if not include_inactive and not claim.is_active(now=now):
                 continue
-            if norm_repo and _normalize_repo(claim.repo) != norm_repo:
+            if norm_repo and not repos_match(claim.repo, norm_repo):
                 continue
             if plan_id and claim.plan_id != plan_id:
                 continue
@@ -1196,6 +1306,56 @@ class MailStore:
 
         results.sort(key=lambda c: c.get("created_at", ""), reverse=True)
         return results
+
+    def detect_claim_conflicts(self, repo: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Detect overlapping active claims held by distinct agents in the same repo."""
+        now = utc_now()
+        filter_repo = _normalize_repo(repo) if repo else None
+
+        by_repo_name: Dict[str, List[Claim]] = {}
+        for claim, _path in self._load_all_claims():
+            if not claim.is_active(now=now):
+                continue
+            ident = parse_repo_identity(claim.repo)
+            if not ident.name:
+                continue
+            if filter_repo and not repos_match(claim.repo, filter_repo):
+                continue
+            by_repo_name.setdefault(ident.name, []).append(claim)
+
+        conflicts: List[Dict[str, Any]] = []
+        for repo_name in sorted(by_repo_name.keys()):
+            group = sorted(by_repo_name[repo_name], key=lambda c: (c.created_at, c.id))
+            for idx, claim_a in enumerate(group):
+                for claim_b in group[idx + 1 :]:
+                    if claim_a.agent_id == claim_b.agent_id:
+                        continue
+                    if not repos_match(claim_a.repo, claim_b.repo):
+                        continue
+                    overlapping_pairs: List[Tuple[str, str]] = []
+                    seen_pairs: Set[Tuple[str, str]] = set()
+                    for path_a in claim_a.paths:
+                        for path_b in claim_b.paths:
+                            if paths_overlap(path_a, path_b) and (path_a, path_b) not in seen_pairs:
+                                seen_pairs.add((path_a, path_b))
+                                overlapping_pairs.append((path_a, path_b))
+                    if overlapping_pairs:
+                        conflicts.append(
+                            {
+                                "repo": _preferred_conflict_repo(claim_a.repo, claim_b.repo),
+                                "agents": [claim_a.agent_id, claim_b.agent_id],
+                                "claim_ids": [claim_a.id, claim_b.id],
+                                "overlapping_paths": [
+                                    {"path_a": pa, "path_b": pb}
+                                    for pa, pb in overlapping_pairs
+                                ],
+                                "claims": [
+                                    claim_a.to_dict(now=now),
+                                    claim_b.to_dict(now=now),
+                                ],
+                            }
+                        )
+        return conflicts
 
     def release_claim(
         self,

@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import select
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
+from .guard import (
+    VALID_HOOKS,
+    VALID_MODES,
+    VALID_STAGES,
+    check_guard,
+    install_guard,
+    uninstall_guard,
+)
 from .models import MESSAGE_TYPES, PLAN_STATUSES, PRIORITIES
+from .output import dump_compact_json, slim_send_receipt, slim_session_accept
 from .router import (
     MailRouter,
     OFFER_STATUSES,
@@ -29,8 +40,50 @@ def _read_text_arg(inline: Optional[str], file_path: Optional[str]) -> str:
     return inline or ""
 
 
-def _print_json(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+def _read_optional_push_stdin() -> Optional[str]:
+    """Read git pre-push ref lines from stdin when piped, without blocking on TTY."""
+    stream = sys.stdin
+    if stream is None:
+        return None
+    try:
+        if stream.isatty():
+            return None
+    except Exception:
+        return None
+    if os.name == "posix":
+        try:
+            ready, _, _ = select.select([stream], [], [], 0.1)
+            if not ready:
+                return None
+        except (OSError, ValueError):
+            pass
+    try:
+        return stream.read()
+    except OSError:
+        return None
+
+
+def _print_json(data: Any, pretty: bool = False) -> None:
+    if pretty:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(dump_compact_json(data))
+
+
+def _print_claim_conflicts(conflicts: List[Dict[str, Any]], stream: Any = None) -> None:
+    out = stream if stream is not None else sys.stdout
+    print(
+        f"WARNING: {len(conflicts)} overlapping active claim conflict(s) detected:",
+        file=out,
+    )
+    for conf in conflicts:
+        agents = " vs ".join(conf.get("agents", []))
+        ids = ", ".join(_short_id(cid) for cid in conf.get("claim_ids", []))
+        pairs = ", ".join(
+            f"{p['path_a']} <-> {p['path_b']}"
+            for p in conf.get("overlapping_paths", [])
+        )
+        print(f"  - {conf.get('repo', '?')}: {agents} ({ids}) overlap: {pairs}", file=out)
 
 
 def _short_id(full_id: str, length: int = 12) -> str:
@@ -54,6 +107,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Output machine-readable JSON",
+    )
+    common.add_argument(
+        "--pretty",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Pretty-print full unpruned JSON output (use with --json)",
     )
 
     parser = argparse.ArgumentParser(
@@ -293,6 +352,122 @@ def _build_parser() -> argparse.ArgumentParser:
     p_claim_rel.add_argument("claim_id", help="Claim ID or unique prefix")
     p_claim_rel.add_argument("--as", "--agent", dest="agent_id", required=True, help="Agent ID")
     p_claim_rel.add_argument("--force", action="store_true", help="Release another agent's claim")
+
+    p_claim_conf = claim_sub.add_parser(
+        "conflicts",
+        parents=[common],
+        help="Detect overlapping active claims held by distinct agents",
+    )
+    p_claim_conf.add_argument("--repo", default=None, help="Optional filter by repository")
+    p_claim_conf.add_argument(
+        "--fail-on-conflict",
+        action="store_true",
+        help="Exit with code 2 if any overlapping active conflicts exist",
+    )
+
+    p_claim_ig = claim_sub.add_parser(
+        "install-guard",
+        parents=[common],
+        help="Install optional git pre-commit / pre-push claim guard hook(s)",
+    )
+    p_claim_ig.add_argument(
+        "--repo",
+        dest="repo_path",
+        default=".",
+        help="Path inside target git repository (default: current directory)",
+    )
+    p_claim_ig.add_argument(
+        "--hook",
+        default="pre-commit",
+        choices=VALID_HOOKS,
+        help="Hook to install: pre-commit, pre-push, or both (default: pre-commit)",
+    )
+    p_claim_ig.add_argument(
+        "--mode",
+        default="block",
+        choices=VALID_MODES,
+        help="Guard enforcement mode: block or warn (default: block)",
+    )
+    p_claim_ig.add_argument(
+        "--repo-name",
+        dest="repo_name",
+        default=None,
+        help="Explicit claim repo identifier to match (in addition to repo basename/remote)",
+    )
+    p_claim_ig.add_argument(
+        "--amail-bin",
+        dest="amail_bin",
+        default=None,
+        help="Explicit path to amail executable for the hook",
+    )
+
+    p_claim_ug = claim_sub.add_parser(
+        "uninstall-guard",
+        parents=[common],
+        help="Remove claim guard block(s) from git hooks",
+    )
+    p_claim_ug.add_argument(
+        "--repo",
+        dest="repo_path",
+        default=".",
+        help="Path inside target git repository (default: current directory)",
+    )
+    p_claim_ug.add_argument(
+        "--hook",
+        default="both",
+        choices=VALID_HOOKS,
+        help="Hook to uninstall: pre-commit, pre-push, or both (default: both)",
+    )
+
+    p_claim_cg = claim_sub.add_parser(
+        "check-guard",
+        parents=[common],
+        help="Check staged or unpushed files against active peer claims",
+    )
+    p_claim_cg.add_argument(
+        "--repo",
+        dest="repo_path",
+        default=".",
+        help="Path inside target git repository (default: current directory)",
+    )
+    p_claim_cg.add_argument(
+        "--as",
+        "--agent",
+        dest="agent_id",
+        default=None,
+        help="Current agent ID (defaults to $AGENT_MAIL_AGENT)",
+    )
+    p_claim_cg.add_argument(
+        "--stage",
+        default="staged",
+        choices=VALID_STAGES,
+        help="Files to inspect: staged or push (default: staged)",
+    )
+    p_claim_cg.add_argument(
+        "--mode",
+        default="block",
+        choices=VALID_MODES,
+        help="Guard mode: block (exit 2 on conflict) or warn (exit 0)",
+    )
+    p_claim_cg.add_argument(
+        "--repo-name",
+        dest="repo_name",
+        default=None,
+        help="Explicit claim repo identifier to match",
+    )
+    p_claim_cg.add_argument(
+        "--path",
+        "--paths",
+        dest="paths",
+        action="append",
+        default=None,
+        help="Explicit repo-relative paths to check instead of git diff (repeatable)",
+    )
+    p_claim_cg.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress output when no conflicts are found",
+    )
 
     # sync
     p_sync = sub.add_parser("sync", parents=[common], help="Sync the mailbox store via git")
@@ -628,9 +803,13 @@ def _print_message_detail(msg: Dict[str, Any]) -> None:
 
 def _dispatch(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
+    pretty = bool(getattr(args, "pretty", False))
     home = getattr(args, "home", None)
     node = getattr(args, "node", None)
     store = MailStore(home=home, node=node)
+
+    def _emit_json(data: Any) -> None:
+        _print_json(data, pretty=pretty)
 
     cmd = args.command
 
@@ -648,7 +827,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         else:
             result = store.init()
         if as_json:
-            _print_json(result)
+            _emit_json(result)
         else:
             status = "Initialized" if result["created"] else "Store ready"
             print(f"{status}: {result['home']} (store_id={result['store_id']}, node={result['node']})")
@@ -668,7 +847,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             repos=args.repos,
         )
         if as_json:
-            _print_json(reg)
+            _emit_json(reg)
         else:
             print(f"Registered {reg['agent_id']}@{reg['node']} (role={reg['role'] or '-'})")
         return 0
@@ -676,7 +855,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "who":
         peers = store.list_peers(agent_id=args.agent_id)
         if as_json:
-            _print_json(peers)
+            _emit_json(peers)
         else:
             if not peers:
                 print("No registered agents.")
@@ -707,7 +886,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 status=args.status,
             )
             if as_json:
-                _print_json(plan)
+                _emit_json(plan)
             else:
                 print(
                     f"Created plan {plan['id']} [{plan['status']}]: {plan['title']} "
@@ -718,7 +897,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         if subcmd == "list":
             plans = store.list_plans(status=args.status)
             if as_json:
-                _print_json(plans)
+                _emit_json(plans)
             else:
                 if not plans:
                     print("No plans found.")
@@ -734,7 +913,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         if subcmd == "show":
             plan = store.get_plan(args.plan_id, recent_messages=args.recent_messages)
             if as_json:
-                _print_json(plan)
+                _emit_json(plan)
             else:
                 print(f"Plan:         {plan['id']} [{plan['status']}]")
                 print(f"Title:        {plan['title']}")
@@ -786,7 +965,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 add_participants=args.add_participants,
             )
             if as_json:
-                _print_json(upd)
+                _emit_json(upd)
             else:
                 print(
                     f"Updated plan {upd['plan_id']} (update={_short_id(upd['id'])}, "
@@ -816,7 +995,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             target_session=args.target_session,
         )
         if as_json:
-            _print_json(msg)
+            _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
             print(
                 f"Sent {msg['id']} [{msg['type']}] {msg['from']} -> {', '.join(msg['to'])}: "
@@ -844,7 +1023,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             target_session=args.target_session,
         )
         if as_json:
-            _print_json(msg)
+            _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
             print(
                 f"Replied {msg['id']} -> {msg['reply_to']} [{msg['type']}] "
@@ -866,7 +1045,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             include_body=args.include_body,
         )
         if as_json:
-            _print_json(items)
+            _emit_json(items)
         else:
             if not items:
                 print(f"Inbox empty for {args.agent_id}.")
@@ -893,7 +1072,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             ack=args.ack,
         )
         if as_json:
-            _print_json(msg)
+            _emit_json(msg)
         else:
             _print_message_detail(msg)
         return 0
@@ -905,7 +1084,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             mark_read=args.mark_read,
         )
         if as_json:
-            _print_json(thread)
+            _emit_json(thread)
         else:
             print(f"Thread {thread['thread_id']} ({thread['count']} message(s))")
             for idx, msg in enumerate(thread["messages"], start=1):
@@ -922,7 +1101,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             ack=True,
         )
         if as_json:
-            _print_json(res)
+            _emit_json(res)
         else:
             print(
                 f"Acknowledged {len(res['updated_ids'])} message(s) for "
@@ -939,7 +1118,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             archive=args.archive,
         )
         if as_json:
-            _print_json(res)
+            _emit_json(res)
         else:
             verb = "Marked read & archived" if args.archive else "Marked read"
             print(
@@ -962,7 +1141,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 force=args.force,
             )
             if as_json:
-                _print_json(claim)
+                _emit_json(claim)
             else:
                 print(
                     f"Acquired claim {claim['id']} for {claim['agent_id']} on "
@@ -980,7 +1159,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 include_inactive=args.include_inactive,
             )
             if as_json:
-                _print_json(claims)
+                _emit_json(claims)
             else:
                 if not claims:
                     print("No claims found.")
@@ -996,6 +1175,17 @@ def _dispatch(args: argparse.Namespace) -> int:
                         )
                         if c.get("note"):
                             print(f"  note: {c['note']}")
+                conflicts = store.detect_claim_conflicts(repo=args.repo)
+                if args.agent_id:
+                    conflicts = [c for c in conflicts if args.agent_id in c.get("agents", [])]
+                if args.plan_id:
+                    conflicts = [
+                        c
+                        for c in conflicts
+                        if any(cl.get("plan_id") == args.plan_id for cl in c.get("claims", []))
+                    ]
+                if conflicts:
+                    _print_claim_conflicts(conflicts)
             return 0
 
         if subcmd == "release":
@@ -1005,10 +1195,106 @@ def _dispatch(args: argparse.Namespace) -> int:
                 force=args.force,
             )
             if as_json:
-                _print_json(claim)
+                _emit_json(claim)
             else:
                 print(f"Released claim {claim['id']} ({claim['repo']}:{','.join(claim['paths'])})")
             return 0
+
+        if subcmd == "conflicts":
+            conflicts = store.detect_claim_conflicts(repo=args.repo)
+            if as_json:
+                _emit_json(conflicts)
+            else:
+                if not conflicts:
+                    print("No overlapping active claim conflicts.")
+                else:
+                    _print_claim_conflicts(conflicts)
+            return 2 if (args.fail_on_conflict and conflicts) else 0
+
+        if subcmd == "install-guard":
+            res = install_guard(
+                repo_path=args.repo_path,
+                hook=args.hook,
+                mode=args.mode,
+                home=home,
+                amail_bin=args.amail_bin,
+                repo_name=args.repo_name,
+            )
+            if as_json:
+                _emit_json(res)
+            else:
+                hooks_desc = ", ".join(
+                    f"{item['hook']} ({item['path']})" for item in res.get("installed", [])
+                )
+                print(f"Installed claim guard [{res['mode']}]: {hooks_desc}")
+            return 0
+
+        if subcmd == "uninstall-guard":
+            res = uninstall_guard(
+                repo_path=args.repo_path,
+                hook=args.hook,
+            )
+            if as_json:
+                _emit_json(res)
+            else:
+                if res.get("removed"):
+                    print(f"Removed claim guard from: {', '.join(res['removed'])}")
+                else:
+                    print("No claim guard hooks found to remove.")
+            return 0
+
+        if subcmd == "check-guard":
+            resolved_agent = args.agent_id
+            if resolved_agent is None:
+                resolved_agent = os.environ.get("AGENT_MAIL_AGENT", "").strip() or None
+            push_stdin = (
+                _read_optional_push_stdin()
+                if (args.stage == "push" and args.paths is None)
+                else None
+            )
+            res = check_guard(
+                store=store,
+                repo_path=args.repo_path,
+                agent_id=resolved_agent,
+                stage=args.stage,
+                mode=args.mode,
+                repo_name=args.repo_name,
+                paths=args.paths,
+                stdin_text=push_stdin,
+            )
+            if as_json:
+                _emit_json(res)
+            else:
+                conflicts = res.get("conflicts") or []
+                if conflicts:
+                    label = "BLOCKED" if res.get("blocked") else "WARNING"
+                    print(
+                        f"agent-mail claim guard [{label}]: {len(conflicts)} active peer claim conflict(s) "
+                        f"in {res.get('repo', '')}:",
+                        file=sys.stderr,
+                    )
+                    for c in conflicts:
+                        overlaps = ", ".join(
+                            f"{p['file']} (claimed: {p['claim_path']})"
+                            for p in c.get("overlapping_paths", [])
+                        )
+                        print(
+                            f"  - {_short_id(c['id'])} held by {c['agent_id']}@{c['node']} "
+                            f"(expires {c['expires_at']}): {overlaps}",
+                            file=sys.stderr,
+                        )
+                    if res.get("note"):
+                        print(f"  note: {res['note']}", file=sys.stderr)
+                    if res.get("blocked"):
+                        print(
+                            "  bypass: set AMAIL_ALLOW_CLAIM_CONFLICT=1 (or AGENT_MAIL_GUARD_MODE=off) to proceed anyway.",
+                            file=sys.stderr,
+                        )
+                elif not args.quiet:
+                    print(
+                        f"Claim guard OK ({res['stage']}): {len(res.get('checked_files', []))} file(s) checked, 0 conflicts."
+                    )
+            return 2 if res.get("blocked") else 0
 
     if cmd == "sync":
         res = sync_store(
@@ -1020,10 +1306,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             node=store.node,
         )
         if as_json:
-            _print_json(res)
+            _emit_json(res)
         else:
             sha = f" ({res['commit_sha'][:8]})" if res.get("commit_sha") else ""
             print(f"Sync [{res['branch']}]{sha}: {res['summary']}")
+            if res.get("claim_conflicts"):
+                _print_claim_conflicts(res["claim_conflicts"])
         return 0
 
     if cmd == "web":
@@ -1064,7 +1352,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 pid=args.pid,
             )
             if as_json:
-                _print_json(rec)
+                _emit_json(rec)
             else:
                 print(
                     f"Registered session {rec['session_id']} agent={rec['agent']} "
@@ -1079,7 +1367,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 include_stale=args.include_stale,
             )
             if as_json:
-                _print_json(sessions)
+                _emit_json(sessions)
             else:
                 if not sessions:
                     print("No sessions found.")
@@ -1103,7 +1391,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 ttl_seconds=args.ttl_seconds,
             )
             if as_json:
-                _print_json(rec)
+                _emit_json(rec)
             else:
                 print(
                     f"Heartbeat {rec['session_id']} state={rec['state']} "
@@ -1114,7 +1402,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         if subcmd == "unregister":
             res = router.unregister_session(session_id=args.session_id)
             if as_json:
-                _print_json(res)
+                _emit_json(res)
             else:
                 exp = len(res.get("expired_offers") or [])
                 print(f"Unregistered session {res['session_id']} (expired_offers={exp})")
@@ -1128,7 +1416,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 include_expired=args.include_expired,
             )
             if as_json:
-                _print_json(offers)
+                _emit_json(offers)
             else:
                 if not offers:
                     print("No offers found.")
@@ -1149,7 +1437,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 session_id=args.session_id,
             )
             if as_json:
-                _print_json(res)
+                _emit_json(res if pretty else slim_session_accept(res))
             else:
                 offer = res["offer"]
                 print(
@@ -1167,7 +1455,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 unmatched_policy=args.unmatched_policy,
             )
             if as_json:
-                _print_json(res)
+                _emit_json(res)
             else:
                 offer = res["offer"]
                 nxt = res["next_route"]
@@ -1185,7 +1473,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 offer_ttl_seconds=args.offer_ttl_seconds,
             )
             if as_json:
-                _print_json(res)
+                _emit_json(res)
             else:
                 prev = res["previous_offer"]
                 new_o = res["new_offer"]
@@ -1200,7 +1488,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             if not once_mode:
                 def _emit_stream(offer: Dict[str, Any]) -> None:
                     if as_json:
-                        print(json.dumps(offer, ensure_ascii=False), flush=True)
+                        rendered = (
+                            json.dumps(offer, ensure_ascii=False)
+                            if pretty
+                            else dump_compact_json(offer)
+                        )
+                        print(rendered, flush=True)
                     else:
                         print(format_offer_event(offer), flush=True)
 
@@ -1222,7 +1515,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 sync_every=args.sync_every,
             )
             if as_json:
-                _print_json(offers)
+                _emit_json(offers)
             else:
                 for offer in offers:
                     print(format_offer_event(offer), flush=True)
@@ -1235,7 +1528,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         if subcmd == "status":
             st = router.status(agent=args.agent)
             if as_json:
-                _print_json(st)
+                _emit_json(st)
             else:
                 print(f"Router status: {st['home']}")
                 print(
@@ -1272,7 +1565,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
             )
             if as_json:
-                _print_json(decision)
+                _emit_json(decision)
             else:
                 action = decision.get("action")
                 level = decision.get("route_level") or "-"
@@ -1293,6 +1586,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
+    pretty = bool(getattr(args, "pretty", False))
 
     try:
         return _dispatch(args)
@@ -1304,7 +1598,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "error": "claim_conflict",
                     "message": str(exc),
                     "conflicts": exc.conflicts,
-                }
+                },
+                pretty=pretty,
             )
         else:
             print(f"Error: {exc}", file=sys.stderr)
@@ -1322,7 +1617,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "ok": False,
                     "error": type(exc).__name__,
                     "message": str(exc),
-                }
+                },
+                pretty=pretty,
             )
         else:
             print(f"Error: {exc}", file=sys.stderr)

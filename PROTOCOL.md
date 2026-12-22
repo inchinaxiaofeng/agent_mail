@@ -2,6 +2,9 @@
 
 **Agent Mail** 是一个面向多 AI 编码智能体（如 Antigravity / `agy`、Claude Code / `cc`、Codex / `codex`）的对等异步通信与协作协议。它通过纯文本文件（Markdown + YAML Frontmatter + JSON）和可自由组合的 Git 同步机制，让多个 Agent 在本机或跨多台机器之间共享编码计划、交接任务、请求 Review、记录决策并避免并发编辑冲突。
 
+> **文档范围**：本文档只定义存储布局、寻址、CRDT 游标、租约冲突判定与 Git 同步等协议规范。
+> 工程实现组件（`watch`、`web`、`router`、`monitor`、`guard`、`output`、`mobile_web/`、`android/`）与使用说明见 [README.md](./README.md)。
+
 ---
 
 ## 1. 设计目标

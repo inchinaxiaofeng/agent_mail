@@ -21,4 +21,4 @@ amail-monitor = "agent_mail.monitor:main"
 include = ["agent_mail*"]
 
 [tool.setuptools.package-data]
-agent_mail = ["static/*"]
+agent_mail = ["static/*", "static/vendor/*"]

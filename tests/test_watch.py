@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path
@@ -9,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import unittest
 from unittest import mock
@@ -19,6 +24,7 @@ AMAIL_WATCH_BIN = REPO_ROOT / "bin" / "amail-watch"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agent_mail.models import utc_now_iso
 from agent_mail.store import MailStore, ValidationError
 from agent_mail.watch import (
     AGY_DESKTOP_SKIP_REASON,
@@ -26,9 +32,11 @@ from agent_mail.watch import (
     MailWatcher,
     WATCH_AGENT_ID,
     build_adapter_command,
+    build_trigger_prompt,
     default_watch_config,
     doctor_report,
     extract_session_id,
+    load_watch_config,
     save_watch_config,
 )
 
@@ -1658,6 +1666,548 @@ class TestWatchAgyDesktop(unittest.TestCase):
         self.assertIn(f"{m_agy['id']}::agy", state["dispatched"])
         self.assertEqual(state["dispatched"][f"{m_cc['id']}::cc"]["session_id"], "cc-flock-sess")
         self.assertEqual(state["dispatched"][f"{m_agy['id']}::agy"]["session_id"], "conv-mock-123")
+
+
+class _BrokenPipeStream:
+    """File-like stderr stand-in that raises BrokenPipeError on write/flush."""
+
+    def __init__(self) -> None:
+        self.writes = 0
+
+    def write(self, _text: str) -> int:
+        self.writes += 1
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self) -> None:
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+class TestWatchRecoveryAndBrokenPipe(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmpdir.name)
+        self.home = self.root / "mail_store"
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.store = MailStore(home=self.home, node="test-node")
+        self.store.init()
+        self.rec_file = self.root / "recovery_calls.jsonl"
+        self.mock_bin = _create_mock_adapter(
+            self.root,
+            "rec_cc",
+            "claude",
+            self.rec_file,
+            "sess-recovery",
+        )
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _make_watcher(
+        self,
+        *,
+        max_auto_hops: int = 5,
+        timeout_seconds: int = 600,
+        quiet: bool = True,
+    ) -> MailWatcher:
+        cfg = default_watch_config(
+            agents=["cc"],
+            workspace=str(self.ws),
+            max_auto_hops=max_auto_hops,
+            timeout_seconds=timeout_seconds,
+            routing_mode="direct",
+        )
+        cfg["agents"]["cc"]["binary"] = str(self.mock_bin)
+        return MailWatcher(home=self.home, node="test-node", config=cfg, quiet=quiet)
+
+    def _dead_pid(self) -> int:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "pass"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        proc.wait(timeout=10)
+        return proc.pid
+
+    def test_broken_pipe_in_log_does_not_abort_dispatch_or_stick_running(self) -> None:
+        msg = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Broken pipe log test",
+            body="Must finish dispatch even when stderr pipe is closed.",
+        )
+        watcher = self._make_watcher(quiet=False)
+        broken_err = _BrokenPipeStream()
+
+        with mock.patch.object(sys, "stderr", broken_err):
+            res = watcher.poll_once()
+
+        self.assertEqual(broken_err.writes, 1)
+        self.assertTrue(watcher._stderr_broken)
+        self.assertEqual(res["eligible_count"], 1)
+        self.assertEqual(res["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(len(_read_invocations(self.rec_file)), 1)
+
+        state = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["dispatched"][f"{msg['id']}::cc"]["status"], "succeeded")
+
+        # Subsequent run_forever loop with broken stderr also survives cleanly
+        self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Broken pipe daemon loop",
+            body="Daemon loop must survive broken pipe.",
+        )
+        watcher2 = self._make_watcher(quiet=False)
+        orig_poll = watcher2.poll_once
+
+        def _poll_then_stop(**kwargs: Any) -> Dict[str, Any]:
+            try:
+                return orig_poll(**kwargs)
+            finally:
+                watcher2._stop_event.set()
+
+        broken_err2 = _BrokenPipeStream()
+        with mock.patch.object(sys, "stderr", broken_err2):
+            with mock.patch.object(watcher2, "poll_once", side_effect=_poll_then_stop):
+                rc = watcher2.run_forever(interval=0.01)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(watcher2._stderr_broken)
+        self.assertEqual(len(_read_invocations(self.rec_file)), 2)
+
+    def test_live_dispatch_records_pid_while_running(self) -> None:
+        msg = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Check running PID",
+            body="Verify pid is recorded in state while running.",
+        )
+        watcher = self._make_watcher()
+        observed_running: Dict[str, Any] = {}
+        state_path = watcher.state_path
+        key = f"{msg['id']}::cc"
+
+        # Wrap subprocess.run to inspect state.json while dispatch is in-flight
+        orig_run = subprocess.run
+
+        def _inspecting_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if state_path.exists():
+                snap = json.loads(state_path.read_text(encoding="utf-8"))
+                observed_running.update(snap.get("dispatched", {}).get(key) or {})
+            return orig_run(*args, **kwargs)
+
+        with mock.patch("agent_mail.watch.subprocess.run", side_effect=_inspecting_run):
+            res = watcher.poll_once()
+
+        self.assertEqual(res["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(observed_running.get("status"), "running")
+        self.assertEqual(observed_running.get("pid"), os.getpid())
+
+    def test_recover_orphaned_running_dead_pid_and_hop_rollback(self) -> None:
+        msg = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Orphaned running dead PID",
+            body="Recover and re-dispatch without falsely tripping max_auto_hops=1.",
+        )
+        thread_id = msg["thread_id"]
+        dead_pid = self._dead_pid()
+        watcher = self._make_watcher(max_auto_hops=1)
+
+        watcher.state_path.parent.mkdir(parents=True, exist_ok=True)
+        seeded = {
+            "version": 1,
+            "updated_at": utc_now_iso(),
+            "dispatched": {
+                f"{msg['id']}::cc": {
+                    "msg_id": msg["id"],
+                    "thread_id": thread_id,
+                    "plan_id": None,
+                    "agent": "cc",
+                    "status": "running",
+                    "pid": dead_pid,
+                    "command": [],
+                    "workspace": str(self.ws),
+                    "started_at": utc_now_iso(),
+                    "finished_at": None,
+                    "exit_code": None,
+                    "session_id": None,
+                    "log_file": None,
+                    "error": None,
+                }
+            },
+            "thread_hops": {
+                thread_id: {
+                    "count": 1,
+                    "last_human_msg_id": None,
+                    "escalated": False,
+                    "updated_at": utc_now_iso(),
+                }
+            },
+            "sessions": {},
+        }
+        watcher.state_path.write_text(json.dumps(seeded), encoding="utf-8")
+
+        # Dry run previews recovery without mutating state.json
+        dry = watcher.poll_once(dry_run=True)
+        self.assertEqual(dry["eligible_count"], 1)
+        self.assertEqual(dry["dispatches"][0]["status"], "dry_run")
+        self.assertEqual(dry["dispatches"][0]["hops_after"], 1)
+        still_seeded = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(still_seeded["dispatched"][f"{msg['id']}::cc"]["status"], "running")
+
+        # Real poll recovers dead-PID entry, rolls back hop, and dispatches cleanly
+        live = watcher.poll_once(dry_run=False)
+        self.assertEqual(live["eligible_count"], 1)
+        self.assertEqual(live["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(len(_read_invocations(self.rec_file)), 1)
+
+        after = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(after["dispatched"][f"{msg['id']}::cc"]["status"], "succeeded")
+        self.assertEqual(after["thread_hops"][thread_id]["count"], 1)
+
+    def test_running_with_live_pid_or_fresh_missing_pid_not_recovered_in_poll_once(self) -> None:
+        m_live = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Active live PID",
+            body="Do not recover active process.",
+        )
+        m_legacy = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Fresh legacy running without PID",
+            body="Do not recover fresh missing-PID entry in poll_once.",
+        )
+        watcher = self._make_watcher()
+        watcher.state_path.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = utc_now_iso()
+        seeded = {
+            "version": 1,
+            "updated_at": now_iso,
+            "dispatched": {
+                f"{m_live['id']}::cc": {
+                    "msg_id": m_live["id"],
+                    "thread_id": m_live["thread_id"],
+                    "agent": "cc",
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "started_at": now_iso,
+                },
+                f"{m_legacy['id']}::cc": {
+                    "msg_id": m_legacy["id"],
+                    "thread_id": m_legacy["thread_id"],
+                    "agent": "cc",
+                    "status": "running",
+                    "started_at": now_iso,
+                },
+            },
+            "thread_hops": {},
+            "sessions": {},
+        }
+        watcher.state_path.write_text(json.dumps(seeded), encoding="utf-8")
+
+        res = watcher.poll_once()
+        self.assertEqual(res["eligible_count"], 0)
+        self.assertEqual(res["dispatches"], [])
+        self.assertEqual(_read_invocations(self.rec_file), [])
+
+        after = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(after["dispatched"][f"{m_live['id']}::cc"]["status"], "running")
+        self.assertEqual(after["dispatched"][f"{m_legacy['id']}::cc"]["status"], "running")
+
+    def test_stale_running_exceeded_timeout_recovered_in_poll_once(self) -> None:
+        msg = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Timed-out running",
+            body="Should recover when started_at exceeded timeout + grace.",
+        )
+        watcher = self._make_watcher(timeout_seconds=1)
+        watcher.state_path.parent.mkdir(parents=True, exist_ok=True)
+        seeded = {
+            "version": 1,
+            "updated_at": utc_now_iso(),
+            "dispatched": {
+                f"{msg['id']}::cc": {
+                    "msg_id": msg["id"],
+                    "thread_id": msg["thread_id"],
+                    "agent": "cc",
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "started_at": "2020-01-01T00:00:00.000Z",
+                }
+            },
+            "thread_hops": {
+                msg["thread_id"]: {"count": 1, "last_human_msg_id": None, "escalated": False}
+            },
+            "sessions": {},
+        }
+        watcher.state_path.write_text(json.dumps(seeded), encoding="utf-8")
+
+        res = watcher.poll_once()
+        self.assertEqual(res["eligible_count"], 1)
+        self.assertEqual(res["dispatches"][0]["status"], "succeeded")
+        self.assertEqual(len(_read_invocations(self.rec_file)), 1)
+
+    @unittest.skipIf(fcntl is None, "POSIX fcntl required for watch.lock test")
+    def test_run_forever_startup_recovers_missing_pid_only_when_exclusive(self) -> None:
+        msg = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Legacy missing-PID startup recovery",
+            body="Recover when watch.lock exclusive succeeds at daemon startup.",
+        )
+        watcher = self._make_watcher(max_auto_hops=1)
+        watcher.state_path.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = utc_now_iso()
+        seeded = {
+            "version": 1,
+            "updated_at": now_iso,
+            "dispatched": {
+                f"{msg['id']}::cc": {
+                    "msg_id": msg["id"],
+                    "thread_id": msg["thread_id"],
+                    "agent": "cc",
+                    "status": "running",
+                    "started_at": now_iso,
+                }
+            },
+            "thread_hops": {
+                msg["thread_id"]: {"count": 1, "last_human_msg_id": None, "escalated": False}
+            },
+            "sessions": {},
+        }
+        watcher.state_path.write_text(json.dumps(seeded), encoding="utf-8")
+
+        def _run_one_cycle(w: MailWatcher) -> None:
+            orig_poll = w.poll_once
+
+            def _once(**kwargs: Any) -> Dict[str, Any]:
+                try:
+                    return orig_poll(**kwargs)
+                finally:
+                    w._stop_event.set()
+
+            with mock.patch.object(w, "poll_once", side_effect=_once):
+                rc = w.run_forever(interval=0.01)
+                self.assertEqual(rc, 0)
+
+        # 1. With another watcher holding LOCK_SH, startup does NOT clobber missing-PID entry
+        watcher.watch_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(watcher.watch_lock_path, "a+", encoding="utf-8") as ext_lock:
+            fcntl.flock(ext_lock.fileno(), fcntl.LOCK_SH)
+            try:
+                _run_one_cycle(watcher)
+            finally:
+                fcntl.flock(ext_lock.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(_read_invocations(self.rec_file), [])
+        mid_state = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(mid_state["dispatched"][f"{msg['id']}::cc"]["status"], "running")
+
+        # 2. Without external lock, startup acquires LOCK_EX, recovers missing-PID, and dispatches
+        _run_one_cycle(watcher)
+        self.assertEqual(len(_read_invocations(self.rec_file)), 1)
+        final_state = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(final_state["dispatched"][f"{msg['id']}::cc"]["status"], "succeeded")
+        self.assertEqual(final_state["thread_hops"][msg["thread_id"]]["count"], 1)
+
+    def test_unexpected_exception_and_keyboard_interrupt_do_not_orphan_running(self) -> None:
+        m_err = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="Unexpected exception",
+            body="Should record failed instead of running.",
+        )
+        watcher = self._make_watcher()
+        with mock.patch("agent_mail.watch.subprocess.run", side_effect=RuntimeError("boom")):
+            res_err = watcher.poll_once()
+        self.assertEqual(res_err["dispatches"][0]["status"], "failed")
+        self.assertIn("boom", res_err["dispatches"][0]["error"])
+
+        m_kb = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="handoff",
+            subject="KeyboardInterrupt rollback",
+            body="Should roll back running + hop on interrupt.",
+        )
+        with mock.patch("agent_mail.watch.subprocess.run", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                watcher.poll_once()
+
+        state = json.loads(watcher.state_path.read_text(encoding="utf-8"))
+        self.assertNotIn(f"{m_kb['id']}::cc", state["dispatched"])
+        self.assertEqual(state["thread_hops"][m_kb["thread_id"]]["count"], 0)
+
+
+class TestWatchAlwaysTriggerFromAndPromptSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmpdir.name)
+        self.home = self.root / "mail_store"
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.store = MailStore(home=self.home, node="test-node")
+        self.store.init()
+        self.mock_bin = _create_mock_adapter(
+            self.root,
+            "atf_cc",
+            "claude",
+            self.root / "atf_calls.jsonl",
+            "sess-atf",
+        )
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_always_trigger_from_direct_to_vs_cc_and_empty_override(self) -> None:
+        self.store.create_plan(
+            title="Plan Alpha",
+            created_by="human",
+            plan_id="plan-a",
+            participants=["human", "cc"],
+            body="Plan for cc",
+        )
+        self.store.create_plan(
+            title="Plan Beta",
+            created_by="human",
+            plan_id="plan-b",
+            participants=["human", "agy"],
+            body="Plan without cc",
+        )
+
+        # Should trigger: human -> cc (note, expects_reply=False)
+        m_direct = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="note",
+            subject="Direct note from human",
+            body="Please check this.",
+            expects_reply=False,
+        )
+        # Should trigger: human -> cc#sess (note, expects_reply=False)
+        m_session_addr = self.store.send_message(
+            from_agent="human",
+            to=["cc#mobile"],
+            msg_type="status",
+            subject="Session-addressed status from human",
+            body="Handle on mobile session.",
+            expects_reply=False,
+        )
+        # Should trigger: human -> all (note, expects_reply=False)
+        m_all = self.store.send_message(
+            from_agent="human",
+            to=["all"],
+            msg_type="note",
+            subject="Broadcast note from human",
+            body="Everyone check.",
+            expects_reply=False,
+        )
+        # Should trigger: human -> @plan:plan-a where cc is a participant
+        m_plan = self.store.send_message(
+            from_agent="human",
+            to=["@plan:plan-a"],
+            msg_type="note",
+            subject="Plan note for participants",
+            body="Plan A update.",
+            expects_reply=False,
+        )
+        # Should NOT trigger cc: cc is only in cc (not in to)
+        self.store.send_message(
+            from_agent="human",
+            to=["agy"],
+            cc=["cc"],
+            msg_type="note",
+            subject="CC-only note from human",
+            body="FYI only.",
+            expects_reply=False,
+        )
+        # Should NOT trigger cc: @plan:plan-b in to (cc not participant), cc only in cc
+        self.store.send_message(
+            from_agent="human",
+            to=["@plan:plan-b"],
+            cc=["cc"],
+            msg_type="note",
+            subject="Other plan in to, cc in cc",
+            body="FYI only.",
+            expects_reply=False,
+        )
+        # Should NOT trigger cc: non-human sender with note + expects_reply=False
+        self.store.send_message(
+            from_agent="agy",
+            to=["cc"],
+            msg_type="note",
+            subject="Peer FYI note",
+            body="No trigger.",
+            expects_reply=False,
+        )
+
+        cfg = default_watch_config(agents=["cc"], workspace=str(self.ws))
+        self.assertEqual(cfg["always_trigger_from"], ["human"])
+        cfg["agents"]["cc"]["binary"] = str(self.mock_bin)
+
+        watcher = MailWatcher(home=self.home, node="test-node", config=cfg, quiet=True)
+        dry = watcher.poll_once(dry_run=True)
+        dispatched_ids = {d["msg_id"] for d in dry["dispatches"]}
+        self.assertEqual(
+            dispatched_ids,
+            {m_direct["id"], m_session_addr["id"], m_all["id"], m_plan["id"]},
+        )
+
+        # Explicitly disabling always_trigger_from=[] suppresses all 4 note/status messages
+        cfg_disabled = default_watch_config(agents=["cc"], workspace=str(self.ws))
+        cfg_disabled["always_trigger_from"] = []
+        cfg_disabled["agents"]["cc"]["binary"] = str(self.mock_bin)
+        watcher_disabled = MailWatcher(
+            home=self.home, node="test-node", config=cfg_disabled, quiet=True
+        )
+        dry_disabled = watcher_disabled.poll_once(dry_run=True)
+        self.assertEqual(dry_disabled["eligible_count"], 0)
+        self.assertEqual(dry_disabled["dispatches"], [])
+
+    def test_always_trigger_from_config_roundtrip_and_doctor(self) -> None:
+        cfg = default_watch_config(agents=["cc"], workspace=str(self.ws))
+        cfg["agents"]["cc"]["binary"] = str(self.mock_bin)
+        cfg["always_trigger_from"] = ["Human", "ops,human"]
+        cfg_path = save_watch_config(cfg, home=self.home)
+
+        loaded = load_watch_config(home=self.home, config_path=cfg_path)
+        self.assertEqual(loaded["always_trigger_from"], ["human", "ops"])
+
+        rep = doctor_report(home=self.home, config_path=cfg_path)
+        self.assertEqual(rep["settings"]["always_trigger_from"], ["human", "ops"])
+
+        # Backward compat: older config without always_trigger_from falls back to ["human"]
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        del raw["always_trigger_from"]
+        cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded_legacy = load_watch_config(home=self.home, config_path=cfg_path)
+        self.assertEqual(loaded_legacy["always_trigger_from"], ["human"])
+
+    def test_build_trigger_prompt_mentions_sync_in_reply_and_ack(self) -> None:
+        msg = self.store.send_message(
+            from_agent="human",
+            to=["cc"],
+            msg_type="note",
+            subject="Remote sync check",
+            body="Reply and sync.",
+        )
+        prompt = build_trigger_prompt(msg=msg, agent_id="cc", store_home=self.home)
+        self.assertIn("4. **Reply & Acknowledge (Anti-Loop)**", prompt)
+        self.assertIn("mail_sync", prompt)
+        self.assertIn("amail sync", prompt)
 
 
 if __name__ == "__main__":

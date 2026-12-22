@@ -368,6 +368,7 @@ class AgentMailWebAPI:
 
         active_plans = self.store.list_plans(status="active")
         active_claims = self.store.list_claims(include_inactive=False)
+        claim_conflicts = self.store.detect_claim_conflicts()
         peers = self.store.list_peers()
 
         return {
@@ -377,12 +378,14 @@ class AgentMailWebAPI:
             "agent": agent_id,
             "version": __version__,
             "git": _get_git_status(self.store.home),
+            "claim_conflicts": claim_conflicts,
             "counts": {
                 "attention": attention_count,
                 "unread": unread_count,
                 "total_messages": len(all_msgs),
                 "active_plans": len(active_plans),
                 "active_claims": len(active_claims),
+                "claim_conflicts": len(claim_conflicts),
                 "peers": len(peers),
             },
         }
@@ -696,7 +699,11 @@ class AgentMailWebAPI:
             agent_id=agent,
             include_inactive=include_inactive,
         )
-        return {"claims": [_enrich_claim(c, now=now) for c in claims]}
+        conflicts = self.store.detect_claim_conflicts(repo=repo)
+        return {
+            "claims": [_enrich_claim(c, now=now) for c in claims],
+            "conflicts": conflicts,
+        }
 
     def acquire_claim(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = self._resolve_agent(_body_optional_str(payload, "agent"))

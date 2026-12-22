@@ -233,16 +233,19 @@ def _sync_store_locked(
     remote_proc = _run_git(resolved_home, ["remote", "get-url", remote], check=False)
     has_remote = remote_proc.returncode == 0 and bool(remote_proc.stdout.strip())
     pulled = False
+    has_head = _has_head_commit(resolved_home)
 
-    if has_remote and not _has_head_commit(resolved_home) and not _has_local_store_data(resolved_home):
+    if has_remote and not has_head and not _has_local_store_data(resolved_home):
         _run_git(resolved_home, ["fetch", remote])
         remote_ref = f"refs/remotes/{remote}/{target_branch}"
         if _run_git(resolved_home, ["rev-parse", "--verify", remote_ref], check=False).returncode == 0:
             _run_git(resolved_home, ["checkout", "-f", "-B", target_branch, f"{remote}/{target_branch}"])
             pulled = True
+            has_head = True
 
     # Ensure .gitignore keeps tmp/ untracked and required dirs exist
-    MailStore(resolved_home).init()
+    store = MailStore(resolved_home, node=node)
+    store.init()
 
     # 1. Stage and commit any local changes
     _run_git(resolved_home, ["add", "-A"])
@@ -257,53 +260,60 @@ def _sync_store_locked(
         )
         _run_git(resolved_home, ["commit", "-m", msg])
         committed = True
+        has_head = True
 
     commit_sha: Optional[str] = None
-    if _has_head_commit(resolved_home):
+    if has_head:
         commit_sha = _run_git(resolved_home, ["rev-parse", "HEAD"]).stdout.strip()
 
-    # 2. Fetch, pull --rebase, and push
+    # 2. Fetch, pull --rebase (skipped when already at remote HEAD), and push
     pushed = False
 
     if has_remote:
         _run_git(resolved_home, ["fetch", remote])
         remote_ref = f"refs/remotes/{remote}/{target_branch}"
-        ref_exists = (
-            _run_git(resolved_home, ["rev-parse", "--verify", remote_ref], check=False).returncode
-            == 0
-        )
+        ref_proc = _run_git(resolved_home, ["rev-parse", "--verify", remote_ref], check=False)
+        ref_exists = ref_proc.returncode == 0
+        remote_sha = ref_proc.stdout.strip() if ref_exists else None
 
         if ref_exists:
-            if _has_head_commit(resolved_home):
-                try:
-                    pull_proc = _run_git(
-                        resolved_home,
-                        ["pull", "--rebase", "--autostash", remote, target_branch],
-                        check=False,
-                    )
-                except SyncError:  # timed out, possibly mid-rebase
-                    _run_git(resolved_home, ["rebase", "--abort"], check=False)
-                    raise
-                if pull_proc.returncode != 0:
-                    _run_git(resolved_home, ["rebase", "--abort"], check=False)
-                    detail = (pull_proc.stderr or pull_proc.stdout or "").strip()
-                    raise SyncError(
-                        f"git pull --rebase {remote} {target_branch} failed (aborted rebase): {detail}"
-                    )
-                pulled = True
+            if has_head:
+                if (not committed) and commit_sha and remote_sha and commit_sha == remote_sha:
+                    # Local HEAD already matches fetched remote ref and working tree is clean;
+                    # skip redundant `git pull --rebase` network round-trip.
+                    pulled = True
+                else:
+                    try:
+                        pull_proc = _run_git(
+                            resolved_home,
+                            ["pull", "--rebase", "--autostash", remote, target_branch],
+                            check=False,
+                        )
+                    except SyncError:  # timed out, possibly mid-rebase
+                        _run_git(resolved_home, ["rebase", "--abort"], check=False)
+                        raise
+                    if pull_proc.returncode != 0:
+                        _run_git(resolved_home, ["rebase", "--abort"], check=False)
+                        detail = (pull_proc.stderr or pull_proc.stdout or "").strip()
+                        raise SyncError(
+                            f"git pull --rebase {remote} {target_branch} failed (aborted rebase): {detail}"
+                        )
+                    pulled = True
+                    commit_sha = _run_git(resolved_home, ["rev-parse", "HEAD"]).stdout.strip()
             else:
                 _run_git(
                     resolved_home,
                     ["checkout", "-B", target_branch, f"{remote}/{target_branch}"],
                 )
+                has_head = True
                 pulled = True
-
-            if _has_head_commit(resolved_home):
                 commit_sha = _run_git(resolved_home, ["rev-parse", "HEAD"]).stdout.strip()
 
-        if not pull_only and _has_head_commit(resolved_home):
+        if not pull_only and has_head:
             _run_git(resolved_home, ["push", "-u", remote, target_branch])
             pushed = True
+
+    claim_conflicts = store.detect_claim_conflicts()
 
     parts: List[str] = []
     parts.append("committed local changes" if committed else "working tree clean")
@@ -319,6 +329,11 @@ def _sync_store_locked(
     else:
         parts.append(f"no remote {remote!r} configured (local-only)")
 
+    if claim_conflicts:
+        parts.append(
+            f"WARNING: {len(claim_conflicts)} overlapping active claim conflict(s) detected after sync"
+        )
+
     return {
         "committed": committed,
         "commit_sha": commit_sha,
@@ -326,5 +341,6 @@ def _sync_store_locked(
         "pushed": pushed,
         "remote": remote if has_remote else None,
         "branch": target_branch,
+        "claim_conflicts": claim_conflicts,
         "summary": "; ".join(parts),
     }
