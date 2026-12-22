@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon.HIToolbox
 import WebKit
 
 #if TEST
@@ -9,11 +10,46 @@ let home = URL(string: "http://127.0.0.1:8765/")!
 let width: CGFloat = 390
 
 final class HUD: NSPanel {
+    var editing = false
+    var composing = false
+
+    // Only a click or an explicit transfer from the selected island panel
+    // gives this window navigation focus. A heartbeat never takes it.
+    var navigationEnabled: () -> Bool = { false }
+    var onNavigate: (String) -> Void = { _ in }
+    private var selected = false
+    func focusIsland() {
+        guard isVisible, navigationEnabled() else { return }
+        makeKey()
+        selected = isKeyWindow
+    }
+    override func resignKey() {
+        selected = false
+        super.resignKey()
+    }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown { focusIsland() }
+        if handleIslandKey(event) { return }
+        super.sendEvent(event)
+    }
+    func handleIslandKey(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, selected, isKeyWindow, isVisible, navigationEnabled(), !composing else { return false }
+        let action: String
+        let flags = event.modifierFlags.intersection([.command,.option,.control,.shift,.function])
+        switch Int(event.keyCode) {
+        case kVK_Escape where flags.isEmpty: action = "fold"
+        case kVK_Tab where !editing && (flags.isEmpty || flags == .shift):
+            action = flags.isEmpty ? "next" : "previous"
+        default: return false
+        }
+        if !event.isARepeat { onNavigate(action) }
+        return true
+    }
     var onHide: (() -> Void)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+        if isKeyWindow, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
             switch event.charactersIgnoringModifiers {
             case "w": onHide?(); return true
             case "q": NSApp.terminate(nil); return true
@@ -28,7 +64,7 @@ final class HUD: NSPanel {
     }
 }
 
-// The island opens without taking focus. Let WebKit receive the initial
+// Let WebKit receive the initial
 // mouse event as-is, without activating the app or replaying a click.
 final class MailWebView: WKWebView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -71,6 +107,14 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         #endif
         badge(0)
+        panel.navigationEnabled = { [weak self] in
+            guard let self else { return false }
+            return island.focusNavigation && island.anchor != nil && island.presented && !island.folded
+        }
+        panel.onNavigate = { [weak self] direction in
+            if direction == "fold" { self?.present(false) }
+            else { self?.navigate(direction) }
+        }
         panel.onHide = { [weak self] in self?.present(false) }
         panel.title = "Agent Mail · human"
         panel.isFloatingPanel = true
@@ -196,6 +240,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey:"humanReady")
         }
         #endif
+        if let editing = m["editing"] as? Bool { panel.editing = editing }
+        if let composing = m["composing"] as? Bool { panel.composing = composing }
         if let height = m["height"] as? CGFloat, height.isFinite {
             retry?.invalidate()
             let first = !booted

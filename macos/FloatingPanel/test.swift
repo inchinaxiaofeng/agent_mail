@@ -121,6 +121,37 @@ extension PanelApp {
                 for data in island.simulatedPosts {
                     precondition(Set(data.keys)==["unread","expanded","online"] && PropertyListSerialization.propertyList(data,isValidFor:.binary))
                 }
+                @MainActor func shortcut(_ code: UInt16, up: Bool = false, shift: Bool = false) -> NSEvent {
+                    NSEvent.keyEvent(with: up ? .keyUp : .keyDown, location:.zero, modifierFlags:shift ? .shift : [],
+                        timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:panel.windowNumber,context:nil,
+                        characters:"",charactersIgnoringModifiers:"",isARepeat:false,keyCode:code)!
+                }
+                panel.alphaValue = 0
+                panel.orderFrontRegardless()
+                precondition(!panel.handleIslandKey(shortcut(48)))
+                var attached = host(true).userInfo!
+                attached["focusNavigation"] = true
+                hostChanged(Notification(name:Island.host,userInfo:attached))
+                var focus = command("show").userInfo!
+                focus["focus"] = true
+                commandReceived(Notification(name:Island.command,userInfo:focus))
+                precondition(panel.isKeyWindow && panel.handleIslandKey(shortcut(48,shift:true)))
+                precondition(island.simulatedPosts.last?["direction"] as? String == "previous")
+                precondition(!panel.handleIslandKey(shortcut(48,up:true)))
+                panel.editing = true
+                precondition(!panel.handleIslandKey(shortcut(48)))
+                panel.editing = false
+                panel.composing = true
+                precondition(!panel.handleIslandKey(shortcut(53)))
+                panel.composing = false
+                panel.resignKey()
+                hostChanged(Notification(name:Island.host,userInfo:attached))
+                precondition(!panel.handleIslandKey(shortcut(48)))
+                panel.focusIsland()
+                precondition(panel.handleIslandKey(shortcut(53)) && !panel.handleIslandKey(shortcut(53,up:true)))
+                precondition(!island.presented)
+                panel.orderOut(nil)
+                print("OK Mail click focus, Tab, editor, IME, blur, heartbeat and Escape")
                 hostChanged(host(true,true))
                 hostChanged(host(true))
                 precondition(!island.presented)

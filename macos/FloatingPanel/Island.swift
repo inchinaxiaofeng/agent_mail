@@ -22,6 +22,7 @@ struct MailStatus: Equatable {
     static let mail = Notification.Name("local.clawdstudio.island.mail.v1")
     var anchor: NSRect?
     var replacesIsland = false
+    var focusNavigation = false
     var lastSeen: Date?
     var standaloneVisible = true
     var startup = true
@@ -124,6 +125,7 @@ extension PanelApp {
         guard let info = note.userInfo, let visible = Island.bool(info["visible"]) else { return }
         if !visible { detach(); return }
         guard let expanded = Island.bool(info["expanded"]), let rect = Island.frame(info["frame"]) else { return }
+        island.focusNavigation = Island.bool(info["focusNavigation"]) == true
         attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         if expanded && island.presented { present(false) }
     }
@@ -134,6 +136,19 @@ extension PanelApp {
               let rect = Island.frame(info["frame"]) else { return }
         attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         present(action == "show")
+        if action == "show", Island.bool(info["focus"]) == true { panel.focusIsland() }
+    }
+
+    func navigate(_ direction: String) {
+        guard island.focusNavigation, island.anchor != nil, island.presented, !island.folded,
+              direction == "next" || direction == "previous" else { return }
+        let info = ["source":"mail","direction":direction]
+        #if TEST
+        island.simulatedPosts.append(info)
+        #else
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("local.clawdstudio.island.navigate.v1"),object:nil,userInfo:info,deliverImmediately:true)
+        #endif
     }
 
     func attach(_ rect: NSRect, replacesIsland: Bool) {
@@ -165,6 +180,7 @@ extension PanelApp {
     func detach() {
         guard island.anchor != nil else { return }
         island.expiry?.invalidate()
+        island.focusNavigation = false
         island.anchor = nil
         island.replacesIsland = false
         island.lastSeen = nil

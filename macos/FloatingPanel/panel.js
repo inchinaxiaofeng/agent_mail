@@ -147,6 +147,13 @@
   for(const el of [list,$('count-unread'),$('count-attention'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
+  // The native panel only needs focus state, never input content.
+  const updateEditing = () => post({editing:!!document.activeElement?.matches('input,textarea,select,[contenteditable="true"]')});
+  document.addEventListener('focusin',updateEditing,true);
+  document.addEventListener('focusout',()=>queueMicrotask(updateEditing),true);
+  document.addEventListener('compositionstart',()=>post({composing:true}),true);
+  document.addEventListener('compositionend',()=>post({composing:false}),true);
+  updateEditing();
   // Keep the native grip clear and preserve drafts on collapse.
   document.addEventListener('keydown',e=>{
     if(root.classList.contains('am-folded')&&!e.metaKey) e.stopImmediatePropagation();
