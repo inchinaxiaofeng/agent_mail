@@ -47,3 +47,20 @@ open "macos/Agent Mail Float.app"
 ```
 
 测试需要可用的 macOS 图形会话和 Python 3。测试应用使用单独的 bundle ID，启动随机本机端口的临时邮箱，模拟宿主事件，禁用真实分布式通知及网页写操作。测试覆盖身份、未读数、显隐、屏幕边缘布局、超时回退和草稿保留。生成的 `FloatingPanel/demo-*.png` 只包含模拟网页内容，不含系统合成的玻璃背景。
+
+## 发信后同步
+
+可选的 `OutgoingSync.py` 使用独立的 macOS 登录项。它在登录时检查一次积压，随后由邮箱目录变动触发。本机节点的 `codex` 或 `agy` 有新发件时，助手才调用标准邮箱同步。它也能识别 `review.request` 等类型在磁盘上的连字符文件名。同步范围包括邮箱中待提交的其他协议数据，如游标、租约和计划。请只对已初始化的专用邮箱仓库启用，并先确认仓库的访问权限和同步范围。
+
+从源码根目录运行以下命令。把示例地址换成预先核准的邮箱仓库地址，地址中不要放令牌。邮箱需要已有 `origin/main`，当前分支为 `main`，拉取和推送地址都必须与配置一致。可用 `--home` 指定其他邮箱目录。
+
+```bash
+python3 -IB macos/OutgoingSync.py --install --expected-origin git@github.com:OWNER/MAIL-STORE.git
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.agent-mail.outgoing-sync.plist"
+```
+
+安装器只创建新配置，已安装的同名登录项会保留。脚本位置和邮箱路径写入本机配置，请保持路径可用。省略 `--install` 会直接检查并同步发件。该进程不收信、不回复、不 ACK，也不唤醒模型。每次完成后退出，空闲时显示 `not running` 属于正常情况。失败后 launchd 会重试。
+
+默认日志位于 `~/.agent_mail/tmp/outgoing-sync.log`，只记录时间、同步数量或异常类型。遇到 `GitIndexLocked` 时先检查 Git 进程、文件占用和未完成的合并或变基。同步器不会自动清除锁。只有在确认锁已失效后，才在持有邮箱同步锁的情况下将它移出 Git 目录并备份。恢复后核对原邮件 ID 和远端文件，避免重复发信。
+
+停用时运行 `launchctl bootout "gui/$(id -u)/local.agent-mail.outgoing-sync"` 并将对应的 plist 移出登录项目录。

@@ -22,6 +22,10 @@ class SyncError(AgentMailError):
     """Raised when git synchronization fails."""
 
 
+class GitIndexLocked(SyncError):
+    """Git owns the index lock. Retry later without deleting the lock."""
+
+
 def _find_git() -> str:
     if os.path.isfile("/usr/bin/git") and os.access("/usr/bin/git", os.X_OK):
         return "/usr/bin/git"
@@ -225,6 +229,8 @@ def _sync_store_locked(
     pull_only: bool,
     node: Optional[str],
 ) -> Dict[str, Any]:
+    if (resolved_home / ".git" / "index.lock").exists():
+        raise GitIndexLocked("Git index locked. Check for an active writer before retrying sync.")
     _ensure_git_identity(resolved_home)
 
     target_branch = (branch or "").strip() or _current_branch(resolved_home, fallback="main")
