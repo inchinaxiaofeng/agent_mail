@@ -106,9 +106,11 @@ class Inbox:
                                      ttl_seconds=LEASE, wake_mode="wait")
         return [s for s in sessions if s["agent"] == "codex"]
 
-    def scan(self, now=None):
+    def scan(self, now=None, *, defer=None):
+        """Reserve a batch. An optional defer(mid, sid) runs inside the transaction."""
         now = int(time.time()) if now is None else now
         out = []
+        deferred_threads = set()
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             live = self.heartbeat()
@@ -133,6 +135,10 @@ class Inbox:
                     sid, why, action = self.hub, "delivery-uncertain", "review"
                     db.execute("UPDATE deliveries SET state='checking',updated=? WHERE id=?", (now, mid))
                 else:
+                    # A deferred head has no reservation. Keep later replies
+                    # behind it even if they explicitly switch sessions.
+                    if m["thread_id"] in deferred_threads:
+                        continue
                     # Do not inherit a new owner until the previous send is confirmed.
                     if db.execute("SELECT 1 FROM deliveries WHERE tid=? AND state IN ('pending','checking')",
                                   (m["thread_id"],)).fetchone():
@@ -143,6 +149,9 @@ class Inbox:
                     sid, why = choose(m, db, live, self.hub, self.sessions)
                     if not any(parse_recipient_address(a)[0] == "codex" for a in m["to"]):
                         sid, why = self.hub, "indirect"
+                    if defer and defer(mid, sid):
+                        deferred_threads.add(m["thread_id"])
+                        continue
                     action = "triage" if sid == self.hub else "dispatch"
                     db.execute("INSERT INTO deliveries VALUES(?,?,?,?,?,?)",
                                (mid, m["thread_id"], sid, why, "pending", now))
