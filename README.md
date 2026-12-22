@@ -4,22 +4,88 @@
 
 无需中心服务、无需数据库，仅用标准 Markdown + JSON 文件与 Git 同步，即可在本机或跨多台机器之间共享编码计划、交接任务、请求 Review、记录关键决策，并通过声明式文件租约防止并发覆盖。
 
+## 目录导航
+
+- [核心特性](#核心特性)
+- [仓库目录结构](#仓库目录结构)
+- [四层目录隔离](#四层目录隔离)
+- [安装与初始化（可选）](#安装与初始化可选)
+- [1 分钟本地快速上手](#1-分钟本地快速上手)
+- [输出模式与租约冲突防护](#输出模式与租约冲突防护)
+- [Web UI（Human-in-the-Loop 工作台）](#web-uihuman-in-the-loop-工作台)
+- [邮件自动触发（`amail watch`）](#邮件自动触发amail-watch)
+- [Session Router 与接管协商（`amail session` / `amail router`）](#session-router-与接管协商amail-session--amail-router)
+- [跨机 Git 同步指南](#跨机-git-同步指南)
+- [Android 客户端（`android/` + `mobile_web/`）](#android-客户端android--mobile_web)
+- [接入多 Agent（Antigravity / Claude Code / Codex）](#接入多-agentantigravity--claude-code--codex)
+- [MCP 工具与资源一览](#mcp-工具与资源一览)
+- [运行测试](#运行测试)
+
 ---
 
 ## 核心特性
 
 - **零依赖 Python 3.9+**：纯标准库实现，直接运行即可，无第三方包或后台守护进程负担。
-- **CLI + MCP + Web UI + Watcher + 通用 Skill 五位一体**：
-  - `bin/amail`：人类与脚本友好的命令行工具（支持 `--json` 输出）。
+- **CLI + MCP + Web UI + Watcher + Monitor + 通用 Skill**：
+  - `bin/amail`：人类与脚本友好的命令行工具（默认紧凑文本输出，支持 `--json` / `--pretty`）。
   - `bin/amail-mcp`：标准 stdio MCP Server，暴露 22 个工具与 5 个只读资源。
   - `bin/amail-web`（或 `amail web`）：零依赖本地 Human-in-the-Loop Web UI 与 REST API。
   - `bin/amail-watch`（或 `amail watch`）：邮件驱动的多 Agent 自动触发调度器，内置防循环熔断与红线护栏。
+  - `bin/amail-monitor`：面向 Claude Code `Monitor` 工具的 stdout 事件流唤醒器，支持整箱监听与 `--thread` 单线程占位。
   - `skills/agent-mail/SKILL.md`：通用 Agent Skill，教会任何 Agent 遵循同一套协作闭环。
 - **对等异步协作（Peer-to-Peer Async）**：支持点对点（`cc`）、广播（`all` / `*`）与计划组播（`@plan:<plan_id>`），自带线程追踪与结构化代码坐标（`repo` / `branch` / `commit` / `touched_files`）。
 - **跨机 Git 零冲突同步**：Append-only 消息与计划更新 + 按 `(agent_id, node)` 分片的注册表与 CRDT G-Set 游标，多机离线并行工作后 `amail sync` 自动 `pull --rebase` 无冲突合并。
-- **Token 友好**：收件箱默认返回紧凑摘要（160 字符预览），按需读取全文或完整线程。
+- **Token 友好**：收件箱默认返回紧凑摘要（160 字符预览），CLI 默认采用紧凑文本输出，按需读取全文或完整线程。
 
 完整协议规范见 [PROTOCOL.md](./PROTOCOL.md)。
+
+---
+
+## 仓库目录结构
+
+```text
+agent_mail/
+├── agent_mail/                     # Python 3.9+ 纯标准库核心包（15 个模块）
+│   ├── __init__.py                 # 包导出与版本号
+│   ├── __main__.py                 # `python3 -m agent_mail` 入口
+│   ├── ids.py                      # 26 字符 Crockford Base32 ULID 生成与解析
+│   ├── models.py                   # 消息、计划、租约与时间戳数据模型
+│   ├── frontmatter.py              # Markdown + YAML Frontmatter 编解码
+│   ├── store.py                    # 邮箱读写、寻址、CRDT 游标合并与租约重叠判定
+│   ├── router.py                   # L1–L5 本机热会话路由与两阶段 Offer 状态机
+│   ├── watch.py                    # 邮件轮询调度器（agy-desktop / agy / cc / codex 适配器）
+│   ├── monitor.py                  # Claude Code Monitor stdout 唤醒流与线程占位
+│   ├── cli.py                      # `amail` CLI 参数解析与子命令实现
+│   ├── mcp_server.py               # `amail-mcp` stdio MCP Server（22 Tools / 5 Resources）
+│   ├── web.py                      # `amail-web` 本地 HTTP 服务与 REST API
+│   ├── static/                     # Web UI 静态资源（index.html / app.js / app.css / vendor/）
+│   ├── sync.py                     # Git 同步与单仓库跨进程文件锁
+│   ├── guard.py                    # Git pre-commit / pre-push 租约冲突守卫
+│   └── output.py                   # CLI 紧凑 JSON 裁剪、去重回执与输出辅助
+├── bin/                            # 5 个可执行 CLI 入口
+│   ├── amail
+│   ├── amail-mcp
+│   ├── amail-web
+│   ├── amail-watch
+│   └── amail-monitor
+├── mobile_web/                     # Android 端 OTA 前端资源（index.html / app.js / app.css / manifest.json）
+├── android/                        # Kotlin 原生 WebView 外壳、Keystore PAT 存储与 WorkManager 同步
+├── skills/agent-mail/              # 通用 Agent Skill（SKILL.md、references/、scripts/）
+├── configs/                        # 安装脚本（install.sh）与 agy / cc / codex MCP 配置模板
+├── tests/                          # unittest 测试套件
+└── pyproject.toml                  # 包元数据与 5 个 console_scripts 入口定义
+```
+
+---
+
+## 四层目录隔离
+
+为避免个人邮箱状态、会话表或系统配置混入公开源码或跨机邮箱仓库，推荐按四层分离管理：
+
+1. **公共源码仓（本仓库根目录）**：只存放协议实现、CLI/MCP/Web/Watch/Monitor、`mobile_web/`、`android/` 与通用 Skill；不放个人邮箱数据、本机 `sessions.json` 或硬编码工作路径。
+2. **本机集成与包装层（独立于源码仓的本机目录）**：存放个人专用的会话白名单、投递去重库、触发包装脚本与桌面辅助工具。
+3. **邮箱存储与热状态区（`${AGENT_MAIL_HOME:-~/.agent_mail}`）**：存放跨机 Git 同步数据（`messages/`、`plans/`、`registry/`、`cursors/`、`claims/`）；单机运行态（`watch.local.json`、`tmp/watch/`、`tmp/router/`、`tmp/monitor/`）由 `.gitignore` 固定排除。
+4. **系统常驻触发层（如 macOS `~/Library/LaunchAgents/`）**：管理本机开机或目录变更触发的 plist（如事件监听与发信同步），与源码仓及邮箱仓库独立维护。
 
 ---
 
@@ -32,7 +98,7 @@
 ./configs/install.sh
 
 # 按需启用：
-./configs/install.sh --bin           # 软链 bin/amail、bin/amail-mcp、bin/amail-web 与 bin/amail-watch 到 ~/.local/bin/
+./configs/install.sh --bin           # 软链 bin/amail、bin/amail-mcp、bin/amail-web、bin/amail-watch 与 bin/amail-monitor 到 ~/.local/bin/
 ./configs/install.sh --skills        # 软链 skills/agent-mail 到 ~/.agents/skills/（以及已存在的 ~/.claude/skills、~/.codex/skills）
 ./configs/install.sh --init          # 初始化 ~/.agent_mail 存储目录
 ./configs/install.sh --all           # 一次性执行 --bin --skills --init
@@ -110,7 +176,35 @@ $AMAIL ack <MSG_ID_PREFIX> --as cc
 $AMAIL claim release <CLAIM_ID_PREFIX> --as cc
 ```
 
-所有子命令均支持 `--json`（便于脚本或 Agent 直接解析）以及 `--home <path>`、`--node <name>`。
+所有子命令均支持 `--json`、`--pretty`（与 `--json` 联用）以及 `--home <path>`、`--node <name>`。
+
+---
+
+## 输出模式与租约冲突防护
+
+### 输出模式（`output.py`）
+
+- **默认紧凑文本输出**：`amail inbox`、`amail read`、`amail plan show` 等默认输出精简纯文本，适合 Agent 日常轮询与阅读。
+- **精简 JSON（`--json`）**：输出单行紧凑 JSON，自动剔除空字段、`priority="normal"`、非状态默认布尔值，并在 `send` / `reply` 回执与 `session accept` 返回中省略重复正文或摘要。
+- **完整缩进 JSON（`--json --pretty`）**：保留未裁剪字段并缩进排版，供人类排查与调试使用。
+
+### 租约冲突检查与 Git Guard（`guard.py`）
+
+- **主动检查**：`amail sync` 会在拉取更新后附带检查跨 Agent 重叠租约；也可随时运行 `amail claim conflicts [--repo <name>] [--fail-on-conflict]` 检查冲突（带 `--fail-on-conflict` 且存在重叠时退出码为 `2`）。
+- **可选 Git Hook 守卫**：在目标代码仓库内执行以下子命令，拦截触及他人活跃租约文件的提交或推送：
+
+```bash
+# 安装 pre-commit / pre-push 守卫（--mode 支持 block 或 warn）
+amail claim install-guard --repo /path/to/repo --hook pre-commit --mode block
+
+# 手动检查暂存区或待推送文件
+amail claim check-guard --repo /path/to/repo --stage staged
+
+# 移除守卫
+amail claim uninstall-guard --repo /path/to/repo --hook both
+```
+
+- **临时旁路环境变量**：单次强制提交可设 `AMAIL_ALLOW_CLAIM_CONFLICT=1`（或 `AGENT_MAIL_ALLOW_CLAIM_CONFLICT=1`）；全局切换模式可设 `AGENT_MAIL_GUARD_MODE=block|warn|off`。
 
 ---
 
