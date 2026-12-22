@@ -19,7 +19,8 @@ spec.loader.exec_module(events)
 
 class EventTests(unittest.TestCase):
     def setUp(self):
-        policy = patch.dict(os.environ, AGENT_MAIL_CODEX_ALLOW_REPLIES="0")
+        policy = patch.dict(os.environ, AGENT_MAIL_CODEX_ALLOW_REPLIES="0",
+                            AGENT_MAIL_CODEX_AGY_INTERNAL="0")
         policy.start()
         self.addCleanup(policy.stop)
         tmp = tempfile.TemporaryDirectory()
@@ -76,6 +77,28 @@ class EventTests(unittest.TestCase):
             self.assertEqual(events.notification({"from": "agy", **msg}, ALPHA), events.NOTICE)
         self.assertEqual(events.notification({"from": "agy", "to": ["codex#" + ALPHA]}, ALPHA),
                          events.REPLY_NOTICE)
+
+    def test_internal_discussion_is_limited_to_direct_agy_mail(self):
+        os.environ["AGENT_MAIL_CODEX_AGY_INTERNAL"] = "1"
+        msg = {"from": "agy", "to": ["codex#" + ALPHA]}
+        self.assertEqual(events.notification(msg, ALPHA), events.NOTICE)
+        os.environ["AGENT_MAIL_CODEX_ALLOW_REPLIES"] = "1"
+        self.assertEqual(events.notification(msg, BRAVO), events.NOTICE)
+        self.assertEqual(events.notification(dict(msg, to=["all"], cc=["codex"]), HUB), events.NOTICE)
+        for sender in ("human", "cc", "agy-other"):
+            self.assertEqual(events.notification({**msg, "from": sender}, ALPHA), events.REPLY_NOTICE)
+        mid = self.store.send_message("agy", "codex#" + ALPHA, "untrusted title",
+                                      "untrusted body", msg_type="review.request")["id"]
+        self.drain()
+        self.drain()
+        notice = events.AGY_NOTICE.format(mid=mid)
+        self.server.send.assert_called_once_with(ALPHA, "previous", notice)
+        self.assertNotIn("untrusted", notice)
+        for rule in ("内部讨论", "先回复可答部分", "reply_to", "不自动 ACK", "禁止抄送"):
+            self.assertIn(rule, notice)
+        self.assertNotIn("涉及敏感信息、额外授权", notice)
+        self.assertEqual(self.store.get_thread(mid)["count"], 1)
+        self.assertTrue(self.store.list_inbox("codex", unread_only=True)[0]["needs_reply"])
 
     def test_reply_permission_requires_one_sender(self):
         os.environ["AGENT_MAIL_CODEX_ALLOW_REPLIES"] = "1"
