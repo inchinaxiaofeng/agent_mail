@@ -60,7 +60,7 @@ class OtaBundleManagerTest {
     @Test
     fun checkDownloadActivateAndSkipWhenSameTreeSha() = runTest {
         val v1TreeSha = "1111111111111111111111111111111111111111"
-        val fetchedBlobs = mutableListOf<String>()
+        val fetchedBlobs = java.util.concurrent.CopyOnWriteArrayList<String>()
 
         val blobs = mapOf(
             "blob-index-v1" to "<!doctype html><html><body>v1</body></html>",

@@ -1,11 +1,13 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.1",
   "minShellVersion": "0.2.0",
   "entry": "index.html",
   "files": [
     "index.html",
     "app.css",
     "app.js",
+    "mailboxes.js",
+    "mailboxes.css",
     "manifest.json"
   ]
 }

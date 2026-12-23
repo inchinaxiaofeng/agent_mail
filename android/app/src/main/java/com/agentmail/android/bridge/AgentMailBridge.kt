@@ -92,6 +92,7 @@ class AgentMailBridge(
             try {
                 val args = parseArgsObject(argsJson)
                 val result: JsonElement = when (method) {
+                    "mailboxes" -> app.external.call(args)
                     "getBootstrap" -> handleGetBootstrap()
                     "getSnapshot" -> handleGetSnapshot()
                     "syncNow" -> handleSyncNow(args)

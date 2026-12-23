@@ -64,6 +64,13 @@ extension PanelApp {
                 try await wait("document.querySelectorAll('#mail-list .msg-card').length===4 && !!document.querySelector('#am-bar')")
                 _ = try await web.evaluateJavaScript("window.I=id=>document.getElementById(id);window.Q=s=>document.querySelector(s);true")
                 try await wait("I('persona-select').value==='human' && I('persona-select').disabled && I('count-unread').textContent==='4'")
+                try await wait("Q('#am-bar .mb-pick')?.options.length===3 && Q('.mb-pick').getBoundingClientRect().left>102")
+                try await wait("!Q('.mb-panel') && Q('#mail-list .msg-card .mb-source') && I('am-compose').disabled && I('am-nav').offsetHeight>0","window.originalList=I('mail-list');Q('.mb-pick').value='all';Q('.mb-pick').dispatchEvent(new Event('change'))")
+                try await wait("I('mail-list')===originalList && Q('.list-empty-state') && innerHeight===288 && I('am-nav').offsetHeight>0 && !I('am-compose').disabled","Q('.mb-pick').selectedIndex=2;Q('.mb-pick').dispatchEvent(new Event('change'))")
+                try await snap("external")
+                try await wait("!I('modal-compose').hidden && I('mb-recipient').value==='partner' && I('compose-cc').offsetHeight===0","I('btn-compose').click()")
+                try await wait("I('modal-compose').hidden && !Q('.mb-pick').disabled","Q('#compose-form [data-close-modal]').click()")
+                try await wait("I('mail-list')===originalList && document.querySelectorAll('#mail-list .msg-card').length===4 && !I('am-compose').disabled","Q('.mb-pick').value='internal';Q('.mb-pick').dispatchEvent(new Event('change'))")
                 guard let glass = panel.contentView as? NSGlassEffectView else { fatalError("no glass") }
                 precondition(glass.cornerRadius == 26 && glass.layer?.cornerCurve == .continuous && panel.hasShadow)
                 #if compiler(>=6.4)

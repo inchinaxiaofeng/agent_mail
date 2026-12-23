@@ -1,0 +1,113 @@
+// Run against an isolated server created by test_mailboxes.Browser.
+const {chromium}=require('playwright');
+(async()=>{
+  const browser=await chromium.launch();
+  try {
+    const page=await browser.newPage();
+    page.setDefaultTimeout(10000);
+    page.on('pageerror',e=>console.error(e.message));
+    await page.goto(process.argv[2]);
+    const select=page.locator('.mb-pick');
+    const assert=require('node:assert/strict');
+    const errors=[], sent=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    page.on('request',r=>{
+      const body=r.postDataJSON();
+      if(body?.action==='send')sent.push(body);
+    });
+    const list=page.locator('#mail-list');
+    await page.locator('[data-nav="mail:all"]').click();
+    await list.getByText('internal sample',{exact:true}).waitFor();
+    await page.evaluate(()=>window.originalList=document.querySelector('#mail-list'));
+    await select.selectOption('all');
+    await list.locator('.mb-source').waitFor();
+    assert(await page.locator('#btn-compose').isDisabled());
+    await select.selectOption({index:2});
+    await page.locator('#btn-compose').click();
+    assert(await select.isDisabled());
+    assert(!(await page.locator('#compose-cc').isVisible()));
+    assert.equal(await page.locator('#mb-recipient').inputValue(),'chelsea');
+    await page.locator('#compose-subject').fill('external sample');
+    await page.locator('#compose-body').fill('draft body');
+    await page.keyboard.press('Escape');
+    await select.selectOption('internal');
+    await page.locator('#btn-compose').click();
+    assert.equal(await page.locator('#compose-body').inputValue(),'');
+    await page.locator('#compose-body').fill('internal draft');
+    await page.keyboard.press('Escape');
+    await select.selectOption({index:2});
+    await page.locator('#btn-compose').click();
+    assert.equal(await page.locator('#compose-body').inputValue(),'draft body');
+    await page.locator('#btn-compose-submit').click();
+    await page.locator('#thread-messages').getByText('draft body').waitFor();
+    await select.selectOption('all');
+    await list.locator('.mb-source').first().waitFor();
+    await list.getByText('external sample',{exact:true}).click();
+    await page.locator('#mb-reply-note').getByText(/全仓可见/).waitFor();
+    assert.equal(await select.inputValue(),'all');
+    await page.locator('#reply-body').fill('scoped response');
+    await list.getByText('internal sample',{exact:true}).click();
+    await page.locator('#thread-subject').getByText('internal sample').waitFor();
+    assert.equal(await page.locator('#reply-body').inputValue(),'');
+    await list.getByText('external sample',{exact:true}).click();
+    await page.locator('#mb-reply-note').getByText(/全仓可见/).waitFor();
+    assert.equal(await page.locator('#reply-body').inputValue(),'scoped response');
+    await page.locator('#reply-type-pills [data-type=note]').click();
+    await page.locator('#btn-reply-send').click();
+    await page.locator('#thread-messages').getByText('scoped response').waitFor();
+    assert.equal(sent.length,2);
+    assert.equal(sent[1].store_id,sent[0].store_id);
+    assert.equal(sent[1].to,'chelsea');
+    assert(sent[1].reply_to);
+    assert.equal(await select.inputValue(),'all');
+    assert(await page.evaluate(()=>window.originalList===document.querySelector('#mail-list') && !document.querySelector('.mb-panel')));
+    await select.selectOption('internal');
+    await page.locator('#btn-compose').click();
+    assert.equal(await page.locator('#compose-body').inputValue(),'internal draft');
+    await page.keyboard.press('Escape');
+    assert.deepEqual(errors,[]);
+    console.log('PASS shared list, aggregate, draft isolation, pinned submit and reply');
+    // A phone viewport and a test bridge. Real files still go to the isolated bare repository.
+    const phone=await browser.newPage({viewport:{width:390,height:760}});
+    const api=new URL('/api/mailboxes',process.argv[2]);
+    phone.on('pageerror',e=>console.error(e.message));
+    phone.on('console',msg=>console.log('phone:',msg.text().slice(0,160)));
+    await phone.exposeFunction('testBridge',async payload=>{
+      const hasAction=Object.keys(payload).length>0;
+      const resp=await fetch(api,hasAction?{method:'POST',body:JSON.stringify(payload),
+          headers:{'Content-Type':'application/json','X-Amail':'mailboxes'}}:{});
+      if(!resp.ok)throw Error('test bridge failed');
+      return await resp.json();
+    });
+    await phone.addInitScript(()=>{
+      window.AgentMailNative={invoke:async(id,method,json)=>{
+        const result=method==='mailboxes'?await window.testBridge(JSON.parse(json)):{};
+        window.__agentMailBridgeResolve(id,true,JSON.stringify(result));
+      },markBundleReady(){}};
+    });
+    phone.setDefaultTimeout(8000);
+    await phone.goto(require('url').pathToFileURL(require('path').resolve(__dirname,'../mobile_web/index.html')).href);
+    const mobilePicker=phone.locator('.mb-pick');
+    await mobilePicker.selectOption({index:2});
+    await phone.locator('[data-mail-filter=all]').click();
+    await phone.locator('.mail-card').getByText('external sample',{exact:true}).waitFor();
+    assert.equal(await phone.locator('.mb-panel').count(),0);
+    await phone.locator('[data-open-compose]').click();
+    await phone.locator('#cmpType').selectOption('handoff');
+    await phone.locator('#cmpSubject').fill('review');
+    await phone.locator('#cmpBody').fill('isolated task');
+    await phone.locator('[data-submit-compose]').click();
+    await phone.locator('.mail-card').getByText('review',{exact:true}).waitFor();
+    await phone.locator('[data-mail-filter=tasks]').click();
+    await phone.locator('.mail-card').getByText('external sample',{exact:true}).waitFor({state:'hidden'});
+    assert.equal(await phone.locator('.mail-card').count(),1);
+    await phone.locator('.mail-card').click();
+    await phone.locator('#threadMessagesList').getByText('isolated task',{exact:true}).waitFor();
+    assert.equal(await phone.evaluate(()=>window.__agentMailHandleBack()),'handled');
+    await mobilePicker.selectOption('all');
+    assert(await phone.locator('[data-open-compose]').isDisabled());
+    assert.equal(await phone.evaluate(()=>window.__agentMailHandleBack()),'handled');
+    assert.equal(await mobilePicker.inputValue(),'internal');
+    console.log('PASS phone UI with test bridge, task handoff and back');
+  }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1});

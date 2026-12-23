@@ -579,4 +579,5 @@ data class RepoConnectionInfo(
     val canPush: Boolean,
     val canPull: Boolean,
     val description: String = "",
+    val repositoryId: Long = 0,
 )

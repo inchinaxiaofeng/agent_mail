@@ -169,7 +169,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         offline.alignment = .center
         offline.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         root.addSubview(offline)
-        grip.frame = NSRect(x: 0, y: root.bounds.height - 52, width: 187, height: 52)
+        grip.frame = NSRect(x: 0, y: root.bounds.height - 52, width: 102, height: 52)
         grip.autoresizingMask = [.minYMargin]
         grip.toolTip = "按住移动 Agent Mail"
         root.addSubview(grip)

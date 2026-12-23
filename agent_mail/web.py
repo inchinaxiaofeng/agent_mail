@@ -1145,7 +1145,17 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if method in ("GET", "HEAD"):
+            if segments == ["api","mailboxes"] and method in ("GET","POST"):
+                from .mailbox_api import request
+                allowed = {"127.0.0.1", "localhost", "[::1]"}
+                host = self.headers.get("Host","")
+                if (self.client_address[0] not in allowed or host.split(":")[0] not in allowed or
+                    self.headers.get("Origin","http://"+host)!="http://"+host or
+                    (method=="POST" and self.headers.get("X-Amail")!="mailboxes")):
+                    raise _HTTPError(403, "Local browser only")
+                body = self._read_json_body() if method=="POST" else {}
+                self._send_json(200,request(self.web_server,body,method))
+            elif method in ("GET", "HEAD"):
                 status, payload = self._dispatch_api_get(segments, qs)
                 self._send_json(status, payload, head_only=(method == "HEAD"))
             elif method == "POST":

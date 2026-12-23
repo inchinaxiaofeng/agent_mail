@@ -1,0 +1,46 @@
+.mb-pick {
+  min-width: 72px; max-width: 152px; padding: 6px 8px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border);
+  color: var(--text-primary); background: var(--bg-subtle); cursor: pointer;
+  font: 600 13px system-ui; text-overflow: ellipsis;
+}
+.mb-pick:disabled { opacity: .7 }
+.mb-source, .mb-notice { color: var(--accent-text,var(--accent)); font-weight: 600; overflow-wrap: anywhere }
+.mb-source { background: var(--accent-soft); max-width: 100% }
+.mb-notice { font-size: 12px; line-height: 1.5 }
+.mb-scoped :is(.sidebar-scroll > .nav-section:not(:first-child),#global-claim-conflicts-banner,
+  #btn-empty-plans,#filter-plan,#git-status-pill,#node-meta,[data-jump-plan]),
+.mb-aggregate #git-bar, .mb-external #filter-type option:disabled,
+#compose-form.mb-external :is(.form-grid-2,details,.chip-field,#compose-afk),
+#compose-form.mb-external .form-row:has(#compose-priority),
+#reply-form.mb-external :is(.reply-recipients-row,#reply-priority),
+#reply-form.mb-external .type-preset[hidden],#reply-form[hidden],
+#compose-form:not(.mb-external) #mb-recipient { display:none !important }
+#compose-form.mb-external .form-grid-3 {grid-template-columns:1fr 1fr}
+#mb-sync-note:not(:empty) {padding:4px 14px;font-size:12px;overflow-wrap:anywhere}
+#mb-sync-note:empty {display:none}
+#am-bar:has(.mb-pick) .am-role {display:none}
+#am-bar .mb-pick {font-size:11px;padding:4px 2px;width:102px}
+#am-bar .mb-pick + #am-status {min-width:0}
+@media(max-width:800px) {
+  .topbar-right:has(.mb-pick) {gap:5px}
+  .topbar-right:has(.mb-pick) .persona-label {display:none}
+  .mb-pick {max-width:115px;font-size:12px;padding-inline:4px}
+}
+
+@media(max-width:700px) {
+  .topbar:has(.mb-pick) :is(.brand-title,.version-pill,.poll-pill,#btn-compose span){display:none}
+  .topbar:has(.mb-pick) {padding-inline:8px;gap:4px}
+  .topbar:has(.mb-pick) .persona-select {max-width:80px}
+}
+
+#am-bar:has(.mb-pick) select.mb-pick {
+  -webkit-appearance:none; appearance:none;
+  padding:3px 16px 3px 7px; text-align:left;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cpath d='M1 3l4 4 4-4' fill='none' stroke='%23868ac9' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat; background-position:right 5px center;
+}
+@keyframes mb-rotate {to {transform:rotate(360deg)}}
+@media (prefers-reduced-motion:no-preference) {
+  #btn-refresh-mail[aria-busy=true] svg {animation:mb-rotate 1.5s linear infinite}
+}

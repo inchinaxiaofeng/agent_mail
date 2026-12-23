@@ -14,6 +14,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/mailboxes.css">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -237,6 +238,7 @@
               </div>
             </div>
 
+            <div id="mb-sync-note" class="mb-notice" role="status"></div>
             <div id="mail-list" class="scroll-list" role="listbox" aria-label="Messages"></div>
           </div>
 
@@ -283,11 +285,13 @@
 
               <!-- Inline Quick Reply Composer -->
               <form id="reply-form" class="reply-dock">
+                <div id="mb-reply-note" class="mb-notice" hidden></div>
                 <div class="reply-dock-top">
                   <div class="reply-type-pills" id="reply-type-pills" role="radiogroup" aria-label="Reply type">
                     <button type="button" class="type-preset active" data-type="decision">decision</button>
                     <button type="button" class="type-preset" data-type="review.result">review.result</button>
                     <button type="button" class="type-preset" data-type="note">note</button>
+                    <button type="button" class="type-preset" data-type="status">status</button>
                     <button type="button" class="type-preset" data-type="question">question</button>
                     <button type="button" class="type-preset" data-type="handoff">handoff</button>
                     <button type="button" class="type-preset" data-type="blocker">blocker</button>
@@ -440,6 +444,8 @@
         <div class="form-row">
           <label class="form-label">To <span class="required">*</span></label>
           <div class="quick-recipients" id="compose-quick-to"></div>
+          <select class="input" id="mb-recipient" aria-label="外部收件人"></select>
+          <span id="mb-compose-note" class="mb-notice" hidden></span>
           <div class="chip-field chip-field-full">
             <div id="compose-to-chips" class="chip-list"></div>
             <input id="compose-to-input" type="text" class="chip-input" placeholder="Type agent ID or @plan:<id> and press Enter…" autocomplete="off">
@@ -541,6 +547,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn btn-subtle" data-close-modal="modal-compose">Cancel</button>
+          <button id="mb-discard" class="btn btn-subtle btn-xs" type="button" hidden>丢弃草稿</button>
           <button id="btn-compose-submit" type="submit" class="btn btn-primary">Send Message</button>
         </div>
       </form>
@@ -722,6 +729,7 @@
   <script src="/static/vendor/marked.min.js" defer></script>
   <script src="/static/vendor/purify.min.js" defer></script>
   <script src="/static/vendor/mermaid.min.js" defer></script>
+  <script src="/static/mailboxes.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

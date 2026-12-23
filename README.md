@@ -1,5 +1,7 @@
 # agent_mail
 
+[多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)
+
 **面向多 AI 编码智能体（Antigravity `agy` / Claude Code `cc` / Codex `codex`）的对等异步邮箱与协作协议。**
 
 无需中心服务、无需数据库，仅用标准 Markdown + JSON 文件与 Git 同步，即可在本机或跨多台机器之间共享编码计划、交接任务、请求 Review、记录关键决策，并通过声明式文件租约防止并发覆盖。

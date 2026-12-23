@@ -1,0 +1,249 @@
+"""Local registry. The shared git history contains only the manifest and messages."""
+
+import json
+import os
+import re
+from pathlib import Path
+
+from .ids import generate_id
+from .store import ExternalStore, ValidationError, resolve_home
+from .sync import _sync_lock
+
+NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*")
+ID = re.compile(r"[A-Z0-9]{26}")
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValidationError(reason)
+
+
+def config():
+    return Path.home() / ".config/agent-mail/mailboxes.json"
+
+
+def entries():
+    path = config()
+    if not path.exists():
+        return {}
+    try:
+        result = json.loads(path.read_text())
+        seen = set()
+        for alias, box in result.items():
+            require(
+                NAME.fullmatch(alias) and alias not in ("internal", "all"),
+                "invalid mailbox",
+            )
+            require(
+                REPO.fullmatch(box["repository"])
+                and str(box["repository_id"]).isdigit(),
+                "invalid repository",
+            )
+            require(
+                ID.fullmatch(box["store_id"]) and box["alias"] == alias, "invalid store"
+            )
+            require(
+                type(box["enabled"]) is bool and type(box["peers"]) is list,
+                "Bad mailbox policy",
+            )
+            validate_members(box["me"], box["peers"])
+            for key in ("store_id", "repository_id", "repository"):
+                value = str(box[key]).lower()
+                require(value not in seen, "duplicate mailbox binding")
+                seen.add(value)
+        return result
+    except (OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValidationError("Invalid local mailbox registry") from exc
+
+
+def validate_members(me, peers):
+    names = [me, *peers]
+    require(
+        peers
+        and len(set(names)) == len(names)
+        and all(
+            NAME.fullmatch(n) and n not in ("all", "agy", "cc", "codex", "internal")
+            for n in names
+        ),
+        "Use distinct, named human participants",
+    )
+
+
+def location(sid):
+    require(ID.fullmatch(sid), "Invalid store ID")
+    root = Path.home() / ".agent_mail_stores" / sid
+    require(root.resolve() == root and not root.is_symlink(), "Unsafe mailbox location")
+    for other in {resolve_home(), (Path.home() / ".agent_mail").resolve()}:
+        require(
+            other != root and root not in other.parents and other not in root.parents,
+            "Overlapping stores",
+        )
+    return root
+
+
+def bind(alias, repository, repository_id, me, peers, store_id=None):
+    require(NAME.fullmatch(alias) and alias not in ("internal", "all"), "Invalid alias")
+    require(
+        REPO.fullmatch(repository) and str(repository_id).isdigit(),
+        "Invalid GitHub repository",
+    )
+    validate_members(me, peers)
+    sid = store_id or generate_id()
+    home = location(sid)
+    path = config()
+    with _sync_lock(path.parent):
+        boxes = entries()
+        require(alias not in boxes and not home.exists(), "Mailbox exists")
+        for b in boxes.values():
+            require(
+                b["repository"].lower() != repository.lower()
+                and str(b["repository_id"]) != str(repository_id)
+                and b["store_id"] != sid,
+                "Already bound",
+            )
+        original = resolve_home() / ".agent_mail.json"
+        if original.exists():
+            require(
+                json.loads(original.read_text())["store_id"] != sid, "Internal store ID"
+            )
+        box = dict(
+            alias=alias,
+            repository=repository,
+            repository_id=str(repository_id),
+            store_id=sid,
+            me=me,
+            peers=peers,
+            enabled=True,
+        )
+        home.mkdir(parents=True, mode=0o700)
+        store = ExternalStore(home, node="local")
+        store.init()
+        meta = json.loads(store.meta_path.read_text())
+        meta.update(store_id=sid, external=True, repository_id=str(repository_id))
+        store._atomic_write_json(store.meta_path, meta)
+        boxes[alias] = box
+        save(boxes)
+    return box
+
+
+def save(boxes):
+    p = config()
+    tmp = p.with_suffix("." + generate_id())
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), "w") as f:
+        json.dump(boxes, f, indent=2)
+    os.replace(tmp, p)
+
+
+def update(alias, **fields):
+    with _sync_lock(config().parent):
+        boxes = entries()
+        require(alias in boxes, "Unknown mailbox")
+        boxes[alias].update(fields)
+        save(boxes)
+        return boxes[alias]
+
+
+def get(alias):
+    b = entries().get(alias)
+    require(b and b["enabled"], "Unknown or disabled mailbox")
+    return b
+
+
+def open_box(box):
+    require(get(box["alias"]) == box, "Mailbox changed")
+    root = location(box["store_id"])
+    for name in (".agent_mail.json", "messages", "tmp", "cursors"):
+        require(not (root / name).is_symlink(), "Unsafe mailbox path")
+    store = ExternalStore(root, node="local")
+    require(
+        store.meta_path.is_file()
+        and json.loads(store.meta_path.read_text())["store_id"] == box["store_id"],
+        "Wrong local store",
+    )
+    store.mailbox = box
+    return store
+
+
+def validate_outgoing(store, msg):
+    box = getattr(store, "mailbox", None)
+    if not box:
+        if store.home == (Path.home() / ".agent_mail").resolve():
+            external = {
+                p for b in entries().values() for p in b["peers"] if p != "human"
+            }
+            require(
+                not any(n.split("#")[0] in external for n in msg.to + msg.cc),
+                "External recipient requires --mailbox",
+            )
+        return
+    require(get(box["alias"]) == box, "Mailbox changed")
+    require(
+        msg.from_agent == box["me"] and len(msg.to) == 1 and msg.to[0] in box["peers"],
+        "Select one contact in this mailbox",
+    )
+    require(
+        not (
+            msg.cc
+            or msg.target_session
+            or msg.refs
+            or msg.plan_id
+            or msg.touched_files
+            or msg.branch
+            or msg.commit
+        ),
+        "External mail cannot carry routing, CC, plans or local references",
+    )
+    require(
+        len(msg.body.encode()) <= 240000
+        and len(msg.subject) <= 512
+        and len(msg.repo) <= 128,
+        "Message too large",
+    )
+    require(
+        not msg.repo
+        or re.fullmatch(
+            r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)?", msg.repo
+        ),
+        "Use a project name or owner/name, without a URL or local path",
+    )
+    if msg.reply_to:
+        parent = store.read_message(msg.reply_to)
+        require(
+            msg.thread_id == parent["thread_id"]
+            and set([msg.from_agent, *msg.to]) == set([parent["from"], *parent["to"]]),
+            "Wrong reply scope",
+        )
+    else:
+        require(msg.thread_id == msg.id, "Use reply_to in the original mailbox")
+
+
+def tag(box, item):
+    return dict(item, mailbox=box["alias"], store_id=box["store_id"])
+
+
+def sync(box, pull_only=False, bootstrap=False):
+    from .exchange import Exchange
+
+    store = open_box(box)
+    with _sync_lock(store.home):
+        return Exchange(box, store).run(pull_only, bootstrap)
+
+
+def deliver(box, msg):
+    # Persist the explicit send intent. Never publish a file just because it exists.
+    store = open_box(box)
+    queue = store.tmp_dir / "outbox.json"
+    pending = json.loads(queue.read_text()) if queue.exists() else {}
+    from .exchange import digest
+
+    _, path = store._resolve_message(msg["id"])
+    pending[msg["id"]] = digest(path.read_bytes())
+    store._atomic_write_json(queue, pending)
+    try:
+        from .exchange import Exchange
+
+        Exchange(box, store).run()
+        return dict(tag(box, msg), delivery="verified")
+    except (ValidationError, OSError, ValueError) as exc:
+        return dict(tag(box, msg), delivery="pending", error=str(exc)[:200])

@@ -126,9 +126,28 @@ def _build_parser() -> argparse.ArgumentParser:
         version=f"amail {__version__}",
     )
 
+    parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
+    mb = sub.add_parser("mailbox", parents=[common], help="Manage isolated GitHub mailboxes")
+    op = mb.add_subparsers(dest="operation",required=True)
+    op.add_parser("list")
+    listen = op.add_parser("listen")
+    listen.add_argument("alias")
+    listen.add_argument("--port",type=int,default=8787)
+    bind = op.add_parser("route")
+    bind.add_argument("alias")
+    bind.add_argument("session",help="Dedicated session UUID, or 'off' for human-only")
+    for name in ("inspect","enable","disable","bootstrap","add"):
+        action = op.add_parser(name)
+        action.add_argument("alias")
+        if name=="add":
+            action.add_argument("repository")
+            action.add_argument("--repository-id",required=True)
+            action.add_argument("--as",dest="me",required=True)
+            action.add_argument("--peer",action="append",required=True)
+            action.add_argument("--join",help="Pinned remote store ID")
     p_init = sub.add_parser("init", parents=[common], help="Initialize the mailbox store")
     p_init.add_argument("--git", action="store_true", help="Also initialize git sync repository")
     p_init.add_argument("--remote", default=None, help="Git remote URL for origin (implies --git)")
@@ -847,6 +866,47 @@ def _dispatch(args: argparse.Namespace) -> int:
         _print_json(data, pretty=pretty)
 
     cmd = args.command
+    from . import mailboxes as mb
+    if cmd == "mailbox":
+        action = args.operation
+        if action == "listen":
+            from .mailbox_events import listen
+            listen(args.alias,args.port)
+            return 0
+        if action == "route":
+            from .mailbox_events import bind_session
+            result = bind_session(args.alias,None if args.session=="off" else args.session)
+        elif action == "list":
+            result = [{"alias":"internal","enabled":True}, *mb.entries().values()]
+        elif action == "add":
+            result = mb.bind(args.alias,args.repository,args.repository_id,args.me,args.peer,args.join)
+        elif action == "inspect":
+            result = mb.get(args.alias)
+        elif action == "bootstrap":
+            result = mb.sync(mb.get(args.alias),bootstrap=True)
+        else:
+            result = mb.update(args.alias,enabled=action=="enable")
+        _emit_json(result)
+        return 0
+    alias = args.mailbox
+    if alias is not None:
+        mb.require(not home, "--mailbox cannot be combined with --home")
+    if alias == "all":
+        mb.require(cmd == "inbox", "Aggregate is read-only")
+    elif alias is not None and alias != "internal":
+        box = mb.get(alias)
+        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack"),
+                   "Operation unavailable in external mailbox")
+        if cmd == "sync":
+            mb.require(args.remote=="origin" and args.branch in (None,"main") and not args.commit_message,
+                       "External transport is pinned")
+            _emit_json(mb.sync(box,args.pull_only))
+            return 0
+        store = mb.open_box(box)
+        if hasattr(args,"agent_id"):
+            mb.require(args.agent_id in (None,box["me"]), "Wrong identity")
+            args.agent_id = box["me"]
+        mb.require(not getattr(args,"ack",False), "Use explicit local ack")
 
     if cmd == "init":
         if args.git or args.remote:
@@ -1029,6 +1089,9 @@ def _dispatch(args: argparse.Namespace) -> int:
             refs=args.refs,
             target_session=args.target_session,
         )
+        if store.mailbox:
+            _emit_json(msg)
+            return 0 if msg["delivery"]=="verified" else 3
         if as_json:
             _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
@@ -1062,6 +1125,9 @@ def _dispatch(args: argparse.Namespace) -> int:
             target_session=args.target_session,
             ack_reply_to=args.ack,
         )
+        if store.mailbox:
+            _emit_json(msg)
+            return 0 if msg["delivery"]=="verified" else 3
         if as_json:
             _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
@@ -1073,7 +1139,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "inbox":
-        items = store.list_inbox(
+        options = dict(
             agent_id=args.agent_id,
             unread_only=args.unread,
             unacked_only=args.unacked,
@@ -1087,6 +1153,17 @@ def _dispatch(args: argparse.Namespace) -> int:
             include_archived=args.include_archived,
             include_body=args.include_body,
         )
+        items = store.list_inbox(**options)
+        if store.mailbox:
+            items = [mb.tag(store.mailbox,x) for x in items]
+        if alias == "all":
+            items = [dict(x,mailbox="internal") for x in items]
+            for other in mb.entries().values():
+                if other["enabled"] and other["me"]==args.agent_id:
+                    items.extend(mb.tag(other,x) for x in mb.open_box(other).list_inbox(**options))
+            items.sort(key=lambda x:x["created_at"],reverse=True)
+            if args.limit>0:
+                items = items[:args.limit]
         if as_json:
             _emit_json(items)
         else:
@@ -1094,6 +1171,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(f"Inbox empty for {args.agent_id}.")
             else:
                 for item in items:
+                    if "mailbox" in item:
+                        print("[" + item["mailbox"] + "]", end=" ")
                     unread_mark = "*" if not item.get("is_read", True) else " "
                     ack_mark = "A" if item.get("is_acked") else " "
                     pri = f"!{item['priority']}" if item.get("priority") not in ("normal", None) else ""
@@ -1662,7 +1741,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     file=sys.stderr,
                 )
         return 2
-    except AgentMailError as exc:
+    except (AgentMailError, OSError, ValueError) as exc:
         if as_json:
             _print_json(
                 {

@@ -16,6 +16,8 @@ import com.agentmail.android.sync.SyncScheduler
  */
 class AgentMailApp : Application() {
 
+    val external by lazy { com.agentmail.android.data.ExternalBoxes(this) }
+
     lateinit var settingsStore: SettingsStore
         private set
 

@@ -1,0 +1,10 @@
+.mb-pick,.mb-add {font:600 14px var(--font-sans);background:var(--bg-subtle);color:var(--accent);border:0;border-radius:10px;padding:7px 8px;max-width:44vw}
+.mb-add {background:transparent;white-space:nowrap;font-size:13px}
+.mb-scoped .nav-tab:not([data-tab=mail]),.mb-scoped .fab:disabled {opacity:.4}
+.mb-scoped .nav-tab:not([data-tab=mail]) {pointer-events:none}
+.mb-scoped #sheetContainer :is(.field-group:has(#cmpCc),.field-group:has(#cmpPlan),.field-group:has([data-sheet-priority]),.field-group:has(#cmpTo)){display:none}
+.mb-scoped #sheetContainer .field-row-2 {grid-template-columns:1fr}
+.mb-scope-note {font-size:12px;color:var(--accent);font-weight:600;overflow-wrap:anywhere}
+dialog:has(.mb-form){width:min(94vw,420px);background:var(--bg-surface);color:var(--text-primary);border:0;border-radius:18px;margin:auto;padding:20px}
+.mb-form {display:grid;gap:10px}
+.mb-form input {min-width:0}

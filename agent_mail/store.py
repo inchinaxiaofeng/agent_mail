@@ -347,6 +347,9 @@ class MailStore:
         node: Optional[str] = None,
     ) -> None:
         self.home: Path = resolve_home(home)
+        self.mailbox = None
+        if (Path.home()/".agent_mail_stores") in self.home.parents and not isinstance(self, ExternalStore):
+            raise ValidationError("Select a managed store with --mailbox")
         self.node: str = (
             sanitize_token(node, fallback=default_node()) if node else default_node()
         )
@@ -1070,6 +1073,8 @@ class MailStore:
             target_session=resolved_target_session,
         )
 
+        from .mailboxes import validate_outgoing
+        validate_outgoing(self, msg)
         safe_from = sanitize_token(clean_from)
         safe_type = sanitize_token(msg_type)
         filename = f"{msg.id}_{safe_from}_{safe_type}.md"
@@ -1534,3 +1539,14 @@ class MailStore:
         claim.released_by = clean_agent
         self._atomic_write_json(path, claim.to_dict())
         return claim.to_dict()
+
+
+class ExternalStore(MailStore):
+    """Only created after registry resolution by the mailbox entry points."""
+
+    def send_message(self, *args, **kwargs):
+        from .mailboxes import deliver
+        from .sync import _sync_lock
+        with _sync_lock(self.home):
+            msg = super().send_message(*args, **kwargs)
+            return deliver(self.mailbox, msg)

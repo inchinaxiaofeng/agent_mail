@@ -6,7 +6,12 @@ from agent_mail.web import create_server
 from agent_mail.store import MailStore
 
 temp = Path(sys.argv[1])
-store = MailStore(home=temp/'fixture')
+import os
+os.environ['HOME']=str(temp.resolve())
+os.environ.pop('AGENT_MAIL_HOME',None)
+from agent_mail.mailboxes import bind
+bind('chelsea','owner/sample',123,'human',['partner'])
+store = MailStore()
 store.init()
 for sender, typ, title, text in [
     ('agy','review.request','交付材料 · 复核请求','报告和测试清单已备好，请复核。'),

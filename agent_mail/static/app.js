@@ -74,6 +74,105 @@
   const $ = (id) => document.getElementById(id);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+  const mail = createMailboxes(apiRequest, switchMailbox);
+  const externalKinds = new Set(["note", "status", "question", "decision", "handoff"]);
+  let listTicket = 0, detailTicket = 0, overviewTicket = 0;
+  let replyContext = null, composeContext = null;
+  const syncNotes = new Map();
+  const originalIntro = document.querySelector("#thread-empty-state p").innerHTML;
+
+  function noteFor(id, text) {
+    syncNotes.set(id, text);
+    if (id === mail.id) {
+      const syncing = text === "同步中…";
+      $("mb-sync-note").textContent = syncing ? "" : text;
+      $("btn-refresh-mail").setAttribute("aria-busy", String(syncing));
+      $("btn-refresh-mail").disabled = syncing;
+    }
+  }
+
+  function saveReplyDraft() {
+    if (!replyContext) return;
+    const body = $("reply-body").value;
+    mail.save(replyContext.key, body ? {
+      body, ...state.reply, priority: $("reply-priority").value,
+      expects: $("reply-expects").checked, parent: replyContext.parent,
+    } : null);
+  }
+
+  function resetDetail() {
+    saveReplyDraft();
+    replyContext = null;
+    detailTicket++;
+    state.selectedThreadId = state.selectedMsgId = null;
+    state.threadMessages = [];
+    $("reply-body").value = $("reply-to-input").value = $("reply-cc-input").value = "";
+    $("view-mail").classList.remove("mobile-detail-open");
+    $("thread-messages").replaceChildren();
+    renderThreadDetail();
+  }
+
+  function switchMailbox(id) {
+    if (hasOpenModal() || mail.sending.size || id === mail.id) {
+      mail.picker.value = mail.id;
+      return;
+    }
+    resetDetail();
+    mail.id = mail.source = id;
+    if (mail.picker.value !== id) mail.picker.value = id;
+    clearTimeout(searchDebounce);
+    const all = id === "all", external = !all && id !== "internal";
+    const root = document.documentElement;
+    root.classList.toggle("mb-scoped", id !== "internal");
+    root.classList.toggle("mb-aggregate", all);
+    root.classList.toggle("mb-external", external);
+    $("custom-persona-wrap").hidden = true;
+    $("thread-empty-state").querySelector("p").innerHTML = all
+      ? "选择邮件查看原线程。写新信请先选择一个邮箱。"
+      : external ? "选择邮件查看原线程。本仓的全部成员可见共享邮件。" : originalIntro;
+    for (const button of [$("btn-compose"), $("btn-empty-compose"), $("am-compose")]) {
+      if (!button) continue;
+      button.disabled = all;
+      button.title = all ? "请先选择邮箱" : "写信 (C)";
+    }
+    $("btn-sync-now").title = external ? "同步当前外部邮箱与待发邮件" : "Sync mail";
+    $("btn-refresh-mail").title = external ? "同步当前邮箱与待发邮件" : "刷新邮件";
+    noteFor(id, syncNotes.get(id) || "");
+    for (const option of $("filter-type").options) {
+      option.disabled = external && !!option.value && !externalKinds.has(option.value) && option.value !== "tasks";
+    }
+    state.filters = { q: "", type: "", plan_id: "", unread: false };
+    $("mail-search-input").value = "";
+    state.messages = [];
+    renderPersonaSelect();
+    renderMailList();
+    navigate("mail:" + state.mailView);
+    loadOverview().catch(err => showToast(err.message, "error"));
+    if (external && !window.amFixture) syncMailbox(true);
+  }
+
+  async function syncMailbox(pullOnly) {
+    const id = mail.id;
+    if (id === "internal" || id === "all") return;
+    if (syncNotes.get(id) === "同步中…") return;
+    noteFor(id, "同步中…");
+    try {
+      const r = await mail.request(id, "sync", { pull_only: pullOnly });
+      noteFor(id, r.pending ? "待发 " + r.pending + " 封 · 点刷新重试" : "");
+      if (id !== mail.id) return;
+      if (!pullOnly) showToast("同步完成 · 新收 " + r.received + " · 待发 " + r.pending, "success");
+      await Promise.all([loadMessages(), loadOverview()]);
+    } catch (err) {
+      noteFor(id, "同步未完成 · " + err.message);
+    }
+  }
+
+  function showDelivery(ctx, result) {
+    const text = result.delivery === "verified" ? "远端已核对" : "已存本地待发，请同步原信，勿重发";
+    noteFor(ctx.id, result.delivery === "verified" ? "" : text);
+    showToast(ctx.name + " · " + text, result.delivery === "verified" ? "success" : "warn");
+  }
+
   function loadSavedPersona() {
     try {
       const v = localStorage.getItem("agent_mail_persona");
@@ -238,6 +337,9 @@
     if (!m) return {};
     return {
       id: m.id || "",
+      store_id: m.store_id || "internal",
+      pending: !!m.pending,
+      suggestion: m.suggestion || "",
       timestamp: m.created_at || m.timestamp || "",
       from_agent: m.from || m.from_agent || "",
       from_node: m.node || m.from_node || "",
@@ -520,10 +622,11 @@
     return true;
   }
 
-  function sanitizeHtml(dirtyHtml) {
+  function sanitizeHtml(dirtyHtml, external = false) {
     if (!ensureDomPurifyConfigured()) return null;
     return window.DOMPurify.sanitize(dirtyHtml, {
       FORBID_TAGS: [
+        ...(external ? ["img", "picture", "source", "video", "audio", "svg", "button"] : []),
         "script",
         "style",
         "iframe",
@@ -537,7 +640,8 @@
         "link",
         "base",
       ],
-      FORBID_ATTR: ["style"],
+      FORBID_ATTR: external ? ["style","id","name","src","srcset"] : ["style"],
+      ALLOW_DATA_ATTR: !external,
       ADD_ATTR: ["target"],
     });
   }
@@ -722,7 +826,7 @@
     return html.join("\n");
   }
 
-  function renderMarkdown(rawText) {
+  function renderMarkdown(rawText, external = false) {
     const src = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
     if (!src.trim()) {
       return `<p class="markdown-empty">No content.</p>`;
@@ -732,7 +836,7 @@
     if (md && ensureDomPurifyConfigured()) {
       try {
         const parsed = md.parse(src);
-        const clean = sanitizeHtml(parsed);
+        const clean = sanitizeHtml(parsed, external);
         if (typeof clean === "string") {
           return clean || `<p class="markdown-empty">No content.</p>`;
         }
@@ -952,6 +1056,13 @@
 
   function renderPersonaSelect() {
     const sel = $("persona-select");
+    sel.disabled = mail.id !== "internal" || !!$("am-bar") || !!window.webkit?.messageHandlers?.agentMailFloat;
+    if (mail.id !== "internal") {
+      const me = mail.id === "all" ? "human" : mail.context(mail.id).me;
+      sel.replaceChildren(new Option(me, me));
+      $("persona-dot").style.background = getAgentDotColor(me);
+      return;
+    }
     const discovered = state.peers.map((p) => p.agent_id).filter(Boolean);
     const opts = dedupeList([...KNOWN_AGENTS, state.persona, ...discovered]);
     sel.innerHTML =
@@ -965,6 +1076,8 @@
   function setPersona(newPersona) {
     const clean = String(newPersona || "").trim();
     if (!clean) return;
+    if (mail.id !== "internal" || hasOpenModal() || mail.sending.size) return;
+    resetDetail();
     state.persona = clean;
     state.hasSavedPersona = true;
     savePersona(clean);
@@ -976,7 +1089,7 @@
   function updateReplyHint() {
     const el = $("reply-as-hint");
     if (el) {
-      el.innerHTML = `Replying as ${renderAgentBadge(state.persona, "agent-sm")}`;
+      el.innerHTML = `Replying as ${renderAgentBadge(replyContext?.me || state.persona, "agent-sm")}`;
     }
   }
 
@@ -984,7 +1097,11 @@
   // Overview & Navigation Badges
   // --------------------------------------------------------------------------
   async function loadOverview() {
-    const data = await apiRequest(`/api/overview${qs({ agent: state.persona })}`);
+    const ticket = ++overviewTicket;
+    await mail.refresh().catch(() => {});
+    const agent = mail.id === "internal" ? state.persona : "human";
+    const data = await apiRequest(`/api/overview${qs({ agent })}`);
+    if (ticket !== overviewTicket) return;
     state.overview = data;
     renderOverview();
   }
@@ -1024,7 +1141,7 @@
     }
 
     // Counts
-    const c = ov.counts || {};
+    const c = mail.counts(ov.counts || {});
     setBadge("count-attention", c.attention || 0, true);
     setBadge("count-unread", c.unread || 0, false);
     setBadge("count-total", c.total_messages || 0, false);
@@ -1088,6 +1205,7 @@
   }
 
   async function triggerSync() {
+    if (mail.id !== "internal") return syncMailbox(false);
     if (state.syncing) return;
     state.syncing = true;
     const btn = $("btn-sync-now");
@@ -1120,6 +1238,7 @@
   // Navigation & View Switching
   // --------------------------------------------------------------------------
   function navigate(target) {
+    if (mail.id !== "internal" && !target.startsWith("mail:")) return;
     closeMobileSidebar();
     if (target.startsWith("mail:")) {
       const view = target.slice(5);
@@ -1181,8 +1300,22 @@
     if (state.filters.type) params.type = state.filters.type;
     if (state.filters.q.trim()) params.q = state.filters.q.trim();
 
-    const data = await apiRequest(`/api/messages${qs(params)}`);
+    const ticket = ++listTicket, id = mail.id;
+    const tasks = params.type === "tasks";
+    if (tasks) delete params.type;
+    const data = id === "internal" ? await apiRequest(`/api/messages${qs(params)}`) :
+      await mail.request(id, "list", { view: params.view, q: params.q, type: params.type, unread: !!params.unread });
+    if (ticket !== listTicket || id !== mail.id) return;
     state.messages = (data.messages || []).map(normMessage);
+    if (tasks) {
+      const seen = new Set();
+      state.messages = state.messages.filter(m => {
+        const key = m.store_id + "/" + m.thread_id;
+        if (seen.has(key) || !["handoff", "status", "decision"].includes(m.msg_type)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
     renderMailList();
     updateFilterIndicators();
   }
@@ -1214,23 +1347,27 @@
         : `<div class="list-empty-state">
              <p>${
                state.mailView === "attention"
-                 ? `All clear! Nothing needs attention for <strong>${escapeHtml(state.persona)}</strong>.`
-                 : "No messages yet — compose your first message to agy, cc, or codex."
+                 ? `All clear! Nothing needs attention for <strong>${escapeHtml(mail.id === "internal" ? state.persona : mail.name(mail.id))}</strong>.`
+                 : mail.id === "internal" ? "No messages yet — compose your first message to agy, cc, or codex." : "这里还没有邮件"
              }</p>
              <button type="button" class="btn btn-primary btn-xs" id="btn-inline-compose">+ Compose Mail</button>
            </div>`;
       const clearBtn = $("btn-inline-clear-filters");
       if (clearBtn) clearBtn.addEventListener("click", clearMailFilters);
       const compBtn = $("btn-inline-compose");
+      if (compBtn && mail.id === "all") {
+        compBtn.disabled = true;
+        compBtn.textContent = "请先选择邮箱";
+      }
       if (compBtn) compBtn.addEventListener("click", () => openComposeModal());
       return;
     }
 
     container.innerHTML = state.messages
       .map((m) => {
-        const isSelected =
+        const isSelected = mail.source === m.store_id && (
           (state.selectedThreadId && m.thread_id === state.selectedThreadId) ||
-          (state.selectedMsgId && m.id === state.selectedMsgId);
+          (state.selectedMsgId && m.id === state.selectedMsgId));
         const priClass = m.priority === "urgent" ? "priority-urgent" : m.priority === "high" ? "priority-high" : "";
         const recips = [...m.to, ...m.cc.map((c) => `cc:${c}`)].join(", ") || "all";
         const replyBadge = m.reply_count > 1 ? `<span class="msg-reply-count" title="${m.reply_count} messages in thread">${m.reply_count}</span>` : "";
@@ -1239,6 +1376,7 @@
           <div class="msg-card ${m.is_read ? "" : "unread"} ${isSelected ? "selected" : ""} ${priClass}"
                role="option"
                aria-selected="${isSelected ? "true" : "false"}"
+               data-store-id="${escapeHtml(m.store_id)}"
                data-msg-id="${escapeHtml(m.id)}"
                data-thread-id="${escapeHtml(m.thread_id)}">
             ${m.is_read ? "" : `<span class="msg-card-unread-dot" title="Unread"></span>`}
@@ -1256,6 +1394,8 @@
             </div>
             <div class="msg-preview">${escapeHtml(m.body_preview || "")}</div>
             <div class="msg-tags">
+              ${mail.id === "all" ? `<span class="pill mb-source">${escapeHtml(mail.name(m.store_id))}</span>` : ""}
+              ${m.pending ? '<span class="pill pill-expects">待同步</span>' : ""}
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
               ${m.expects_reply && !m.is_acked ? `<span class="pill pill-expects">needs reply</span>` : ""}
@@ -1277,54 +1417,66 @@
   // --------------------------------------------------------------------------
   // Mail View: Thread Detail & Inline Reply
   // --------------------------------------------------------------------------
-  async function openThread(threadId, msgId, { markRead = true, scrollToBottom = false } = {}) {
+  async function fetchThread(ctx, tid, msgId, markRead) {
+    if (ctx.peers) {
+      const data = await mail.request(ctx.id, "thread", { thread_id: tid });
+      return data.messages.map(m => normMessage({ ...m, store_id: ctx.id }));
+    }
+    const query = qs({ agent: ctx.me, mark_read: markRead ? "true" : "false" });
+    try {
+      const data = await apiRequest(`/api/threads/${encodeURIComponent(tid)}${query}`);
+      return data.messages.map(normMessage);
+    } catch (err) {
+      if (!msgId || err.status !== 404) throw err;
+      const single = await apiRequest(`/api/messages/${encodeURIComponent(msgId)}${query}`);
+      return [normMessage(single.message)];
+    }
+  }
+
+  async function openThread(threadId, msgId, { markRead = true, scrollToBottom = false, source = mail.source } = {}) {
     const tid = threadId || msgId;
-    if (!tid) return;
-    const isSwitchingThread = state.selectedThreadId !== tid;
+    if (!tid || (mail.id !== "all" && source !== mail.id) || (mail.sending.size && replyContext)) return;
+    const ctx = mail.context(source, state.persona);
+    const switching = state.selectedThreadId !== tid || mail.source !== source;
+    if (switching) resetDetail();
+    const ticket = ++detailTicket;
+    mail.source = source;
     state.selectedThreadId = tid;
     state.selectedMsgId = msgId || tid;
-
     $("view-mail").classList.add("mobile-detail-open");
     renderMailList();
-
     try {
-      let messages = [];
-      try {
-        const data = await apiRequest(
-          `/api/threads/${encodeURIComponent(tid)}${qs({ agent: state.persona, mark_read: markRead ? "true" : "false" })}`
-        );
-        messages = (data.messages || []).map(normMessage);
-      } catch (err) {
-        if (msgId) {
-          const single = await apiRequest(
-            `/api/messages/${encodeURIComponent(msgId)}${qs({ agent: state.persona, mark_read: markRead ? "true" : "false" })}`
-          );
-          if (single && single.message) messages = [normMessage(single.message)];
-        } else {
-          throw err;
-        }
-      }
-
+      const messages = await fetchThread(ctx, tid, msgId, markRead && mail.id === "internal");
+      if (ticket !== detailTicket) return;
       state.threadMessages = messages;
-      if (isSwitchingThread) {
+      if (!replyContext && messages.length) {
+        const key = [ctx.id, ctx.me, tid].join("/");
+        const draft = mail.drafts.get(key);
+        const latest = messages[messages.length - 1];
+        const parent = draft?.parent || latest.id;
+        replyContext = Object.freeze({ ...ctx, key, parent, tid });
         populateReplyDefaultsFromThread(messages);
+        if (draft) {
+          state.reply = { type: draft.type, to: draft.to, cc: draft.cc };
+          $("reply-priority").value = draft.priority;
+          $("reply-expects").checked = draft.expects;
+        }
+        $("reply-body").value = draft?.body ?? latest.suggestion;
       }
-      renderThreadDetail({ scrollToBottom, preserveScroll: !isSwitchingThread });
-
-      if (markRead) {
-        // Refresh unread counts & message list subtly after marking read
+      renderThreadDetail({ scrollToBottom, preserveScroll: !switching });
+      if (markRead && mail.id === "internal") {
         loadOverview().catch(() => {});
         loadMessages().catch(() => {});
       }
     } catch (err) {
-      showToast(`Failed to load thread: ${err.message}`, "error");
+      if (ticket === detailTicket) showToast(`Failed to load thread: ${err.message}`, "error");
     }
   }
 
   function populateReplyDefaultsFromThread(messages) {
     if (!messages.length) return;
     const latest = messages[messages.length - 1];
-    const me = state.persona.toLowerCase();
+    const me = replyContext.me.toLowerCase();
 
     // Smartly choose To: latest sender (if not me), else latest recipients (excluding me)
     let to = [];
@@ -1356,7 +1508,7 @@
     const lt = latest.msg_type;
     if (lt === "review.request") state.reply.type = "review.result";
     else if (lt === "question" || lt === "blocker") state.reply.type = "decision";
-    else if (lt === "handoff") state.reply.type = "note";
+    else if (lt === "handoff") state.reply.type = replyContext.peers ? "status" : "note";
     else state.reply.type = "decision";
 
     renderReplyChips();
@@ -1385,7 +1537,25 @@
     $("thread-subject").textContent = first.subject || latest.subject || "(no subject)";
     $("thread-msg-count").textContent = msgs.length === 1 ? "1 message" : `${msgs.length} messages`;
 
+    const ctx = replyContext;
+    const external = !!ctx.peers;
+    const parent = msgs.find(m => m.id === ctx.parent);
+    const address = parent?.from_agent === ctx.me ? parent.to[0] : parent?.from_agent;
+    const canReply = parent && (!external || (ctx.peers.includes(address) &&
+      (parent.from_agent === ctx.me || parent.to.includes(ctx.me))));
+    $("reply-form").hidden = !canReply;
+    $("reply-form").classList.toggle("mb-external", external);
+    for (const b of $$("#reply-type-pills .type-preset"))
+      b.hidden = external && !externalKinds.has(b.dataset.type);
+    $("mb-reply-note").hidden = !external;
+    $("mb-reply-note").textContent = external ?
+      (parent?.suggestion ? "请审核 AI 草稿 · " : "") + ctx.me + " → " + address + " · 全仓可见" : "";
+    if (!mail.sending.has(ctx.key)) {
+      $("btn-reply-send").textContent = external ? "回复到 " + ctx.name : "Send Reply";
+      $("btn-reply-send").disabled = !canReply;
+    }
     const metaParts = [];
+    if (mail.id !== "internal") metaParts.push(`<span class="pill mb-source">${escapeHtml(mail.name(ctx.id))}</span>`);
     if (planId) {
       metaParts.push(
         `<button type="button" class="pill pill-plan-link" data-jump-plan="${escapeHtml(planId)}">Plan: ${escapeHtml(planId)} &rarr;</button>`
@@ -1421,7 +1591,7 @@
     const listEl = $("thread-messages");
     const prevScrollTop = listEl.scrollTop;
     listEl.innerHTML = msgs.map((m) => renderThreadMessageCard(m)).join("");
-    const mermaidPromise = renderMermaidDiagrams(listEl);
+    const mermaidPromise = external ? null : renderMermaidDiagrams(listEl);
 
     updateReplyHint();
     renderReplyChips();
@@ -1527,17 +1697,23 @@
           </div>
         </div>
         ${renderCodeCoordinates(m)}
-        <div class="thread-msg-body markdown-body">${renderMarkdown(m.body)}</div>
+        <div class="thread-msg-body markdown-body">${renderMarkdown(m.body, m.store_id !== "internal")}</div>
       </article>`;
   }
 
   async function updateMessagesState(msgIds, patch, feedbackText) {
     if (!msgIds || !msgIds.length) return;
     try {
-      await apiRequest("/api/messages/state", {
+      const ctx = replyContext;
+      if (!ctx || msgIds.some(id => !state.threadMessages.some(m => m.id === id))) return;
+      if (ctx.peers) {
+        const flag = patch.archive ? "archive" : patch.ack ? "ack" : "read";
+        for (const id of msgIds) await mail.request(ctx.id, "mark", { id, flag });
+      } else await apiRequest("/api/messages/state", {
         method: "POST",
-        body: { agent: state.persona, msg_ids: msgIds, ...patch },
+        body: { agent: ctx.me, msg_ids: msgIds, ...patch },
       });
+      if (ctx !== replyContext) return;
       if (feedbackText) showToast(feedbackText, "success", 2200);
       await Promise.all([
         loadOverview(),
@@ -1593,7 +1769,38 @@
 
   async function handleReplySubmit(e) {
     e.preventDefault();
-    if (!state.threadMessages.length) return;
+    const ctx = replyContext;
+    if (!state.threadMessages.length || !ctx || mail.sending.size || $("reply-form").hidden) return;
+    if (ctx.peers) {
+      const parent = state.threadMessages.find(m => m.id === ctx.parent);
+      if (!parent || ctx.id !== mail.source || !$("reply-body").value.trim()) return;
+      const to = parent.from_agent === ctx.me ? parent.to[0] : parent.from_agent;
+      const btn = $("btn-reply-send");
+      mail.sending.add(ctx.key);
+      btn.disabled = $("reply-body").disabled = true;
+      btn.textContent = "Sending…";
+      try {
+        const res = await mail.send(ctx, {
+          to, subject: parent.subject.replace(/^(Re: )?/i, "Re: "), reply_to: ctx.parent,
+          type: state.reply.type, body: $("reply-body").value, expects_reply: $("reply-expects").checked,
+        });
+        mail.save(ctx.key, null);
+        showDelivery(ctx, res);
+        if (ctx === replyContext) {
+          $("reply-body").value = "";
+          replyContext = null;
+          await openThread(ctx.tid, res.id, { markRead: false, scrollToBottom: true });
+        }
+        await Promise.allSettled([loadMessages(), loadOverview()]);
+      } catch (err) {
+        showToast("回复未确认，请先核对已发送 · " + err.message, "error");
+      } finally {
+        mail.sending.delete(ctx.key);
+        btn.disabled = $("reply-body").disabled = false;
+        if (replyContext) btn.textContent = replyContext.peers ? "回复到 " + replyContext.name : "Send Reply";
+      }
+      return;
+    }
 
     commitChipInput($("reply-to-input"), state.reply.to, renderReplyChips);
     commitChipInput($("reply-cc-input"), state.reply.cc, renderReplyChips);
@@ -1611,7 +1818,8 @@
     }
 
     const first = state.threadMessages[0];
-    const latest = state.threadMessages[state.threadMessages.length - 1];
+    const latest = state.threadMessages.find(m => m.id === ctx.parent);
+    if (!latest) return;
     const rawSubj = first.subject || latest.subject || "Thread";
     const subject = /^re:/i.test(rawSubj) ? rawSubj : `Re: ${rawSubj}`;
 
@@ -1623,7 +1831,7 @@
       await apiRequest("/api/messages", {
         method: "POST",
         body: {
-          from_agent: state.persona,
+          from_agent: ctx.me,
           to: state.reply.to,
           cc: state.reply.cc,
           subject,
@@ -1641,7 +1849,10 @@
           refs: [],
         },
       });
+      mail.save(ctx.key, null);
+      if (ctx !== replyContext) return;
       $("reply-body").value = "";
+      replyContext = null;
       showToast("Reply sent", "success", 2400);
       await Promise.all([
         openThread(state.selectedThreadId, state.selectedMsgId, { markRead: true, scrollToBottom: true }),
@@ -2045,6 +2256,7 @@
   }
 
   function jumpToPlan(planId) {
+    if (mail.id !== "internal") return;
     if (!planId) return;
     state.section = "plans";
     state.plansStatusFilter = "";
@@ -2308,9 +2520,26 @@
     el.hidden = false;
   }
 
-  function closeModal(id) {
+  function closeModal(id, sent = false) {
     const el = $(id);
     if (!el) return;
+    if (id === "modal-compose" && composeContext) {
+      const ctx = composeContext;
+      if ($("btn-compose-submit").disabled) return;
+      const subject = $("compose-subject").value, body = $("compose-body").value;
+      const fields = ["to-input", "cc", "plan", "type", "priority", "subject", "repo",
+                      "branch", "commit", "files", "refs", "body"];
+      const values = Object.fromEntries(fields.map(name => [name, $("compose-" + name).value]));
+      const draft = { subject, body, values, expects_reply: $("compose-expects-reply").checked,
+        to: ctx.peers ? [$("mb-recipient").value] : [...state.composeTo] };
+      const dirty = subject || body || (!ctx.peers && (state.composeTo.length ||
+        ["to-input", "cc", "repo", "branch", "commit", "files", "refs"].some(k => values[k])));
+      mail.save(ctx.key, !sent && dirty ? draft : null);
+      composeContext = null;
+      $("compose-body").value = $("compose-subject").value = "";
+      $("compose-to-input").value = $("compose-cc").value = "";
+      mail.picker.disabled = false;
+    }
     el.hidden = true;
   }
 
@@ -2320,8 +2549,28 @@
 
   // Compose Modal
   function openComposeModal(prefill = {}) {
+    if (mail.id === "all") return showToast("请先选择邮箱", "info");
+    if (hasOpenModal() || mail.sending.size) return;
+    const ctx = mail.context(mail.id, state.persona);
+    composeContext = Object.freeze({ ...ctx, key: [ctx.id, ctx.me, "new"].join("/") });
+    const external = !!ctx.peers;
+    mail.picker.disabled = true;
+    $("compose-form").classList.toggle("mb-external", external);
+    $("mb-compose-note").hidden = !external;
+    $("compose-quick-to").hidden = external;
+    $("btn-compose-submit").textContent = external ? "发送到 " + ctx.name : "Send Message";
+    for (const o of $("compose-type").options)
+      o.hidden = o.disabled = external && !externalKinds.has(o.value);
+    if (external) {
+      prefill = mail.drafts.get(composeContext.key) || {};
+      $("mb-recipient").replaceChildren(...ctx.peers.map(p => new Option(p, p)));
+      $("mb-recipient").value = prefill.to?.[0] || ctx.peers[0];
+      $("mb-compose-note").textContent = "外部 · " + ctx.repository + " · 全仓成员可见";
+    }
+    const saved = mail.drafts.get(composeContext.key);
+    if (saved) prefill = saved;
     state.composeTo = dedupeList(prefill.to || []);
-    $("compose-from-pill").outerHTML = `<span id="compose-from-pill" class="agent-badge ${getAgentStyle(state.persona).className}" ${getAgentStyle(state.persona).styleAttr}>from: ${escapeHtml(state.persona)}</span>`;
+    $("compose-from-pill").outerHTML = `<span id="compose-from-pill" class="agent-badge ${getAgentStyle(ctx.me).className}" ${getAgentStyle(ctx.me).styleAttr}>from: ${escapeHtml(ctx.me)}</span>`;
     $("compose-to-input").value = "";
     $("compose-cc").value = (prefill.cc || []).join(", ");
     $("compose-plan").value = prefill.plan_id || state.filters.plan_id || "";
@@ -2335,18 +2584,26 @@
     $("compose-files").value = "";
     $("compose-refs").value = "";
     $("compose-body").value = prefill.body || "";
+    if (saved) {
+      for (const [field, value] of Object.entries(saved.values)) $("compose-" + field).value = value;
+    }
+    $("mb-discard").hidden = !saved;
 
     setComposeEditorTab("write");
     renderComposeQuickRecipients();
     renderComposeToChips();
     openModal("modal-compose");
     setTimeout(() => {
-      if (state.composeTo.length) $("compose-subject").focus();
+      if (external || state.composeTo.length) $("compose-subject").focus();
       else $("compose-to-input").focus();
     }, 30);
   }
 
   function renderComposeQuickRecipients() {
+    if (composeContext?.peers) {
+      $("compose-quick-to").replaceChildren();
+      return;
+    }
     const peers = state.peers.map((p) => p.agent_id).filter(Boolean);
     const activePlanTargets = state.allPlans
       .filter((p) => p.status === "active")
@@ -2387,6 +2644,39 @@
 
   async function handleComposeSubmit(e) {
     e.preventDefault();
+    const ctx = composeContext;
+    if (!ctx || ctx.id !== mail.id || $("btn-compose-submit").disabled) return;
+    if (ctx.peers) {
+      const btn = $("btn-compose-submit");
+      const subject = $("compose-subject").value.trim(), body = $("compose-body").value;
+      if (!subject || !body.trim()) return showToast("请填写主题和正文", "warn");
+      mail.sending.add(ctx.key);
+      btn.disabled = true;
+      btn.textContent = "Sending…";
+      const fields = ["mb-recipient","compose-type","compose-subject","compose-body","compose-expects-reply"];
+      fields.forEach(id => $(id).disabled = true);
+      try {
+        const res = await mail.send(ctx, {
+          to: $("mb-recipient").value, subject, body, type: $("compose-type").value,
+          expects_reply: $("compose-expects-reply").checked,
+        });
+        $("compose-subject").value = $("compose-body").value = "";
+        btn.disabled = false;
+        closeModal("modal-compose", true);
+        showDelivery(ctx, res);
+        await Promise.allSettled([loadOverview(), loadMessages()]);
+        mail.sending.delete(ctx.key);
+        if (ctx.id === mail.id) openThread(res.thread_id, res.id, { markRead: false, source: ctx.id });
+      } catch (err) {
+        showToast("发送未确认，请先核对已发送 · " + err.message, "error");
+      } finally {
+        mail.sending.delete(ctx.key);
+        btn.disabled = false;
+        fields.forEach(id => $(id).disabled = false);
+        btn.textContent = "发送到 " + ctx.name;
+      }
+      return;
+    }
     commitChipInput($("compose-to-input"), state.composeTo, () => {
       renderComposeToChips();
       renderComposeQuickRecipients();
@@ -2430,11 +2720,12 @@
           refs: splitCsv($("compose-refs").value),
         },
       });
-      closeModal("modal-compose");
+      btn.disabled = false;
+      closeModal("modal-compose", true);
       showToast("Message sent", "success");
       const created = normMessage(res.message);
       await Promise.all([loadOverview(), loadMessages()]);
-      if (state.section === "mail" && created.thread_id) {
+      if (mail.id === ctx.id && state.section === "mail" && created.thread_id) {
         openThread(created.thread_id, created.id, { markRead: true });
       }
     } catch (err) {
@@ -2666,7 +2957,8 @@
   }
 
   async function refreshAll({ markRead = false } = {}) {
-    const tasks = [loadOverview(), loadAllPlansCatalog(), loadPeers()];
+    const tasks = [loadOverview()];
+    if (mail.id === "internal") tasks.push(loadAllPlansCatalog(), loadPeers());
     if (state.section === "mail") {
       tasks.push(loadMessages());
       if (state.selectedThreadId) {
@@ -2691,11 +2983,10 @@
         if (state.section === "mail") {
           await loadMessages();
           // Only refresh thread messages list silently if user isn't typing in reply box
-          if (state.selectedThreadId) {
-            const data = await apiRequest(
-              `/api/threads/${encodeURIComponent(state.selectedThreadId)}${qs({ agent: state.persona, mark_read: "false" })}`
-            );
-            const incoming = (data.messages || []).map(normMessage);
+          if (state.selectedThreadId && replyContext && !mail.sending.size) {
+            const ctx = replyContext, stamp = detailTicket;
+            const incoming = await fetchThread(ctx, ctx.tid, null, false);
+            if (stamp !== detailTicket || ctx !== replyContext) return;
             // Re-render thread messages only if message count or state changed
             const prevSig = state.threadMessages.map((m) => `${m.id}:${m.is_read}:${m.is_acked}:${m.is_archived}`).join("|");
             const nextSig = incoming.map((m) => `${m.id}:${m.is_read}:${m.is_acked}:${m.is_archived}`).join("|");
@@ -2839,6 +3130,7 @@
 
     // Mail toolbar & filters
     $("btn-refresh-mail").addEventListener("click", () => {
+      if (mail.id !== "internal" && mail.id !== "all") return syncMailbox(false);
       loadMessages();
       loadOverview();
     });
@@ -2883,7 +3175,7 @@
       }
       const card = e.target.closest(".msg-card");
       if (card) {
-        openThread(card.dataset.threadId, card.dataset.msgId, { markRead: true });
+        openThread(card.dataset.threadId, card.dataset.msgId, { markRead: true, source: card.dataset.storeId });
       }
     });
 
@@ -3020,7 +3312,7 @@
 
       // Click outside modal card closes modal
       if (e.target.classList.contains("modal-overlay")) {
-        e.target.hidden = true;
+        closeModal(e.target.id);
       }
     });
 
@@ -3126,6 +3418,10 @@
         $("compose-form").requestSubmit();
       }
     });
+    $("mb-discard").addEventListener("click", () => {
+      if (composeContext && !$("btn-compose-submit").disabled && confirm("确认丢弃当前邮箱的草稿？"))
+        closeModal("modal-compose", true);
+    });
     $("compose-form").addEventListener("submit", handleComposeSubmit);
 
     // New Plan Modal interactions
@@ -3168,7 +3464,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (hasOpenModal()) {
-          $$(".modal-overlay").forEach((m) => (m.hidden = true));
+          $$(".modal-overlay:not([hidden])").forEach(m => closeModal(m.id));
           return;
         }
         if (document.activeElement && document.activeElement !== document.body) {
@@ -3224,16 +3520,16 @@
 
   function stepMailSelection(delta) {
     let idx = state.selectedMsgId
-      ? state.messages.findIndex((m) => m.id === state.selectedMsgId)
+      ? state.messages.findIndex((m) => m.store_id === mail.source && m.id === state.selectedMsgId)
       : -1;
     if (idx < 0 && state.selectedThreadId) {
-      idx = state.messages.findIndex((m) => m.thread_id === state.selectedThreadId);
+      idx = state.messages.findIndex((m) => m.store_id === mail.source && m.thread_id === state.selectedThreadId);
     }
     const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(state.messages.length - 1, idx + delta));
     const target = state.messages[nextIdx];
     if (target) {
-      openThread(target.thread_id, target.id, { markRead: true });
-      const card = $(`mail-list`).querySelector(`[data-msg-id="${CSS.escape(target.id)}"]`);
+      openThread(target.thread_id, target.id, { markRead: true, source: target.store_id });
+      const card = $(`mail-list`).querySelector(`[data-store-id="${CSS.escape(target.store_id)}"][data-msg-id="${CSS.escape(target.id)}"]`);
       if (card) card.scrollIntoView({ block: "nearest" });
     }
   }
@@ -3242,6 +3538,11 @@
   // Bootstrap
   // --------------------------------------------------------------------------
   async function init() {
+    $("filter-type").add(new Option("任务", "tasks"));
+    window.addEventListener("online", () => syncMailbox(true));
+    window.addEventListener("am-bar-ready", () => {
+      if (mail.picker.isConnected) document.querySelector("#am-bar .am-role").after(mail.picker);
+    });
     renderPersonaSelect();
     wireEvents();
     updateNavHighlight();
@@ -3249,6 +3550,7 @@
     try {
       if (!state.hasSavedPersona) {
         const ov = await apiRequest("/api/overview");
+        await mail.refresh().catch(() => {});
         state.overview = ov;
         if (ov && ov.default_agent && ov.default_agent !== state.persona) {
           state.persona = ov.default_agent;

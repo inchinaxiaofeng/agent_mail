@@ -1,0 +1,282 @@
+"""Append-only Git transport. Never check out a peer tree or stage a home directory."""
+
+import hashlib
+import json
+import os
+import subprocess
+import urllib.error
+import urllib.request
+
+from .frontmatter import parse_frontmatter
+from .ids import sanitize_token
+from .mailboxes import ID, get, require
+from .models import MESSAGE_TYPES, Message
+from .store import ValidationError
+
+META = ".agent_mail.json"
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def private(box):
+    # Check both the pinned ID and name. SSH-only hosts also have to prove
+    # access to the exact, pinned mailbox history on the authenticated fetch.
+    token = os.environ.get("AMAIL_TOKEN_" + box["alias"].upper().replace("-", "_"))
+    for suffix in (
+        "repos/" + box["repository"],
+        "repositories/" + box["repository_id"],
+    ):
+        req = urllib.request.Request(
+            "https://api.github.com/" + suffix,
+            headers={"Cache-Control": "no-cache", "User-Agent": "agent-mail"},
+        )
+        if token:
+            req.add_unredirected_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                data = json.load(res)
+                require(
+                    token
+                    and data.get("visibility") == "private"
+                    and str(data["id"]) == box["repository_id"]
+                    and data["full_name"] == box["repository"]
+                    and data["default_branch"] == "main",
+                    "Repository not private or binding changed",
+                )
+        except urllib.error.HTTPError as e:
+            if token or e.code != 404:
+                raise ValidationError("GitHub visibility check failed") from None
+
+
+class Exchange:
+    def __init__(self, box, store):
+        self.box, self.store = box, store
+        self.url = "git@github.com:" + box["repository"] + ".git"
+        self.cache = store.tmp_dir / "objects.git"
+        self.queue = store.tmp_dir / "outbox.json"
+        self.anchor = store.tmp_dir / "verified.json"
+
+    def git(self, *args, data=None, binary=False):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k in ("HOME", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LANG")
+        }
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_TERMINAL_PROMPT="0",
+            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+            GIT_AUTHOR_NAME="Agent Mail",
+            GIT_COMMITTER_NAME="Agent Mail",
+            GIT_AUTHOR_EMAIL="mail@local",
+            GIT_COMMITTER_EMAIL="mail@local",
+        )
+        try:
+            proc = subprocess.run(
+                ["git", "-c", "core.hooksPath=" + os.devnull, *args],
+                input=data,
+                capture_output=True,
+                check=False,
+                cwd=self.cache,
+                env=env,
+                timeout=35,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValidationError(
+                "Git timed out. Sync the existing message again."
+            ) from None
+        require(
+            not proc.returncode,
+            "Git " + args[0] + " failed. Check access or sync again.",
+        )
+        return proc.stdout if binary else proc.stdout.decode().strip()
+
+    def head(self):
+        refs = self.git("ls-remote", self.url, "refs/heads/main")
+        if not refs:
+            require(not self.git("ls-remote", self.url), "Unexpected remote history")
+            return ""
+        self.git("fetch", "--no-tags", self.url, "refs/heads/main")
+        return self.git("rev-parse", "FETCH_HEAD")
+
+    def inspect(self, head):
+        files = {}
+        if not head:
+            return files
+        for row in self.git("ls-tree", "-rl", head).splitlines():
+            attrs, path = row.split("\t", 1)
+            mode, kind, sha, size = attrs.split()
+            require(
+                mode == "100644"
+                and kind == "blob"
+                and int(size) <= 262144
+                and (
+                    path == META
+                    or (
+                        path.startswith("messages/")
+                        and path.count("/") == 1
+                        and path.endswith(".md")
+                    )
+                ),
+                "Unsupported external file",
+            )
+            files[path] = sha
+        require(META in files, "Missing mailbox manifest")
+        meta = json.loads(self.git("cat-file", "blob", files[META]))
+        require(
+            meta.get("external") is True
+            and meta.get("store_id") == self.box["store_id"]
+            and meta.get("repository_id") == self.box["repository_id"],
+            "Wrong remote mailbox",
+        )
+        return files
+
+    def validate(self, path, raw):
+        meta, body = parse_frontmatter(raw.decode())
+        m = Message.from_dict(meta, body)
+        members = [self.box["me"], *self.box["peers"]]
+        require(
+            ID.fullmatch(m.id)
+            and ID.fullmatch(m.thread_id)
+            and m.type in MESSAGE_TYPES
+            and path
+            == f"messages/{m.id}_{sanitize_token(m.from_agent)}_{sanitize_token(m.type)}.md"
+            and m.from_agent in members
+            and len(m.to) == 1
+            and m.to[0] in members
+            and m.to[0] != m.from_agent
+            and not (
+                m.cc
+                or m.plan_id
+                or m.refs
+                or m.target_session
+                or m.touched_files
+                or m.branch
+                or m.commit
+            )
+            and (not m.reply_to or ID.fullmatch(m.reply_to)),
+            "Invalid external message",
+        )
+        return m
+
+    def commit(self, base, add):
+        self.git("read-tree", *([base] if base else ["--empty"]))
+        for path, raw in add.items():
+            sha = self.git("hash-object", "-w", "--stdin", data=raw)
+            self.git("update-index", "--add", "--cacheinfo", "100644", sha, path)
+        tree = self.git("write-tree")
+        new = self.git(
+            "commit-tree", tree, *(["-p", base] if base else []), "-m", "Agent Mail"
+        )
+        require(get(self.box["alias"]) == self.box, "Mailbox disabled")
+        private(self.box)
+        if base:
+            self.git("merge-base", "--is-ancestor", base, new)
+        # Compare-and-swap, including a missing ref on bootstrap. Never replace a concurrent tip.
+        self.git(
+            "push",
+            "--force-with-lease=refs/heads/main:" + base,
+            self.url,
+            new + ":refs/heads/main",
+        )
+        remote = self.head()
+        self.git("merge-base", "--is-ancestor", new, remote)
+        return remote
+
+    def run(self, pull_only=False, bootstrap=False):
+        private(self.box)
+        require(not self.cache.is_symlink(), "Invalid git cache")
+        self.cache.mkdir(mode=0o700, exist_ok=True)
+        if not (self.cache / "HEAD").exists():
+            self.git("init", "--bare")
+        head = self.head()
+        prev = json.loads(self.anchor.read_text()) if self.anchor.exists() else {}
+        if prev:
+            require(head, "Remote history lost")
+            self.git("merge-base", "--is-ancestor", prev["head"], head)
+        if not head:
+            require(
+                bootstrap and not pull_only,
+                "Empty repository. Owner must initialize first",
+            )
+            head = self.commit("", {META: self.store.meta_path.read_bytes()})
+        files = self.inspect(head)
+        for p, sha in prev.get("files", {}).items():
+            require(files.get(p) == sha, "Published data changed or removed")
+        pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
+        local, incoming, add, ids = {}, {}, {}, {}
+        for path in self.store.messages_dir.glob("*.md"):
+            require(not path.is_symlink() and path.is_file(), "Unsafe message path")
+            local["messages/" + path.name] = path.read_bytes()
+        for path, sha in files.items():
+            if path == META:
+                continue
+            if path in local:
+                require(
+                    hashlib.sha1(
+                        b"blob " + str(len(local[path])).encode() + b"\0" + local[path]
+                    ).hexdigest()
+                    == sha,
+                    "Local conflict",
+                )
+            else:
+                incoming[path] = self.git("cat-file", "blob", sha, binary=True)
+        for path, raw in {**local, **incoming}.items():
+            require(len(raw) <= 262144, "Oversize message")
+            m = self.validate(path, raw)
+            require(m.id not in ids, "Duplicate message ID")
+            ids[m.id] = m
+            if path not in files:
+                require(
+                    pending.get(m.id) == digest(raw) and m.from_agent == self.box["me"],
+                    "Unqueued or modified file",
+                )
+                add[path] = raw
+        require(set(pending) <= set(ids), "Missing outbox file")
+        for m in ids.values():
+            parent = ids.get(m.reply_to)
+            root = ids.get(m.thread_id)
+            require(root and not root.reply_to, "Invalid thread root")
+            require(
+                (not m.reply_to and m.thread_id == m.id)
+                or (
+                    parent
+                    and parent.id != m.id
+                    and parent.thread_id == m.thread_id
+                    and set([parent.from_agent, *parent.to])
+                    == set([m.from_agent, *m.to])
+                ),
+                "Invalid thread",
+            )
+        require(get(self.box["alias"]) == self.box, "Mailbox changed")
+        for path, raw in incoming.items():
+            self.store._atomic_write_text(self.store.home / path, raw.decode())
+        if add and not pull_only:
+            head = self.commit(head, add)
+            verified = self.inspect(head)
+            require(
+                all(verified.get(p) == sha for p, sha in files.items())
+                and all(
+                    verified.get(p) == self.git("hash-object", "--stdin", data=raw)
+                    for p, raw in add.items()
+                ),
+                "Unverified push",
+            )
+            files = verified
+        self.store._atomic_write_json(self.anchor, dict(head=head, files=files))
+        remaining = (
+            {p.split("/")[1][:26]: digest(raw) for p, raw in add.items()}
+            if pull_only
+            else {}
+        )
+        self.store._atomic_write_json(self.queue, remaining)
+        return dict(
+            mailbox=self.box["alias"],
+            head=head,
+            received=len(incoming),
+            published=0 if pull_only else len(add),
+            pending=len(remaining),
+        )

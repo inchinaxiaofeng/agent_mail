@@ -99,6 +99,7 @@ class GitHubApiClient(
             }
             val dto = json.decodeFromString<RepoResponseDto>(body)
             RepoConnectionInfo(
+                repositoryId = dto.id,
                 fullName = dto.fullName.ifBlank { settings.repoFullName },
                 defaultBranch = dto.defaultBranch.ifBlank { AppSettings.DEFAULT_BRANCH },
                 isPrivate = dto.isPrivate,
@@ -330,6 +331,7 @@ class GitHubApiClient(
 
     @Serializable
     private data class RepoResponseDto(
+        val id: Long = 0,
         @SerialName("full_name") val fullName: String = "",
         @SerialName("default_branch") val defaultBranch: String = "main",
         @SerialName("private") val isPrivate: Boolean = false,

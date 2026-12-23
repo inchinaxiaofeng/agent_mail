@@ -12,6 +12,7 @@
     '<button id="am-fold" title="折叠">'+icon('M6 15l6-6 6 6')+'</button>'+
     '<button id="am-hide" title="隐藏 (⌘W)">'+icon('M6 6l12 12M18 6L6 18',16)+'</button>';
   document.body.prepend(bar);
+  window.dispatchEvent(new Event('am-bar-ready'));
   bar.querySelectorAll('button').forEach(b=>b.setAttribute('aria-label',b.title));
   $('persona-select').disabled = true;
   const root = document.documentElement;
@@ -38,7 +39,7 @@
   $('btn-refresh-mail').title='刷新邮件';
   $('am-compose').onclick=()=>{post({action:'expand'}); $('btn-compose').click(); update();};
   window.amSetFolded=fold=>{root.classList.toggle('am-folded',fold); update();};
-  window.amHasDraft=()=>!!$('reply-body').value || !$('modal-compose').hidden ||
+  window.amHasDraft=()=>window.amBoxDraft || !!$('reply-body').value || !$('modal-compose').hidden ||
     ['compose-subject','compose-body','compose-to-input','compose-cc'].some(id=>!!$(id).value);
   $('am-fold').onclick=()=>post({action:'fold'});
   $('am-hide').onclick=()=>post({action:'hide'});
@@ -96,7 +97,7 @@
     const hint=$('reply-as-hint').firstChild;
     if(hint&&hint.nodeType===3&&hint.textContent.includes('Replying as'))hint.textContent='回复身份 ';
     const pill=$('compose-from-pill');
-    if(pill.textContent.startsWith('from:'))pill.textContent='human';
+    if(pill.textContent.startsWith('from:'))pill.textContent=pill.textContent.slice(5).trim();
   }
   let last='', queued=false;
   function update() {
@@ -116,7 +117,8 @@
     $('am-status').textContent=root.classList.contains('am-offline')?'离线':folded&&unread?unread+' 未读':'';
     $('am-fold').title=folded?'展开':'折叠';
     $('am-fold').setAttribute('aria-label',$('am-fold').title);
-    $('am-compose').disabled=modal;
+    $('am-compose').disabled=modal || $('btn-compose').disabled;
+    $('am-compose').title=$('btn-compose').disabled?'请先选择邮箱':'写信 (C)';
     const empty=list.querySelector('.list-empty-state');
     if(empty&&!empty.classList.contains('am-done')){
       empty.classList.add('am-done');
@@ -130,21 +132,23 @@
       if(filtered) $('btn-inline-clear-filters').textContent='清除筛选';
       else if($('btn-inline-compose')){
         const link=$('btn-inline-compose');
-        link.textContent=active==='attention'?'查看收件箱 →':'写一封信 →';
+        link.disabled=active!=='attention' && $('btn-compose').disabled;
+        link.textContent=link.disabled?'请先选择邮箱':active==='attention'?'查看收件箱 →':'写一封信 →';
         if(active==='attention')link.addEventListener('click',e=>{e.stopImmediatePropagation();$('am-inbox').click()},true);
       }
     }
     // Include the actual tile gaps and footer inset so a short list never clips its last row.
     const rows = Array.from(list.children).slice(0,4);
     const listHeight = rows.reduce((n,v)=>n+v.getBoundingClientRect().height+parseFloat(getComputedStyle(v).marginTop),0);
-    const headerHeight = bar.offsetHeight + nav.offsetHeight + toolbar.offsetHeight;
-    const h = folded?52:modal?690:detail?638:empty?288:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
+    const notice = $('mb-sync-note')?.offsetHeight || 0;
+    const headerHeight = bar.offsetHeight + nav.offsetHeight + toolbar.offsetHeight + notice;
+    const h = folded?52:modal?690:detail?638:empty?288+notice:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
     const key=h+':'+unread;
     if(last!==key){last=key;post({height:h});}
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }
   const obs=new MutationObserver(schedule);
-  for(const el of [list,$('count-unread'),$('count-attention'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])obs.observe(el,{childList:true,subtree:true,characterData:true});
+  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
   // The native panel only needs focus state, never input content.

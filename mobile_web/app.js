@@ -205,10 +205,10 @@
 
   const state = {
     bootstrapped: false,
-    appVersion: "0.2.0",
+    appVersion: "0.3.1",
     bundleSource: "builtin",
     bundleSha: "",
-    bundleVersion: "0.2.0",
+    bundleVersion: "0.3.1",
     ota: defaultOta(),
     otaBanner: null,
     settings: defaultSettings(),
@@ -245,6 +245,59 @@
     replyDrafts: Object.create(null),
     settingsDraft: null,
   };
+
+  const mail = mobileMailboxes(payload => bridge.call("mailboxes",payload), pickMailbox, showToast);
+
+  async function reloadMailbox() {
+    try {
+      if (await mail.list(state.mailFilter,state.mailSearch)) renderMailTab(true);
+    } catch (err) { showToast(err.message, "error"); }
+  }
+
+  async function syncMailbox(pullOnly) {
+    const id = mail.id;
+    if (id === "all") return reloadMailbox();
+    if (!mail.external || mail.status === "同步中…") return;
+    mail.status = "同步中…";
+    renderMailTab(true);
+    try {
+      const r = await mail.request(id, "sync", {pull_only:pullOnly});
+      if (id !== mail.id) return;
+      mail.status = r.pending ? "待发 " + r.pending + " 封 · 点同步重试" : "同步完成";
+      await mail.menu();
+      if (id === mail.id) await reloadMailbox();
+    } catch (err) {
+      if (id !== mail.id) return;
+      mail.status = "同步失败 · 点刷新重试";
+      renderMailTab(true);
+    }
+  }
+
+  function pickMailbox(id) {
+    if (state.activeSheet || state.isSendingReply || state.openThreadId) return mail.mount();
+    mail.select(id);
+    state.mailSearch = "";
+    state.mailPlanFilter = null;
+    if (state.mailFilter === "tasks") state.mailFilter = "all";
+    renderAll(false);
+    if (mail.scoped) reloadMailbox();
+    if (mail.external) syncMailbox(true);
+  }
+
+  async function openScopedThread(id, tid) {
+    if (id === "internal") {
+      mail.detailTicket++;
+      mail.source = id;
+      openThread(tid, null);
+      return;
+    }
+    try {
+      if (await mail.detail(id,tid)) {
+        state.openThreadId = tid;
+        renderAll(false);
+      }
+    } catch (err) { showToast(err.message, "error"); }
+  }
 
   // Raw code storage for Markdown copy buttons
   let codeBlockStore = [];
@@ -883,6 +936,7 @@
   }
 
   function getFilteredMessages() {
+    if (mail.scoped) return mail.rows;
     const msgs = getSortedMessages();
     const me = currentAgentId();
     const meLow = me.toLowerCase();
@@ -912,6 +966,7 @@
   }
 
   function getThreadMessages(threadId) {
+    if (mail.external) return mail.thread;
     const target = String(threadId || "").trim().toUpperCase();
     if (!target) return [];
     const msgs = (state.snapshot && state.snapshot.messages) || [];
@@ -1099,7 +1154,7 @@
     }
 
     const mailBadge = document.getElementById("navBadgeMail");
-    const attn = Number((state.snapshot && state.snapshot.attentionCount) || 0);
+    const attn = mail.scoped ? 0 : Number((state.snapshot && state.snapshot.attentionCount) || 0);
     if (mailBadge) {
       if (attn > 0) {
         mailBadge.textContent = attn > 99 ? "99+" : String(attn);
@@ -1128,6 +1183,7 @@
   // Tab 1: Mail Screen
   // --------------------------------------------------------------------------
   function renderMailSubtitle() {
+    if (mail.scoped) return mail.status || (mail.id === "all" ? "写新信请先选择邮箱" : mail.name(mail.id) + " · 全仓可见");
     if (!state.settings.isConfigured) return "Not connected";
     if (state.isSyncing) {
       return "Syncing " + state.settings.owner + "/" + state.settings.repo + "…";
@@ -1144,6 +1200,7 @@
   }
 
   function mailSyncDotClass() {
+    if (mail.scoped) return mail.status === "同步完成" ? "synced" : "";
     if (!state.settings.isConfigured) return "unconfigured";
     if (state.isSyncing) return "syncing";
     if (state.lastError) return "error";
@@ -1185,6 +1242,8 @@
         : "";
 
     let tagsHtml = msgTypePillHtml(msg.type);
+    if (mail.id === "all") tagsHtml += '<span class="meta-pill">' + escapeHtml(mail.name(msg.store_id)) + '</span>';
+    if (msg.pending) tagsHtml += '<span class="meta-pill">待同步</span>';
     if (priority === "urgent" || priority === "high") {
       tagsHtml +=
         '<span class="meta-pill priority-' +
@@ -1218,7 +1277,7 @@
     return (
       '<button type="button" class="' +
       cardClass +
-      '" data-open-thread="' +
+      '" data-source="' + escapeHtml(msg.store_id || "internal") + '" data-open-thread="' +
       escapeHtml(tid) +
       '">' +
       '<span class="mail-card-priority-bar" aria-hidden="true"></span>' +
@@ -1250,7 +1309,7 @@
   function renderMailListInnerHtml() {
     let html = "";
 
-    if (!state.settings.isConfigured) {
+    if (!mail.scoped && !state.settings.isConfigured) {
       html +=
         '<div class="welcome-card">' +
         '<h2 class="welcome-title">Connect your Agent Mail repo</h2>' +
@@ -1259,7 +1318,7 @@
         "</div>";
     }
 
-    if (state.lastError) {
+    if (!mail.scoped && state.lastError) {
       html +=
         '<div class="error-inline">' +
         "<span>" +
@@ -1279,7 +1338,7 @@
           : state.mailSearch
           ? "No matching messages"
           : "No messages yet";
-      const emptyDesc =
+      const emptyDesc = mail.scoped ? "可切换筛选条件，或点刷新核对邮件。" :
         state.mailFilter === "attention"
           ? "No blockers, questions, or review requests need your attention right now."
           : state.mailSearch
@@ -1320,6 +1379,12 @@
       { id: "sent", label: "Sent", count: 0 },
       { id: "archived", label: "Archived", count: 0 },
     ];
+    if (mail.scoped) {
+      chips[0].count = 0;
+      chips[1].count = mail.boxes.filter(b => b.store_id === mail.id || mail.id === "all")
+        .reduce((n,b)=>n+b.unread,mail.id === "all" ? unreadCount : 0);
+      chips.push({id:"tasks", label:"任务", count:0});
+    }
     return chips
       .map((c) => {
         const active = state.mailFilter === c.id ? " active" : "";
@@ -1358,7 +1423,7 @@
       if (sub) sub.textContent = renderMailSubtitle();
       if (dot) dot.className = "sync-dot " + mailSyncDotClass();
       if (syncBtn) {
-        syncBtn.disabled = state.isSyncing || !state.settings.isConfigured;
+        syncBtn.disabled = !mail.scoped && (state.isSyncing || !state.settings.isConfigured);
         syncBtn.innerHTML =
           '<span class="' + (state.isSyncing ? "spin" : "") + '">' + ICONS.refresh + "</span>";
       }
@@ -1379,6 +1444,7 @@
         }
       }
       if (list) list.innerHTML = renderMailListInnerHtml();
+      mail.mount();
       return;
     }
 
@@ -1397,7 +1463,7 @@
       "</div>" +
       "</div>" +
       '<button type="button" id="mailSyncBtn" class="icon-btn" data-sync-now aria-label="Sync now"' +
-      (state.isSyncing || !state.settings.isConfigured ? " disabled" : "") +
+      (!mail.scoped && (state.isSyncing || !state.settings.isConfigured) ? " disabled" : "") +
       ">" +
       '<span class="' +
       (state.isSyncing ? "spin" : "") +
@@ -1444,6 +1510,7 @@
       ICONS.plus +
       "</button>" +
       "</div>";
+    mail.mount();
   }
 
   // --------------------------------------------------------------------------
@@ -1822,7 +1889,7 @@
       '<div class="top-bar-subtitle">App v' +
       escapeHtml(state.appVersion) +
       " · UI " +
-      escapeHtml(state.bundleVersion || "0.2.0") +
+      escapeHtml(state.bundleVersion || "0.3.1") +
       " (" +
       (isOta ? "OTA" : "Built-in") +
       ")</div>" +
@@ -1841,7 +1908,7 @@
       "</div>" +
       '<div class="settings-kv-grid">' +
       '<div class="kv-item"><span class="kv-label">Bundle Version</span><span class="kv-value">' +
-      escapeHtml(state.bundleVersion || "0.2.0") +
+      escapeHtml(state.bundleVersion || "0.3.1") +
       "</span></div>" +
       '<div class="kv-item"><span class="kv-label">Bundle SHA</span><span class="kv-value mono">' +
       escapeHtml(state.bundleSha ? shortSha(state.bundleSha) : "built-in") +
@@ -2072,9 +2139,10 @@
   // Full-Screen Detail Overlays: Thread Detail & Plan Detail
   // --------------------------------------------------------------------------
   function getReplyDraft(threadId, msgs) {
+    threadId = mail.source + "/" + threadId;
     if (!state.replyDrafts[threadId]) {
       const latest = msgs[msgs.length - 1] || {};
-      const me = currentAgentId().toLowerCase();
+      const me = mail.external ? mail.box.me : currentAgentId().toLowerCase();
       let defaultType = "note";
       const lt = String(latest.type || "").toLowerCase();
       if (lt === "question" || lt === "blocker") defaultType = "decision";
@@ -2097,7 +2165,8 @@
 
       state.replyDrafts[threadId] = {
         body: "",
-        msgType: defaultType,
+        msgType: mail.external && !mail.kinds.includes(defaultType) ? "note" : defaultType,
+        parent: latest.id,
         expectsReply: false,
         toText: uniqueList(targets).join(", "),
         editingTo: false,
@@ -2357,7 +2426,7 @@
       // Sticky Quick Reply Dock
       '<div id="quickReplyDock" class="reply-dock">' +
       '<div class="reply-type-strip">' +
-      QUICK_REPLY_TYPES.map(
+      (mail.external ? mail.kinds : QUICK_REPLY_TYPES).map(
         (t) =>
           '<button type="button" class="reply-type-chip' +
           (draft.msgType === t ? " active" : "") +
@@ -2397,6 +2466,14 @@
       "</div>" +
       "</div>";
 
+    if (mail.external) {
+      const dock = document.getElementById("quickReplyDock");
+      dock.hidden = !latest.to?.includes(mail.box.me) || !mail.box.peers.includes(latest.from);
+      if (dock.hidden) dock.style.display = "none";
+      const to = dock.querySelector("[data-toggle-reply-to]");
+      to.disabled = true;
+      to.textContent = mail.name(mail.source) + " · " + mail.box.me + " → " + draft.toText + " · 全仓可见";
+    }
     // Auto-scroll to latest message on initial open
     const listEl = document.getElementById("threadMessagesList");
     if (listEl) {
@@ -2585,9 +2662,11 @@
   // Bottom Sheets: Compose, New Plan, Post Plan Update
   // --------------------------------------------------------------------------
   function openComposeSheet(prefill) {
-    const opts = prefill || {};
+    if (mail.id === "all") return showToast("请先选择邮箱");
+    const opts = mail.external ? mail.drafts.get(mail.id) || {to:mail.box.peers[0]} : prefill || {};
     state.activeSheet = {
       type: "compose",
+      box: mail.external ? mail.box : null,
       to: opts.to || "",
       cc: opts.cc || "",
       msgType: opts.msgType || "note",
@@ -2630,6 +2709,10 @@
   }
 
   function closeSheet() {
+    const s = state.activeSheet;
+    if (s?.submitting && s.box) return;
+    if (s?.box && (s.body || s.subject)) mail.drafts.set(s.box.store_id, s);
+    else if (s?.box) mail.drafts.delete(s.box.store_id);
     state.activeSheet = null;
     renderSheet();
   }
@@ -2652,7 +2735,7 @@
     const s = state.activeSheet;
     if (s.type === "compose") {
       const selectedTo = parseCsvList(s.to).map((x) => x.toLowerCase());
-      const recipientChips = getAllRecipientChips();
+      const recipientChips = s.box ? s.box.peers : getAllRecipientChips();
       const plans = (state.snapshot && state.snapshot.plans) || [];
 
       container.innerHTML =
@@ -2697,7 +2780,7 @@
         '<div class="field-group">' +
         '<label class="field-label" for="cmpType">Type</label>' +
         '<select id="cmpType" class="select-input" data-sheet-field="msgType">' +
-        MESSAGE_TYPES.map(
+        (s.box ? mail.kinds : MESSAGE_TYPES).map(
           (t) =>
             '<option value="' +
             t +
@@ -2771,7 +2854,7 @@
         '<button type="button" class="btn btn-primary" data-submit-compose style="flex:1;"' +
         (s.submitting ? " disabled" : "") +
         ">" +
-        (s.submitting ? "Sending…" : ICONS.send + " Send Message") +
+        (s.submitting ? "Sending…" : s.box ? "以 "+escapeHtml(s.box.me)+" 发送到 "+escapeHtml(mail.name(s.box.store_id))+" · 全仓可见" : ICONS.send + " Send Message") +
         "</button>" +
         "</div>";
       return;
@@ -2952,6 +3035,7 @@
   // Navigation & Back Handling
   // --------------------------------------------------------------------------
   function switchTab(tabName) {
+    if (mail.scoped && tabName !== "mail") return showToast("请先切换至内部邮箱");
     if (tabName === "settings" && state.activeTab !== "settings") {
       state.settingsDraft = null;
       state.connTestResult = null;
@@ -2964,7 +3048,7 @@
   }
 
   function openThread(threadId, fromPlanId) {
-    if (!threadId) return;
+    if (!threadId || mail.external) return;
     closeConfirm();
     closeSheet();
     state.threadOpenedFromPlanId = fromPlanId || null;
@@ -2974,7 +3058,7 @@
     // Mark unread messages in this thread as read
     const msgs = getThreadMessages(state.openThreadId);
     const unreadIds = msgs.filter((m) => !m.isRead).map((m) => m.id);
-    if (unreadIds.length > 0 && bridge.isNativeAvailable()) {
+    if (!mail.scoped && unreadIds.length > 0 && bridge.isNativeAvailable()) {
       bridge
         .call("markMessages", {
           msgIds: unreadIds,
@@ -2994,6 +3078,7 @@
   }
 
   function closeThreadDetail() {
+    mail.source = mail.id; mail.detailTicket++;
     const returnPlanId = state.threadOpenedFromPlanId;
     state.openThreadId = null;
     state.threadOpenedFromPlanId = null;
@@ -3019,6 +3104,7 @@
   }
 
   function handleHardwareBack() {
+    if (mail.dialog.open) { mail.dialog.close(); return "handled"; }
     if (state.confirmDialog) {
       closeConfirm();
       return "handled";
@@ -3035,6 +3121,7 @@
       closePlanDetail();
       return "handled";
     }
+    if (mail.scoped) { pickMailbox("internal"); return "handled"; }
     return "exit";
   }
 
@@ -3050,7 +3137,7 @@
     if (snapshot.treeSha) {
       state.settings.lastTreeSha = snapshot.treeSha;
     }
-    if (!state.mailFilterManuallyPicked) {
+    if (!mail.scoped && !state.mailFilterManuallyPicked) {
       state.mailFilter =
         Number(state.snapshot.attentionCount || 0) > 0 ? "attention" : "inbox";
     }
@@ -3118,6 +3205,7 @@
   // Bridge Actions
   // --------------------------------------------------------------------------
   async function runSync(force) {
+    if (mail.scoped) return syncMailbox(false);
     if (state.isSyncing) return;
     if (!state.settings.isConfigured) {
       showToast("Configure your GitHub repo in Settings first", "error");
@@ -3152,6 +3240,13 @@
   async function markThreadOrMessage(msgIds, opts) {
     if (!msgIds || msgIds.length === 0) return;
     try {
+      if (mail.external) {
+        const id=mail.source, tid=state.openThreadId;
+        for (const mid of msgIds) await mail.request(id, "mark", { id:mid, flag:opts.archive?"archive":opts.ack?"ack":"read" });
+        if (mail.source===id && tid===state.openThreadId) await openScopedThread(id,tid);
+        if (mail.scoped) await reloadMailbox();
+        return;
+      }
       const res = await bridge.call("markMessages", {
         msgIds: msgIds,
         read: opts.read !== false,
@@ -3196,6 +3291,15 @@
     }
 
     try {
+      if (mail.external) {
+        const id=mail.source, tid=state.openThreadId;
+        await mail.send(mail.box,draft.toText,subject,body,draft.msgType,draft.expectsReply,draft.parent);
+        delete state.replyDrafts[id+"/"+tid];
+        state.isSendingReply = false;
+        if (mail.source===id && tid===state.openThreadId) await openScopedThread(id,tid);
+        if (mail.scoped) await reloadMailbox();
+        return;
+      }
       const res = await bridge.call("sendMessage", {
         to: toList,
         cc: [],
@@ -3249,6 +3353,14 @@
     renderSheet();
 
     try {
+      if (s.box) {
+        await mail.send(s.box,s.to,subject,body,s.msgType,s.expectsReply,null);
+        s.submitting=false;
+        s.body=s.subject="";
+        closeSheet();
+        await reloadMailbox();
+        return;
+      }
       const res = await bridge.call("sendMessage", {
         to: toList,
         cc: ccList,
@@ -3754,6 +3866,7 @@
       if (filterBtn) {
         state.mailFilter = filterBtn.getAttribute("data-mail-filter") || "inbox";
         state.mailFilterManuallyPicked = true;
+        if (mail.scoped) return reloadMailbox();
         renderMailTab(true);
         return;
       }
@@ -3763,6 +3876,7 @@
         state.mailSearch = "";
         const inp = document.getElementById("mailSearchInput");
         if (inp) inp.value = "";
+        if (mail.scoped) return reloadMailbox();
         renderMailTab(true);
         return;
       }
@@ -3783,7 +3897,7 @@
       // Open thread from Mail list
       const threadBtn = target.closest("[data-open-thread]");
       if (threadBtn) {
-        openThread(threadBtn.getAttribute("data-open-thread"), null);
+        openScopedThread(threadBtn.dataset.source, threadBtn.dataset.openThread);
         return;
       }
 
@@ -4020,6 +4134,7 @@
       const cmpToChip = target.closest("[data-toggle-compose-to]");
       if (cmpToChip && state.activeSheet && state.activeSheet.type === "compose") {
         const val = cmpToChip.getAttribute("data-toggle-compose-to");
+        if (state.activeSheet.box) { state.activeSheet.to = val; renderSheet(); return; }
         const list = parseCsvList(state.activeSheet.to);
         const idx = list.findIndex((x) => x.toLowerCase() === val.toLowerCase());
         if (idx >= 0) list.splice(idx, 1);
@@ -4089,6 +4204,7 @@
       // Mail live search
       if (target.id === "mailSearchInput") {
         state.mailSearch = target.value;
+        if (mail.scoped) return reloadMailbox();
         renderMailTab(true);
         return;
       }
@@ -4162,6 +4278,7 @@
     // Signal native shell IMMEDIATELY that JS booted & rendered initial UI
     // so the 5-second crash-rollback watchdog confirms this OTA bundle is healthy.
     bridge.markBundleReady();
+    if (bridge.isNativeAvailable()) mail.menu().catch(()=>{});
 
     if (bridge.isNativeAvailable()) {
       bridge
