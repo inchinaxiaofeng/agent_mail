@@ -137,6 +137,48 @@ class Live(unittest.TestCase):
         ):
             live._model("model", [])
 
+    def test_daemon_retry_is_per_mailbox_and_bounded(self):
+        retry = team_client._SyncBackoff()
+        with patch.object(time, "monotonic", return_value=100) as clock:
+            self.assertEqual(retry.failed("work"), 180)
+            clock.return_value += 35
+            self.assertEqual(retry.remaining("work"), 145)
+            self.assertFalse(retry.remaining("other"))
+            clock.return_value += 145
+            self.assertFalse(retry.remaining("work"))
+            for delay in (360, 720, 1440, 1800, 1800):
+                self.assertEqual(retry.failed("work"), delay)
+                clock.return_value += delay
+            retry.recovered("work")
+            self.assertEqual(retry.failed("work"), 180)
+
+    def test_unsigned_reply_never_enters_verified_inbox_or_blocks_signed_mail(self):
+        from agent_mail.frontmatter import dump_frontmatter
+
+        mid = self.ask("first")
+        original, _ = self.store._resolve_message(mid)
+        unsigned = original.to_frontmatter()
+        bad_id = "01AAAAAAAAAAAAAAAAAAAAAAAA"
+        unsigned.update(id=bad_id, type="review.result", reply_to=mid, refs=[])
+        name = "messages/" + bad_id + "_human-alice_review-result.md"
+        ex = Exchange(self.box, self.store)
+        head = ex.head()
+        before = (self.store.home / ".gitignore").read_bytes()
+        ex.commit(head, {name: dump_frontmatter(unsigned, "unsigned").encode(), ".gitignore": b"tmp/\n"})
+        result = mb.sync(self.box, pull_only=True)
+        self.assertEqual(result["unsigned"], 1)
+        self.assertEqual(result["received"], 0)
+        self.assertFalse((self.store.home / name).exists())
+        self.assertEqual((self.store.home / ".gitignore").read_bytes(), before)
+        self.assertFalse(self.store.read_message(mid, agent_id=ME)["is_replied"])
+        newer = self.ask("still works")
+        verified = json.loads(ex.anchor.read_text())
+        self.assertNotIn(name, verified["files"])
+        self.assertIn(name, verified["unsigned"])
+        self.assertTrue(any(newer in path for path in verified["files"]))
+        self.assertIn(name, ex.inspect(ex.head()))
+        self.assertEqual(mb.sync(self.box, pull_only=True)["unsigned"], 1)
+
     def test_adaptive(self):
         tmp = self.store.tmp_dir
         (tmp / "last-sync.json").touch()
