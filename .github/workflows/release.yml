@@ -3,12 +3,14 @@ name: Publish Agent Mail
 on:
   push:
     tags: ["v*"]
+    # One-time retry for an existing tag after a workflow-only repair on main.
+    branches: ["publish/v*"]
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: stable-release
   cancel-in-progress: false
 
 jobs:
@@ -25,29 +27,48 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check the stable branch and fetch the signed APK
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Check the stable tag and select its exact source
         shell: bash
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="${GITHUB_REF_NAME#publish/}"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor HEAD origin/main
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$tag^{commit}")"
+          git merge-base --is-ancestor "refs/tags/$tag^{commit}" HEAD
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$tag^{commit}")"
+          fi
+          cp scripts/verify-android.sh "$RUNNER_TEMP/verify-android.sh"
+          git checkout --detach "refs/tags/$tag"
           test "v$(python -c 'import agent_mail; print(agent_mail.__version__)')" = "$tag"
           test -s "releases/$tag.md"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Check the release file, certificate, package and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
           mkdir -p dist
           git show "refs/remotes/origin/dist/$tag:agent-mail-$tag.apk" > "dist/agent-mail-$tag.apk"
           (cd dist && sha256sum -c "../releases/$tag.sha256")
-          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          test -x "$tools"
-          bash scripts/verify-android.sh "$tools" "dist/agent-mail-$tag.apk" "${tag#v}"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          bash "$RUNNER_TEMP/verify-android.sh" "$tools/apksigner" "dist/agent-mail-$tag.apk" "${tag#v}"
 
       - name: Build and verify the Python distribution
         shell: bash
         run: |
           set -euo pipefail
           python -m pip wheel --no-deps --wheel-dir dist .
-          test -s "dist/agent_mail-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+          test -s "dist/agent_mail-${RELEASE_TAG#v}-py3-none-any.whl"
           python -m pip install --no-deps dist/*.whl
           (cd dist && amail --version && sha256sum *.apk *.whl > SHA256SUMS)
 
@@ -57,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           gh release create "$tag" --verify-tag --title "Agent Mail $tag" \
             --notes-file "releases/$tag.md" dist/*.apk dist/*.whl dist/SHA256SUMS
           gh release view "$tag" --json url,isDraft,isPrerelease,assets
