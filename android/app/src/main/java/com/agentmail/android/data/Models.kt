@@ -470,7 +470,7 @@ data class AppSettings(
         const val DEFAULT_SYNC_INTERVAL_MINUTES = 15
         const val DEFAULT_OTA_OWNER = "inchinaxiaofeng"
         const val DEFAULT_OTA_REPO = "agent_mail"
-        const val DEFAULT_OTA_BRANCH = "main"
+        val DEFAULT_OTA_BRANCH = if (com.agentmail.android.BuildConfig.DEBUG) "dev" else "main"
         const val DEFAULT_OTA_PATH_PREFIX = "mobile_web"
     }
 }
