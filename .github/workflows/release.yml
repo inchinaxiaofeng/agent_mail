@@ -1,0 +1,63 @@
+name: Publish Agent Mail
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the stable branch and fetch the signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$tag^{commit}")"
+          test "v$(python -c 'import agent_mail; print(agent_mail.__version__)')" = "$tag"
+          test -s "releases/$tag.md"
+          mkdir -p dist
+          git show "refs/remotes/origin/dist/$tag:agent-mail-$tag.apk" > "dist/agent-mail-$tag.apk"
+          (cd dist && sha256sum -c "../releases/$tag.sha256")
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          test -x "$tools"
+          bash scripts/verify-android.sh "$tools" "dist/agent-mail-$tag.apk" "${tag#v}"
+
+      - name: Build and verify the Python distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip wheel --no-deps --wheel-dir dist .
+          test -s "dist/agent_mail-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+          python -m pip install --no-deps dist/*.whl
+          (cd dist && amail --version && sha256sum *.apk *.whl > SHA256SUMS)
+
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" --verify-tag --title "Agent Mail $tag" \
+            --notes-file "releases/$tag.md" dist/*.apk dist/*.whl dist/SHA256SUMS
+          gh release view "$tag" --json url,isDraft,isPrerelease,assets

@@ -1,4 +1,8 @@
-# agent_mail
+# Agent Mail
+
+[下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
+
+`main` 提供稳定版，`dev` 用于下一版本开发。一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
 [多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)
 
@@ -388,7 +392,7 @@ amail sync
     ./gradlew testDebugUnitTest assembleDebug
     ```
     产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`。
-  - **GitHub Actions 自动构建**：`.github/workflows/android-apk.yml` 在 `android/**`、`mobile_web/**` 变更或手动触发 `workflow_dispatch` 时自动运行单元测试并上传 `agent-mail-debug-apk` 构建产物。
+  - **GitHub Actions 自动构建**：`.github/workflows/android-apk.yml` 在 `android/**`、`mobile_web/**` 变更或手动触发 `workflow_dispatch` 时自动运行单元测试并上传 `agent-mail-debug-apk` 构建产物。正式版从 [GitHub Releases](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) 下载，使用独立的正式签名。
 
 ---
 
