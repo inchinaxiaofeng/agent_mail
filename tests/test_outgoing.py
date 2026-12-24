@@ -36,6 +36,12 @@ class OutgoingTest(unittest.TestCase):
     def sync(self):
         return sync_once(self.home, str(self.origin))
 
+    def test_cc_outbound(self):
+        key = self.send("cc")
+        self.assertEqual(self.sync(), 1)
+        self.assertIn(key, git(self.origin, "ls-tree", "-r", "--name-only", "main", "messages"))
+        self.assertEqual(self.sync(), 0)
+
     def test_both_agents_and_already_committed(self):
         a = self.send("agy")
         git(self.home, "add", "messages")

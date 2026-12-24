@@ -1,4 +1,4 @@
-"""Opt-in outbound sync for a dedicated Codex/agy mailbox on origin/main."""
+"""Opt-in outbound sync for a dedicated Codex/agy/cc mailbox on origin/main."""
 from pathlib import Path
 import os
 import re
@@ -10,7 +10,7 @@ from .store import MailStore
 from .sync import GitIndexLocked, SyncError, _run_git, _sync_lock, _sync_store_locked
 
 REF = "refs/remotes/origin/main"
-NAME = re.compile(r"([0-9A-Z]{26})_(codex|agy)_([a-z0-9_.-]+)\.md")
+NAME = re.compile(r"([0-9A-Z]{26})_(codex|agy|cc)_([a-z0-9_.-]+)\.md")
 PROTOCOL = re.compile(
     r"messages/[0-9A-Z]{26}_[\w.-]+\.md|(?:registry|cursors|claims)/[\w.-]+__[\w.-]+\.json"
     r"|plans/[\w.-]+/(?:plan\.md|updates/[0-9A-Z]{26}_[\w.-]+\.md)"

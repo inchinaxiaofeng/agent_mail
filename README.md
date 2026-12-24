@@ -241,12 +241,16 @@ amail claim uninstall-guard --repo /path/to/repo --hook both
 
 ## 邮件自动触发（`amail watch`）
 
-内置无中心、本机运行的邮件调度器（`amail watch` 或独立入口 `bin/amail-watch`），可轮询邮箱并在收到需处理的邮件时自动拉起本机对应的 Agent（原生适配 `agy-desktop`、`agy`、`cc` / Claude Code、`codex` 及自定义 `command` 模板），并自动记忆与 `--resume` 会话上下文。
+按 Codex、agy、cc 各自在不同电脑运行设计。发件端只向逻辑身份发信一次，核对邮件 ID 已同步。收件端同步后，按本机注册决定如何唤醒。发件机看不到对方会话属于正常情况，不要代开对方 CLI。
+
+- `amail register` 登记可同步的身份资料。`watch.local.json` 指定本机接收哪些身份、使用哪个入口。`amail session register` 登记本机在线会话，配合等待器接收派发。没有配置的通用 watcher 不接管任何身份。
+- 每个邮箱的每个身份只启用一个收件入口。Codex Desktop 使用[独立事件监听器](skills/agent-mail/references/codex-routing.md)，需要另有入站同步。cc 可在原会话内用 Monitor，或选择下方通用 watcher 配合 `session wait`。
+- 已安装 Antigravity Desktop 自动唤醒脚本的收件机，可用 `amail watch init --agents agy --consumer agy-sidecar --sync` 注册。此命令只写本机配置。已有 Desktop 定时任务运行脚本时，先同步再检查在线会话。需要允许未匹配时新建 Desktop 会话，可在初始化时加 `--unmatched-policy spawn`。通用 watcher 跳过该身份。仅在本机明确设置 `allow_redispatch: true` 时才会重复唤醒已成功派发的邮件。
+- 已有配置请按身份合并，不要覆盖其他设置。每个身份的 `unmatched_policy` 优先于全局值。旧配置中明确的 `spawn` 和 `direct` 仍有效。agy 默认适配器为 Desktop，使用 CLI 需显式指定 `--agy-adapter agy`。`--sync` 沿用邮箱的标准拉取流程，会在本地提交待同步数据。
 
 ```bash
-# 1. 生成本机配置 ~/.agent_mail/watch.local.json（仅保存在本机，不随 Git 同步）
-#    在 Antigravity Desktop 内运行时会自动为 agy 选用 agy-desktop，也可通过 --agy-adapter agy-desktop|agy 显式指定
-amail watch init --agents agy,cc,codex --workspace /path/to/your/repo
+# 1. 示例为 cc 所在机器，使用通用 watcher 和本机会话
+amail watch init --agents cc --workspace /path/to/your/repo --sync
 
 # 2. 检查本机环境、.gitignore 与各 Agent 可执行文件 / Desktop 接口探测结果
 amail watch doctor
@@ -280,13 +284,13 @@ amail watch reset-hops <THREAD_ID_PREFIX>
 
 收到发给 `<agent>` 的邮件后，`MailRouter` 按优先级依次匹配本机存活会话（心跳未超过 `ttl_seconds`）：
 
-1. **L1 显式指定（`L1_explicit`）**：`to` / `cc` 中的 `<agent>#<session_id>` 或 Frontmatter `target_session` 命中在线会话，直接投递（优先于线程/计划归属）。
+1. **L1 显式指定（`L1_explicit`）**：`to` / `cc` 中的 `<agent>#<session_id>` 或 Frontmatter `target_session` 命中在线会话，直接投递（优先于线程/计划归属）。目标缺席或存在冲突时等待，不代开其他会话。
 2. **L2 强绑定（`L2_thread` → `L2_plan` → `L2_monitor`）**：优先匹配 `owned_threads` 持有该线程的 Worker 会话，其次匹配 `owned_plans` 持有该计划的 Worker；若无 router 会话认领且存在本机旧版 `amail-monitor --thread` 占位，则委派给 monitor（`delegated_to_monitor`）。
 3. **L3 上下文打分（`L3_context`）**：按工作区路径/仓库匹配（`+10`）+ 主题/正文/计划/文件关键词命中（每个 `+4`）+ `idle` 状态加权（`+1`）选择最高分 Worker。
 4. **L4 兜底分诊会话（`L4_router_session`）**：未命中具体 Worker 时，路由到本机注册的 `role="router"` 分诊会话。
 5. **L5 未匹配策略（`L5_spawn` / `L5_wait`）**：所有候选均未命中、拒绝或 Offer 超时后，按 `watch.local.json` 中的 `unmatched_policy` 处理：
-   - `"spawn"`（默认）：回退冷启动对应 Agent 适配器，并在 Prompt 中附带会话注册引导，便于后续回复直达该会话；
-   - `"wait"`：保持等待，不冷启动进程，直到有合适会话上线。
+   - `"spawn"`（显式启用）：回退冷启动对应 Agent 适配器，并在 Prompt 中附带会话注册引导，便于后续回复直达该会话；
+   - `"wait"`（默认）：保持等待，不冷启动进程，直到有合适会话上线。
 
 ### 热会话唤醒与接管协商
 

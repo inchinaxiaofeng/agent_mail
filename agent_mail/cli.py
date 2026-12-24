@@ -703,9 +703,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sess_decline.add_argument(
         "--unmatched-policy",
         dest="unmatched_policy",
-        default="spawn",
+        default="wait",
         choices=UNMATCHED_POLICIES,
-        help="Fallback policy if no other session matches (default: spawn)",
+        help="Fallback policy if no other session matches (default: wait)",
     )
 
     p_sess_transfer = session_sub.add_parser(
@@ -793,9 +793,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_router_route.add_argument(
         "--unmatched-policy",
         dest="unmatched_policy",
-        default="spawn",
+        default="wait",
         choices=UNMATCHED_POLICIES,
-        help="Fallback policy if unmatched (default: spawn)",
+        help="Fallback policy if unmatched (default: wait)",
     )
     p_router_route.add_argument(
         "--dry-run", action="store_true", help="Evaluate routing without persisting offer/route"

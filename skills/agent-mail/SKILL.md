@@ -20,6 +20,23 @@ A notified project session should verify only the assigned message ID and
 respect the notification's scope. Skip the general startup loop for these
 tasks. Registration alone does not wake an existing conversation.
 
+## Receiver-owned delivery
+
+Assume Codex (`codex`), Antigravity (`agy`) and Claude Code (`cc`) run on
+three separate machines. Send one self-contained message to the logical
+identity and verify its ID reached the configured mail remote. Include
+portable repo/branch/commit references. Use an explicit session only when
+the recipient has supplied it. Never start a peer CLI, inspect a local
+peer process to infer remote availability, or send a duplicate request as
+a fallback. A local empty session list says nothing about the remote peer.
+Report remote sync, offer, acceptance and reply separately.
+
+`amail register` publishes a peer profile. Only the receiver chooses its
+local consumer and adapter. One consumer per identity per mailbox. Prefer
+a registered live session, then wait unless local policy explicitly allows
+a new conversation. Keep registrations and launch settings machine-local.
+See [receiver setup](references/session-router-and-monitor.md).
+
 ## External mailboxes
 
 Use `amail mailbox list` for local aliases and `amail --mailbox ALIAS`

@@ -38,7 +38,7 @@ WATCH_AGENT_ID = "agent-mail-watch"
 CONFIG_FILENAME = "watch.local.json"
 STATE_VERSION = 1
 
-DEFAULT_AGENTS: Tuple[str, ...] = ("agy", "cc", "codex")
+DEFAULT_AGENTS: Tuple[str, ...] = ()  # Only local registrations can consume mail.
 DEFAULT_TRIGGER_TYPES: Tuple[str, ...] = (
     "handoff",
     "review.request",
@@ -56,7 +56,8 @@ DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_STALE_GRACE_SECONDS = 60
 DEFAULT_MAX_CONCURRENT_AGENTS = 3
 DEFAULT_ROUTING_MODE = "router"
-DEFAULT_UNMATCHED_POLICY = "spawn"
+DEFAULT_UNMATCHED_POLICY = "wait"
+DESKTOP_AGENTAPI = Path.home() / ".gemini/antigravity/bin/agentapi"
 DEFAULT_OFFER_TTL_SECONDS = 60.0
 ROUTING_MODES: Tuple[str, ...] = ("router", "direct")
 
@@ -227,7 +228,7 @@ def _build_agy_desktop_preview(
     return preview
 
 
-def infer_adapter_for_agent(agent_id: str, agy_adapter: str = "agy") -> str:
+def infer_adapter_for_agent(agent_id: str, agy_adapter: str = "agy-desktop") -> str:
     lower = (agent_id or "").strip().lower()
     if lower in ("cc", "claude", "claude-code", "claude_code"):
         return "claude"
@@ -236,7 +237,7 @@ def infer_adapter_for_agent(agent_id: str, agy_adapter: str = "agy") -> str:
     if lower in ("agy-desktop", "antigravity-desktop"):
         return "agy-desktop"
     if lower in ("agy", "antigravity", "gemini"):
-        return agy_adapter if agy_adapter in ("agy", "agy-desktop") else "agy"
+        return agy_adapter if agy_adapter in ("agy", "agy-desktop") else "agy-desktop"
     return "command"
 
 
@@ -244,7 +245,7 @@ def _default_agent_entry(
     agent_id: str,
     workspace: str = "",
     adapter: Optional[str] = None,
-    agy_adapter: str = "agy",
+    agy_adapter: str = "agy-desktop",
 ) -> Dict[str, Any]:
     resolved_adapter = (
         str(adapter).strip()
@@ -296,10 +297,8 @@ def default_watch_config(
     offer_ttl_seconds: float = DEFAULT_OFFER_TTL_SECONDS,
 ) -> Dict[str, Any]:
     agent_list = _normalize_list(agents) if agents is not None else list(DEFAULT_AGENTS)
-    if not agent_list:
-        agent_list = list(DEFAULT_AGENTS)
     clean_workspace = (workspace or "").strip()
-    resolved_agy_adapter = agy_adapter if agy_adapter in ("agy", "agy-desktop") else "agy"
+    resolved_agy_adapter = agy_adapter if agy_adapter in ("agy", "agy-desktop") else "agy-desktop"
     agent_map: Dict[str, Dict[str, Any]] = {}
     for agent_id in agent_list:
         agent_map[agent_id] = _default_agent_entry(
@@ -440,6 +439,15 @@ def _merge_config_with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
                 else:
                     entry["title_prefix"] = str(entry["title_prefix"])
                 entry["project_id"] = str(entry.get("project_id") or "")
+            consumer = entry.get("consumer", "watch")
+            if consumer not in ("watch", "agy-sidecar"):
+                raise ValidationError(f"Unknown consumer {consumer!r}")
+            if consumer == "agy-sidecar" and (agent_id != "agy" or entry["adapter"] != "agy-desktop"):
+                raise ValidationError("agy-sidecar requires the agy identity and agy-desktop adapter")
+            if entry.get("unmatched_policy", "wait") not in UNMATCHED_POLICIES:
+                raise ValidationError("Expected unmatched_policy wait or spawn")
+            if not isinstance(entry["enabled"], bool):
+                raise ValidationError("Agent enabled must be a boolean")
             agents_out[str(agent_id)] = entry
         merged["agents"] = agents_out
 
@@ -628,6 +636,8 @@ def build_trigger_prompt(
     lines: List[str] = [
         f"You are agent `{agent_id}`, triggered automatically by `agent-mail-watch` to handle an incoming agent_mail message.",
         f"Mailbox store (`AGENT_MAIL_HOME`): `{store_home}`",
+        "Assume peers run on other machines. Send and sync once via Agent Mail. "
+        "Never launch a peer CLI or use a local peer session as a fallback.",
         "",
         "## Incoming Message",
         f"- id: `{msg_id}`",
@@ -969,6 +979,17 @@ def doctor_report(
         workspace = str(agent_cfg.get("workspace") or config.get("default_workspace") or "").strip()
         issues: List[str] = []
 
+        if agent_cfg.get("consumer") == "agy-sidecar":
+            available = _is_executable(DESKTOP_AGENTAPI)
+            if enabled:
+                enabled_count += 1
+                all_enabled_ready &= available
+            agents_report[agent_id] = {
+                "enabled": enabled, "adapter": adapter, "consumer": "agy-sidecar",
+                "binary": str(DESKTOP_AGENTAPI), "available": available,
+                "issues": [] if available else ["Desktop agentapi missing"],
+            }
+            continue
         if adapter == "agy-desktop":
             desktop_env = _resolve_agy_desktop_env(agent_cfg)
             ls_address = desktop_env["ls_address"]
@@ -1370,7 +1391,7 @@ class MailWatcher:
         result: List[Tuple[str, Dict[str, Any]]] = []
         agents_cfg = self.config.get("agents") or {}
         for agent_id, cfg in agents_cfg.items():
-            if not bool(cfg.get("enabled", True)):
+            if cfg.get("consumer", "watch") != "watch" or not cfg.get("enabled", True):
                 continue
             if self.agents_filter is not None and agent_id not in self.agents_filter:
                 continue
@@ -1550,7 +1571,7 @@ class MailWatcher:
 
         if bool(msg_summary.get("is_acked", False)):
             return False
-        if bool(msg_summary.get("is_archived", False)):
+        if msg_summary.get("is_replied") or bool(msg_summary.get("is_archived", False)):
             return False
 
         msg_id = str(msg_summary.get("id") or "")
@@ -2376,7 +2397,8 @@ class MailWatcher:
 
         offer_ttl = float(self.config.get("offer_ttl_seconds", DEFAULT_OFFER_TTL_SECONDS))
         unmatched_policy = str(
-            self.config.get("unmatched_policy") or DEFAULT_UNMATCHED_POLICY
+            candidate.agent_cfg.get("unmatched_policy") or self.config.get("unmatched_policy")
+            or DEFAULT_UNMATCHED_POLICY
         )
         decision = self.router.route_message(
             msg=msg,
@@ -2858,7 +2880,8 @@ def register_watch_subparsers(
         "--agents",
         action="append",
         default=None,
-        help="Agents to configure (comma-separated or repeatable, default: agy,cc,codex)",
+        required=True,
+        help="Local receiver identities only (comma-separated or repeatable)",
     )
     p_init.add_argument(
         "--workspace",
@@ -2885,12 +2908,15 @@ def register_watch_subparsers(
     p_init.add_argument(
         "--agy-adapter",
         choices=("agy-desktop", "agy"),
-        default=None,
-        help=(
-            "Adapter for agy agent ('agy-desktop' or 'agy'; default auto-selects "
-            "'agy-desktop' if ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are set, else 'agy')"
-        ),
+        default="agy-desktop",
+        help="Use Desktop by default. CLI requires explicit --agy-adapter agy.",
     )
+    p_init.add_argument("--sync", action="store_true",
+                        help="Pull the mailbox on this receiver before checking for mail")
+    p_init.add_argument("--unmatched-policy", choices=UNMATCHED_POLICIES,
+                        default=DEFAULT_UNMATCHED_POLICY, help="Wait for a session or explicitly allow cold start")
+    p_init.add_argument("--consumer", choices=("watch", "agy-sidecar"), default="watch",
+                        help="Use the generic watcher or an installed Antigravity Desktop sidecar")
     p_init.add_argument("--config", default=None, help="Explicit path to write watch config JSON")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing watch config")
 
@@ -2986,16 +3012,12 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
             raise ValidationError(
                 f"Watch config already exists at {cfg_path} (pass --force to overwrite)"
             )
-        agents = _normalize_list(args.agents) if args.agents else list(DEFAULT_AGENTS)
-        agy_adapter = getattr(args, "agy_adapter", None)
-        if not agy_adapter:
-            if (
-                os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-                and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-            ):
-                agy_adapter = "agy-desktop"
-            else:
-                agy_adapter = "agy"
+        agents = _normalize_list(args.agents)
+        if not agents:
+            raise ValidationError("Specify local identities with --agents")
+        agy_adapter = args.agy_adapter
+        if args.consumer == "agy-sidecar" and (agents != ["agy"] or agy_adapter != "agy-desktop"):
+            raise ValidationError("agy-sidecar requires --agents agy and Desktop")
         cfg = default_watch_config(
             agents=agents,
             workspace=args.workspace or "",
@@ -3003,7 +3025,11 @@ def handle_watch_cli(args: argparse.Namespace) -> int:
             max_auto_hops=args.max_hops,
             escalate_to=args.escalate_to,
             agy_adapter=agy_adapter,
+            unmatched_policy=args.unmatched_policy,
+            sync_before_poll=args.sync,
         )
+        if args.consumer == "agy-sidecar":
+            cfg["agents"]["agy"]["consumer"] = args.consumer
         saved_path = save_watch_config(cfg, home=store.home, config_path=cfg_path)
         result = {
             "ok": True,

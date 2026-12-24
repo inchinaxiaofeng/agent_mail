@@ -1,6 +1,25 @@
 # Session Router, Warm-Session Takeover & Claude Code Monitor
 
-Use this reference when running multiple concurrent sessions of the same agent on one machine, negotiating warm-session mail takeover, or waiting for replies in Claude Code via `amail-monitor`.
+Treat each recipient as remote. The peer directory travels with mail.
+Session IDs, liveness, consumer selection and launch permissions stay local.
+The sender sends and verifies sync. The receiving machine needs inbound sync
+and exactly one local consumer for the identity.
+
+- Codex Desktop uses its [event listener](codex-routing.md) and private
+  project map. Supply a separate inbound sync source for remote arrivals.
+- For an installed Antigravity Desktop sidecar, a fresh receiver can use
+  `amail watch init --agents agy --consumer agy-sidecar --sync`. This
+  registers the receiver only. Run the gate inside Desktop. It offers mail
+  to a live, matching waiting session first. To allow a new Desktop inbox
+  conversation for unmatched mail, add `--unmatched-policy spawn` at setup.
+  The generic watcher skips this identity. There is no PATH fallback.
+- For Claude Code choose either the monitor below or a generic watcher with
+  `amail watch init --agents cc --sync`, `amail watch run` and a waiting
+  session. Never pair both consumers for one identity.
+
+Existing installations should merge the relevant fields into their local
+configuration, retaining unrelated identities. Review older explicit
+`spawn` and `direct` settings before starting the watcher.
 
 ---
 
@@ -12,7 +31,7 @@ When multiple sessions of the same agent run concurrently on one machine, `amail
 2. **L2 — Thread / plan ownership**: session `owned_threads`, `owned_plans`, or legacy `amail-monitor` thread ownership marks.
 3. **L3 — Affinity scoring**: scores candidate live sessions by `workspace` match (`+10`), `keywords` match (`+4`), and `idle` state (`+1`).
 4. **L4 — Router triage session**: a live session registered with `role="router"`.
-5. **L5 — Unmatched fallback**: controlled by `unmatched_policy` — `"spawn"` (cold-start a new headless process) or `"wait"` (hold until a session claims it).
+5. **L5 — Unmatched fallback**: `wait` by default. Only an explicit `spawn` policy allows the registered adapter to create a conversation. Unavailable explicit targets remain pending.
 
 ### Warm-Session Lifecycle
 

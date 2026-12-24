@@ -871,8 +871,8 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                     "unmatched_policy": {
                         "type": "string",
                         "enum": list(UNMATCHED_POLICIES),
-                        "description": "Fallback policy if no other session matches (default: 'spawn').",
-                        "default": "spawn",
+                        "description": "Fallback policy if no other session matches (default: 'wait').",
+                        "default": "wait",
                     },
                 },
                 "required": ["offer_id"],
@@ -1322,7 +1322,7 @@ class AgentMailMCPServer:
                 args.get("offer_ttl_seconds"), default=60.0, field_name="offer_ttl_seconds"
             ),
             unmatched_policy=_as_optional_str(args.get("unmatched_policy"), "unmatched_policy")
-            or "spawn",
+            or "wait",
         )
 
     def _tool_session_transfer(self, args: Dict[str, Any]) -> Dict[str, Any]:

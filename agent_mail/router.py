@@ -880,7 +880,7 @@ class MailRouter:
         msg: Dict[str, Any],
         agent: str,
         offer_ttl_seconds: float = 60.0,
-        unmatched_policy: str = "spawn",
+        unmatched_policy: str = "wait",
         now: Optional[Union[datetime, float, int]] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
@@ -963,6 +963,12 @@ class MailRouter:
             if base_agent == clean_agent and addr_sid and addr_sid not in explicit_targets:
                 explicit_targets.append(addr_sid)
 
+        # Missing targets can belong to another machine. A live session
+        # declining an offer can still delegate through the normal cascade.
+        if explicit_targets and (len(explicit_targets) != 1 or explicit_targets[0] not in live_by_id):
+            return {"action": "wait", "route_level": "L1_explicit",
+                    "msg_id": msg_id, "agent": clean_agent,
+                    "attempted_sessions": list(route.attempted_sessions)}
         for sid in explicit_targets:
             sess = live_by_id.get(sid)
             if sess is not None and sid not in attempted:
@@ -1135,7 +1141,7 @@ class MailRouter:
             )
 
         # L5: Unmatched Policy
-        if unmatched_policy == "spawn":
+        if unmatched_policy == "spawn" and not explicit_targets:
             return {
                 "action": "spawn",
                 "route_level": "L5_spawn",
@@ -1156,7 +1162,7 @@ class MailRouter:
         msg: Dict[str, Any],
         agent: str,
         offer_ttl_seconds: float = 60.0,
-        unmatched_policy: str = "spawn",
+        unmatched_policy: str = "wait",
         now: Optional[Union[datetime, float, int]] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
@@ -1284,7 +1290,7 @@ class MailRouter:
         session_id: Optional[str] = None,
         reason: str = "",
         offer_ttl_seconds: float = 60.0,
-        unmatched_policy: str = "spawn",
+        unmatched_policy: str = "wait",
     ) -> Dict[str, Any]:
         """Decline a pending offer and immediately calculate the next route."""
         now_dt = utc_now()

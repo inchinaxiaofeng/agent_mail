@@ -104,6 +104,65 @@ class TestCrossMachineGitSync(unittest.TestCase):
         )
         return proc.stdout.strip()
 
+    def test_three_nodes_only_dispatch_to_registered_local_receivers(self):
+        from agent_mail.router import MailRouter
+        from agent_mail.store import MailStore
+        from agent_mail.watch import MailWatcher
+        from agent_mail.sync import sync_store
+        from importlib import import_module
+        gate = import_module("skills.agent-mail.scripts.agy_autopilot_gate")
+
+        homes = [self.home_a, self.home_b, self.home_a.parent / "machine_c_mail"]
+        identities = ["codex", "agy", "cc"]
+        stores = []
+        for agent, home in zip(identities, homes):
+            node = "node-" + agent
+            self.run_amail(home, node, ["init", "--git", "--remote", str(self.bare_remote),
+                                        "--branch", "main"])
+            store = MailStore(home, node=node)
+            store.register_agent(agent)
+            sync_store(home=home, node=node)
+            stores.append(store)
+        a, b, c = stores
+        # The shared directory of peers grants no local right to run a peer.
+        for store in stores:
+            sync_store(home=store.home, node=store.node, pull_only=True)
+            self.assertEqual(len(store.list_peers()), 3)
+            self.assertEqual(MailWatcher(store.home, store.node).poll_once()["watched_agents"], [])
+        for agent, store in zip(identities, stores):
+            extra = ["--consumer", "agy-sidecar", "--sync"] if agent == "agy" else []
+            self.run_amail(store.home, store.node, ["watch", "init", "--agents", agent, *extra])
+        msg = a.send_message("codex", ["agy", "cc"], "Review", "Please check", msg_type="question")
+        sync_store(home=a.home, node=a.node)
+        self.assertFalse(MailWatcher(a.home, a.node).poll_once()["dispatches"])
+        self.assertEqual(gate.run_gate(a, "agy", a.tmp_dir)["action"], "not_registered")
+        # CC is offline. AGY pulls first, with no local cc or codex process.
+        MailRouter(b).register_session(agent="agy", session_id="desk-b", role="router")
+        self.assertEqual(MailWatcher(b.home, b.node).poll_once(sync_before=False)["watched_agents"], [])
+        def tick():
+            return gate.run_gate(b, "agy", b.tmp_dir, launcher=lambda *a, **k: self.fail("cold start"))
+        self.assertEqual(tick()["routes"][msg["id"]], "offered")
+        self.assertEqual(tick()["routes"][msg["id"]], "offer_pending")
+        self.assertEqual(MailRouter(b).list_offers()[0]["target_session"], "desk-b")
+        watcher = MailWatcher(c.home, c.node, quiet=True)
+        pending = watcher.poll_once(sync_before=True)["dispatches"]
+        self.assertEqual([d["status"] for d in pending], ["waiting_for_session"])
+        MailRouter(c).register_session(agent="cc", session_id="desk-c", role="router")
+        self.assertEqual(watcher.poll_once()["dispatches"][0]["target_session"], "desk-c")
+        self.assertEqual(watcher.poll_once()["dispatches"][0]["status"], "offer_pending")
+        self.assertEqual(MailRouter(a).list_offers(), [])
+        # The return path works with the sender and receiver roles reversed.
+        MailRouter(a).register_session(agent="codex", session_id="desk-a",
+                                       owned_threads=[msg["thread_id"]])
+        reply = c.send_message("cc", "codex", "Follow-up", "Clarify", msg_type="question",
+                               reply_to=msg["id"])
+        sync_store(home=c.home, node=c.node)
+        inbound = MailWatcher(a.home, a.node, quiet=True).poll_once(sync_before=True)
+        self.assertEqual([(d["msg_id"], d["target_session"], d["route_level"])
+                          for d in inbound["dispatches"]], [(reply["id"], "desk-a", "L2_thread")])
+        for store in stores:
+            self.assertEqual(self.git_output(store.home, ["ls-files", "tmp/", "watch.local.json"]), "")
+
     def test_two_machine_concurrent_offline_work_and_crdt_cursor_convergence(self) -> None:
         # ------------------------------------------------------------------
         # Phase 1: Machine A (macbook) initializes store, creates plan & msgs, syncs

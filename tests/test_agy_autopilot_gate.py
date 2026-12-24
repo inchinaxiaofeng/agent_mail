@@ -38,6 +38,11 @@ class AutopilotGateTests(unittest.TestCase):
         self.state_dir = self.root / "autopilot_state"
         self.store = MailStore(home=self.home, node="test-node")
         self.store.init()
+        self.local = self.home / "watch.local.json"
+        self.local.write_text(json.dumps({"agents": {"agy": {
+            "consumer": "agy-sidecar", "adapter": "agy-desktop",
+            "unmatched_policy": "spawn", "allow_redispatch": True,
+        }}}))
 
     def _snapshot_tree(self, folder: Path) -> dict:
         if not folder.exists():
@@ -65,6 +70,61 @@ class AutopilotGateTests(unittest.TestCase):
         bin_path.write_text(script, encoding="utf-8")
         bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR)
         return bin_path, log_path
+
+    def test_local_ownership_and_registered_session_precedence(self):
+        msg = self.store.send_message("codex", "agy", "Review", "Please check", msg_type="question")
+        self.local.unlink()
+        self.store.register_agent("agy")
+        def check():
+            return gate.run_gate(self.store, "agy", self.state_dir,
+                                 launcher=lambda *a, **kw: self.fail("unexpected launch"))
+        self.assertEqual(check()["action"], "not_registered")
+        self.local.write_text('{"agents":{"agy":{"adapter":"agy-desktop"}}}')
+        self.assertEqual(check()["action"], "not_registered")
+        entry = {"consumer": "agy-sidecar", "enabled": False}
+        self.local.write_text(json.dumps({"agents": {"agy": entry}}))
+        self.assertEqual(check()["action"], "not_registered")
+        entry["enabled"] = True
+        self.local.write_text(json.dumps({"agents": {"agy": entry}}))
+        self.assertEqual(check()["routes"][msg["id"]], "wait")
+        router = gate.MailRouter(self.store)
+        router.register_session(agent="agy", session_id="desk", owned_threads=[msg["thread_id"]])
+        entry["unmatched_policy"] = "spawn"
+        self.local.write_text(json.dumps({"agents": {"agy": entry}}))
+        self.assertEqual(check()["routes"][msg["id"]], "offered")
+        self.assertEqual(check()["routes"][msg["id"]], "offer_pending")
+        offers = router.list_offers(session_id="desk")
+        self.assertEqual(len(offers), 1)
+        router.accept_offer(offers[0]["offer_id"], session_id="desk")
+        self.assertEqual(check()["routes"][msg["id"]], "already_accepted")
+        other = self.store.send_message("cc", "agy#remote", "Review", "Please check", msg_type="question")
+        self.assertEqual(check()["routes"][other["id"]], "wait")
+
+    def test_single_desktop_dispatch_by_default(self):
+        self.local.write_text('{"agents":{"agy":{"consumer":"agy-sidecar","unmatched_policy":"spawn"}}}')
+        self.store.send_message("cc", "agy", "Review", "Please check", msg_type="question")
+        calls = []
+        def launch(prompt, **params):
+            calls.append(params["agentapi_bin"])
+            return {"ok": True}
+        for ts in (1000, 2000, 3000):
+            gate.run_gate(self.store, "agy", self.state_dir, launcher=launch, now_ts=ts,
+                          notifier=lambda *args: True)
+        self.assertEqual(calls, [str(Path.home() / ".gemini/antigravity/bin/agentapi")])
+
+    def test_uncertain_result_held_and_no_second_consumer(self):
+        self.store.send_message("cc", "agy", "Review", "Please check", msg_type="question")
+        calls = []
+        def timeout(prompt, **params):
+            calls.append(prompt)
+            return {"ok": False, "returncode": 124}
+        initial = gate.run_gate(self.store, "agy", self.state_dir, launcher=timeout, now_ts=1000)
+        self.assertEqual(initial["exit_code"], 124)
+        gate.run_gate(self.store, "agy", self.state_dir, launcher=timeout, now_ts=2100,
+                      notifier=lambda *args: True)
+        other = gate.run_gate(self.store, "agy", self.root / "other", launcher=timeout)
+        self.assertEqual(list(other["routes"].values()), ["already_spawned"])
+        self.assertEqual(len(calls), 1)
 
     def test_is_autopilot_eligible_rules(self) -> None:
         # Eligible cases (unacked)
@@ -262,13 +322,13 @@ class AutopilotGateTests(unittest.TestCase):
         self.assertIn("Review patch", prompt1)
         self.assertIn("重试次数=0", prompt1)
         self.assertNotIn("上次自动唤醒未闭环", prompt1)
-        self.assertIn("/Users/marinus/.local/bin/amail thread <tid> --as agy", prompt1)
+        self.assertIn("amail thread <tid> --as agy", prompt1)
         self.assertIn(
-            "/Users/marinus/.local/bin/amail reply <id> --from agy --type <status|review.result> --ack --body-file -",
+            "amail reply <id> --from agy --type <status|review.result> --body-file -",
             prompt1,
         )
         self.assertIn("git push", prompt1)
-        self.assertIn("/Users/marinus/Lab/CodexProjects/", prompt1)
+        self.assertIn(str(Path.home() / ".local/bin/amail"), prompt1)
         self.assertEqual(notifications, [])
         self.assertTrue(state_path.exists())
         self.assertEqual(list(self.state_dir.glob("*.tmp")), [])

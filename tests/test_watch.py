@@ -563,7 +563,7 @@ class TestWatchFiltering(unittest.TestCase):
             expects_reply=True,
         )
 
-        cfg = default_watch_config(agents=["cc"], workspace=str(self.ws))
+        cfg = default_watch_config(unmatched_policy="spawn", agents=["cc"], workspace=str(self.ws))
         cfg["agents"]["cc"]["binary"] = str(self.mock_bin)
         watcher = MailWatcher(home=self.home, node="test-node", config=cfg, quiet=True)
 
@@ -602,7 +602,9 @@ class TestWatchEndToEnd(unittest.TestCase):
         bin_cmd = _create_mock_adapter(self.root, "cmd", "command", rec_cmd, "cmd-sess-004")
 
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["cc", "codex", "agy", "custom"],
+            agy_adapter="agy",
             workspace=str(self.ws_default),
         )
         cfg["agents"]["cc"]["binary"] = str(bin_claude)
@@ -782,7 +784,7 @@ class TestWatchEndToEnd(unittest.TestCase):
         rec_file = self.root / "rec_ws.jsonl"
         mock_bin = _create_mock_adapter(self.root, "ws", "claude", rec_file, "sess-ws")
 
-        cfg = default_watch_config(agents=["cc"], workspace=str(self.ws_default))
+        cfg = default_watch_config(unmatched_policy="spawn", agents=["cc"], workspace=str(self.ws_default))
         cfg["plan_workspaces"] = {
             "global-plan": str(ws_global_plan),
             "override-plan": str(ws_global_plan),
@@ -864,6 +866,7 @@ class TestWatchCircuitBreaker(unittest.TestCase):
 
     def _make_watcher(self, max_auto_hops: int = 2) -> MailWatcher:
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["cc"],
             workspace=str(self.ws),
             max_auto_hops=max_auto_hops,
@@ -1116,6 +1119,8 @@ class TestWatchCLIAndGitSync(unittest.TestCase):
                 "init",
                 "--agents",
                 "cc,agy",
+                "--agy-adapter", "agy",
+                "--unmatched-policy", "spawn",
                 "--workspace",
                 str(self.ws),
                 "--max-hops",
@@ -1334,6 +1339,7 @@ class TestWatchAgyDesktop(unittest.TestCase):
         )
 
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["agy"],
             workspace=str(self.ws),
             agy_adapter="agy-desktop",
@@ -1427,6 +1433,7 @@ class TestWatchAgyDesktop(unittest.TestCase):
             body="Use default Desktop model.",
         )
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["agy"],
             workspace=str(self.ws),
             agy_adapter="agy-desktop",
@@ -1450,6 +1457,7 @@ class TestWatchAgyDesktop(unittest.TestCase):
 
     def test_agy_desktop_doctor_report_available_and_unavailable(self) -> None:
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["agy"],
             workspace=str(self.ws),
             agy_adapter="agy-desktop",
@@ -1491,6 +1499,7 @@ class TestWatchAgyDesktop(unittest.TestCase):
             body="Handle inside Antigravity Desktop.",
         )
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["agy"],
             workspace=str(self.ws),
             agy_adapter="agy-desktop",
@@ -1570,9 +1579,9 @@ class TestWatchAgyDesktop(unittest.TestCase):
         out2 = run_init(["--agy-adapter", "agy", "--force"], desktop_env)
         self.assertEqual(out2["config"]["agents"]["agy"]["adapter"], "agy")
 
-        # 3. Without Desktop env -> auto-selects agy
+        # 3. Without Desktop env -> still Desktop, no CLI fallback
         out3 = run_init(["--force"], _clean_env())
-        self.assertEqual(out3["config"]["agents"]["agy"]["adapter"], "agy")
+        self.assertEqual(out3["config"]["agents"]["agy"]["adapter"], "agy-desktop")
 
         # 4. Explicit --agy-adapter agy-desktop overrides even without Desktop env
         out4 = run_init(["--agy-adapter", "agy-desktop", "--force"], _clean_env())
@@ -1589,6 +1598,7 @@ class TestWatchAgyDesktop(unittest.TestCase):
         mock_cc = _create_mock_adapter(self.root, "conc_cc", "claude", rec_cc, "cc-flock-sess")
 
         cfg = default_watch_config(
+            unmatched_policy="spawn",
             agents=["cc", "agy"],
             workspace=str(self.ws),
             agy_adapter="agy-desktop",
@@ -2156,7 +2166,7 @@ class TestWatchAlwaysTriggerFromAndPromptSync(unittest.TestCase):
             expects_reply=False,
         )
 
-        cfg = default_watch_config(agents=["cc"], workspace=str(self.ws))
+        cfg = default_watch_config(unmatched_policy="spawn", agents=["cc"], workspace=str(self.ws))
         self.assertEqual(cfg["always_trigger_from"], ["human"])
         cfg["agents"]["cc"]["binary"] = str(self.mock_bin)
 

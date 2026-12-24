@@ -147,6 +147,10 @@ class Inbox:
                     if route["action"] not in {"offered", "wait"}:
                         continue  # An existing offer, acceptance, or monitor already owns this.
                     sid, why = choose(m, db, live, self.hub, self.sessions)
+                    if why == "unknown-or-multiple-targets":
+                        # This session may be registered on another device.
+                        # No local reservation, so binding it later still works.
+                        continue
                     if not any(parse_recipient_address(a)[0] == "codex" for a in m["to"]):
                         sid, why = self.hub, "indirect"
                     if defer and defer(mid, sid):

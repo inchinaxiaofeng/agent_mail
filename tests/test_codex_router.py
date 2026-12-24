@@ -88,9 +88,11 @@ class Routing(unittest.TestCase):
     def test_explicit_and_unknown(self):
         self.send(to="codex#" + BRAVO)
         self.send(target_session=BRAVO)
-        self.send(target_session="other")
+        unknown = self.send(target_session="other")
         self.send(to="codex#" + ALPHA, target_session=BRAVO)
-        self.assertEqual([m["session"] for m in self.i.scan()], [BRAVO, BRAVO, HUB, HUB])
+        self.assertEqual([m["session"] for m in self.i.scan()], [BRAVO, BRAVO])
+        self.assertFalse(self.i.db.execute(
+            "SELECT 1 FROM deliveries WHERE id=?", (unknown,)).fetchone())
 
     def test_rebind(self):
         root = self.send()
