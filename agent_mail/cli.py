@@ -130,6 +130,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
+    from . import team_client
+    team_client.cli(sub, common)
     mb = sub.add_parser("mailbox", parents=[common], help="Manage isolated GitHub mailboxes")
     op = mb.add_subparsers(dest="operation",required=True)
     op.add_parser("list")
@@ -867,6 +869,9 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     cmd = args.command
     from . import mailboxes as mb
+    if cmd == "team":
+        from . import team_client
+        return team_client.dispatch(args)
     if cmd == "mailbox":
         action = args.operation
         if action == "listen":
@@ -879,6 +884,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         elif action == "list":
             result = [{"alias":"internal","enabled":True}, *mb.entries().values()]
         elif action == "add":
+            mb.require("@" not in args.me, "Use team mount for account-qualified mailboxes")
             result = mb.bind(args.alias,args.repository,args.repository_id,args.me,args.peer,args.join)
         elif action == "inspect":
             result = mb.get(args.alias)
@@ -904,8 +910,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             return 0
         store = mb.open_box(box)
         if hasattr(args,"agent_id"):
-            mb.require(args.agent_id in (None,box["me"]), "Wrong identity")
-            args.agent_id = box["me"]
+            args.agent_id = args.agent_id or box["me"]
+            mb.require(args.agent_id in mb.senders(box), "Wrong identity")
         mb.require(not getattr(args,"ack",False), "Use explicit local ack")
 
     if cmd == "init":
@@ -1153,14 +1159,20 @@ def _dispatch(args: argparse.Namespace) -> int:
             include_archived=args.include_archived,
             include_body=args.include_body,
         )
-        items = store.list_inbox(**options)
+        # Qualified addresses exist only inside team mailboxes. Internal "all"
+        # messages must not leak into a named external identity's aggregate.
+        items = [] if alias == "all" and "@" in args.agent_id else store.list_inbox(**options)
         if store.mailbox:
             items = [mb.tag(store.mailbox,x) for x in items]
         if alias == "all":
             items = [dict(x,mailbox="internal") for x in items]
             for other in mb.entries().values():
-                if other["enabled"] and other["me"]==args.agent_id:
-                    items.extend(mb.tag(other,x) for x in mb.open_box(other).list_inbox(**options))
+                if not other["enabled"]:
+                    continue
+                identity = other["me"] if mb.team(other) and args.agent_id == "human" else args.agent_id
+                if identity in mb.senders(other):
+                    scoped = dict(options, agent_id=identity)
+                    items.extend(mb.tag(other,x) for x in mb.open_box(other).list_inbox(**scoped))
             items.sort(key=lambda x:x["created_at"],reverse=True)
             if args.limit>0:
                 items = items[:args.limit]

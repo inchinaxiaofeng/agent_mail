@@ -128,3 +128,22 @@ object SyncScheduler {
         WorkManager.getInstance(context.applicationContext).cancelUniqueWork(PERIODIC_WORK_NAME)
     }
 }
+
+/** Explicit opt-in per external store, independent of the internal notification preference. */
+class ExternalSyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val app = applicationContext as com.agentmail.android.AgentMailApp
+        return if (app.external.backgroundSync()) Result.success()
+            else if (runAttemptCount < 3) Result.retry() else Result.failure()
+    }
+
+    companion object {
+        fun schedule(context: Context) {
+            val task = PeriodicWorkRequestBuilder<ExternalSyncWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                "agent_mail_external_sync", ExistingPeriodicWorkPolicy.KEEP, task)
+        }
+    }
+}

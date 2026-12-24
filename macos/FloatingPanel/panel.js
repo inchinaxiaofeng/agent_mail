@@ -39,7 +39,7 @@
   $('btn-refresh-mail').title='刷新邮件';
   $('am-compose').onclick=()=>{post({action:'expand'}); $('btn-compose').click(); update();};
   window.amSetFolded=fold=>{root.classList.toggle('am-folded',fold); update();};
-  window.amHasDraft=()=>window.amBoxDraft || !!$('reply-body').value || !$('modal-compose').hidden ||
+  window.amHasDraft=()=>window.amBoxDraft || (!$('modal-team').hidden && !$('team-editor').hidden) || !!$('reply-body').value || !$('modal-compose').hidden ||
     ['compose-subject','compose-body','compose-to-input','compose-cc'].some(id=>!!$(id).value);
   $('am-fold').onclick=()=>post({action:'fold'});
   $('am-hide').onclick=()=>post({action:'hide'});
@@ -118,7 +118,7 @@
     $('am-fold').title=folded?'展开':'折叠';
     $('am-fold').setAttribute('aria-label',$('am-fold').title);
     $('am-compose').disabled=modal || $('btn-compose').disabled;
-    $('am-compose').title=$('btn-compose').disabled?'请先选择邮箱':'写信 (C)';
+    $('am-compose').title=$('btn-compose').title;
     const empty=list.querySelector('.list-empty-state');
     if(empty&&!empty.classList.contains('am-done')){
       empty.classList.add('am-done');
@@ -133,14 +133,14 @@
       else if($('btn-inline-compose')){
         const link=$('btn-inline-compose');
         link.disabled=active!=='attention' && $('btn-compose').disabled;
-        link.textContent=link.disabled?'请先选择邮箱':active==='attention'?'查看收件箱 →':'写一封信 →';
+        link.textContent=link.disabled?$('btn-compose').title:active==='attention'?'查看收件箱 →':'写一封信 →';
         if(active==='attention')link.addEventListener('click',e=>{e.stopImmediatePropagation();$('am-inbox').click()},true);
       }
     }
     // Include the actual tile gaps and footer inset so a short list never clips its last row.
     const rows = Array.from(list.children).slice(0,4);
     const listHeight = rows.reduce((n,v)=>n+v.getBoundingClientRect().height+parseFloat(getComputedStyle(v).marginTop),0);
-    const notice = $('mb-sync-note')?.offsetHeight || 0;
+    const notice = ($('mb-sync-note')?.offsetHeight || 0) + ($('team-tools')?.offsetHeight || 0);
     const headerHeight = bar.offsetHeight + nav.offsetHeight + toolbar.offsetHeight + notice;
     const h = folded?52:modal?690:detail?638:empty?288+notice:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
     const key=h+':'+unread;

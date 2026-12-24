@@ -8,3 +8,13 @@
 dialog:has(.mb-form){width:min(94vw,420px);background:var(--bg-surface);color:var(--text-primary);border:0;border-radius:18px;margin:auto;padding:20px}
 .mb-form {display:grid;gap:10px}
 .mb-form input {min-width:0}
+.mb-controls {display:flex;align-items:center;gap:8px;padding:5px 14px 0}
+.mb-controls select {min-width:0;flex:1;padding:8px;background:var(--bg-subtle);color:var(--text-primary);font:600 13px var(--font-sans);border:0;border-radius:10px}
+.mb-form label,.mb-form div {font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.mb-form label input {accent-color:var(--accent);vertical-align:middle}
+.mb-form small {color:var(--text-muted);overflow-wrap:anywhere}
+.mb-scoped .agent-badge,.mb-scoped .select-pill {white-space:normal;overflow-wrap:anywhere;min-width:0}
+.mb-scoped #sheetContainer .pill-grid:has([data-toggle-compose-to]) {max-height:24dvh;overflow-y:auto}
+.mb-form details {border-top:1px solid var(--border);font-size:14px}
+.mb-form summary {padding:10px 0;font-weight:600;color:var(--accent);cursor:pointer}
+.mb-form .mb-form {padding:4px 0 12px}

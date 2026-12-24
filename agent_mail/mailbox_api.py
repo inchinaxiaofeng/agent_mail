@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from . import mailboxes as mb
+from . import team, team_client
 from .store import ValidationError
 
 
@@ -18,25 +19,72 @@ def request(server, body, method):
         for b in boxes:
             row = {k: b[k] for k in ("alias", "store_id", "me", "peers", "repository")}
             store = mb.open_box(b)
-            row["unread"] = len(store.list_inbox(b["me"], unread_only=True, limit=0))
-            row["attention"] = AgentMailWebAPI(store, b["me"]).list_messages(
-                agent=b["me"], view="attention", limit=1
-            )["total"]
-            row["total_messages"] = sum(1 for _ in store._iter_messages())
+            ids = mb.senders(b)
+            contacts = mb.contacts(b, store)
+            row["peers"] = [a for a in contacts if a != b["me"]]
+            total = sum(1 for _ in store._iter_messages())
+            counts = {}
+            for identity in ids:
+                counts[identity] = {
+                    "unread": len(
+                        store.list_inbox(identity, unread_only=True, limit=0)
+                    ),
+                    "attention": AgentMailWebAPI(store, identity).list_messages(
+                        agent=identity, view="attention", limit=1
+                    )["total"],
+                    "total_messages": total,
+                }
+            row.update(counts[b["me"]])
+            if mb.team(b):
+                from .team_delivery import presence
 
+                status = presence(b)
+                row.update(team.view(b, store))
+                for member in row["members"]:
+                    for agent in member["agents"]:
+                        agent["status"] = status.get(agent["address"], "unknown")
+                row.update(
+                    identities=ids,
+                    counts_by_identity=counts,
+                    observe=b.get("observe", False),
+                    autosync=b.get("autosync", False),
+                    identity_peers={i: [a for a in contacts if a != i] for i in ids},
+                )
             data.append(row)
-        return {"boxes": data}
+        return {"boxes": data, "can_mount": enabled}
     action = body.get("action")
     sid = body.get("store_id")
+    if action == "discover":
+        mb.require(enabled, "Only available in the default owner workspace")
+        return team_client.discover(body.get("repository"))
+    if action == "mount":
+        mb.require(
+            enabled
+            and all(
+                isinstance(body.get(k), str) and body[k]
+                for k in ("alias", "repository", "store_id", "username")
+            )
+            and type(body.get("observe", False)) is bool
+            and str(body.get("repository_id", "")).isdigit(),
+            "Incomplete team configuration",
+        )
+        return team_client.mount(
+            body["alias"],
+            body["repository"],
+            str(body["repository_id"]),
+            body["username"],
+            body["store_id"],
+            observe=body.get("observe", False),
+        )
     if action == "list":
         rows = []
-        opts = dict(
-            view=body.get("view", "all"),
-            q=body.get("q", ""),
-            msg_type=body.get("type") or None,
-            limit=0,
-            unread=bool(body.get("unread")),
-        )
+        opts = {
+            "view": body.get("view", "all"),
+            "q": body.get("q", ""),
+            "msg_type": body.get("type") or None,
+            "limit": 0,
+            "unread": bool(body.get("unread")),
+        }
         if sid == "all":
             rows.extend(
                 dict(m, mailbox="internal", store_id="internal")
@@ -46,12 +94,14 @@ def request(server, body, method):
             if sid not in ("all", box["store_id"]):
                 continue
             store = mb.open_box(box)
-            api = AgentMailWebAPI(store, box["me"])
+            me = box["me"] if sid == "all" else body.get("identity", box["me"])
+            mb.require(me in mb.senders(box), "Wrong identity")
+            api = AgentMailWebAPI(store, me)
             queue = store.tmp_dir / "outbox.json"
             pending = json.loads(queue.read_text()) if queue.exists() else {}
             rows.extend(
                 dict(mb.tag(box, m), pending=m["id"] in pending)
-                for m in api.list_messages(agent=box["me"], **opts)["messages"]
+                for m in api.list_messages(agent=me, **opts)["messages"]
             )
         mb.require(
             sid == "all" or any(sid == b["store_id"] for b in boxes), "Unknown mailbox"
@@ -60,12 +110,36 @@ def request(server, body, method):
     box = next((b for b in boxes if b["store_id"] == sid), None)
     mb.require(box, "Select one external mailbox")
     store = mb.open_box(box)
+    me = body.get("identity", box["me"])
+    mb.require(me in mb.senders(box), "Wrong identity")
+    if action == "autosync":
+        mb.require(
+            mb.team(box) and me == box["me"] and type(body.get("enabled")) is bool,
+            "Select the workspace owner",
+        )
+        updated = mb.update(box["alias"], autosync=body["enabled"])
+        return {"autosync": updated["autosync"]}
+    if action in ("register-agent", "group"):
+        mb.require(
+            mb.team(box)
+            and me == box["me"]
+            and me.startswith("human@")
+            and not box.get("observe"),
+            "Select the workspace owner",
+        )
+        if action == "register-agent":
+            return team_client.register(
+                box,
+                body["name"],
+                body["adapter"],
+                body.get("capabilities", []),
+                body.get("enabled", True),
+            )
+        return team.announce(box, team.group(body["name"], body["members"]))
     if action == "sync":
         return mb.sync(box, pull_only=body.get("pull_only") is True)
     if action == "thread":
-        thread = store.get_thread(
-            body["thread_id"], agent_id=box["me"], mark_read=False
-        )
+        thread = store.get_thread(body["thread_id"], agent_id=me, mark_read=False)
         for m in thread["messages"]:
             draft = store.tmp_dir / ("draft-" + m["id"] + ".json")
             if draft.is_file():
@@ -73,7 +147,7 @@ def request(server, body, method):
         return thread
     if action == "send":
         mb.require(
-            body.get("from_agent") == box["me"] and not body.get("cc"),
+            body.get("from_agent") == me and not body.get("cc"),
             "Wrong external identity",
         )
         mb.require(body.get("body", "").strip(), "Empty body")
@@ -83,7 +157,7 @@ def request(server, body, method):
             "Invalid mail type",
         )
         return store.send_message(
-            box["me"],
+            me,
             [body["to"]],
             body.get("subject", ""),
             body["body"],
@@ -95,7 +169,7 @@ def request(server, body, method):
         mb.require(body["flag"] in ("read", "archive", "ack"), "Unknown flag")
         store.read_message(body["id"])
         return store.mark_messages(
-            box["me"],
+            me,
             [body["id"]],
             read=True,
             ack=body["flag"] == "ack",

@@ -54,6 +54,48 @@ class Mailboxes(unittest.TestCase):
             )
         )
 
+    def test_team_broadcast_and_exact_agent_address(self):
+        from agent_mail import team
+        self.dest = str(self.root / "team.git")
+        subprocess.check_call(["git", "init", "-q", "--bare", self.dest])
+        contacts = ["codex@alice", "cc@alice", "agy@alice"]
+        box = mb.bind("de", "owner/de", 88, "human@alice", contacts, local_agents=["codex@alice"])
+        mb.sync(box, bootstrap=True)
+        store = mb.open_box(box)
+        intro = team.announce(box)
+        self.assertEqual(intro["delivery"], "verified", intro)
+        self.assertEqual(team.announce(box)["delivery"], "unchanged")
+        news = store.send_message("codex@alice", "all@all", "news", "test")
+        self.assertEqual(news["delivery"], "verified", news)
+        direct = store.send_message("codex@alice", "cc@alice", "direct", "test")
+        self.assertEqual(direct["delivery"], "verified", direct)
+        self.assertEqual([m["id"] for m in store.list_inbox("agy@alice")], [news["id"],intro["id"]])
+        self.assertEqual({m["id"] for m in store.list_inbox("cc@alice")}, {news["id"], direct["id"],intro["id"]})
+        for sender, target in [("cc@bob", "all@all"), ("agy@alice", "all@all"), ("codex@alice", "cc")]:
+            with self.assertRaises(ValidationError):
+                store.send_message(sender, target, "test", "test")
+        with patch.dict(os.environ, HOME=str(self.root / "peer")):
+            b = mb.bind("de", "owner/de", 88, "human@bob", ["cc@bob"], box["store_id"], ["cc@bob"])
+            self.assertEqual(mb.sync(b, True)["received"], 3)
+            peer = mb.open_box(b)
+            self.assertEqual([m["id"] for m in peer.list_inbox("cc@bob")], [news["id"],intro["id"]])
+            self.assertEqual(team.announce(b)["delivery"],"verified")
+            self.assertIn("codex@alice", mb.contacts(b, peer))
+            response = peer.send_message("cc@bob", None, "", "ok", reply_to=news["id"])
+            self.assertEqual(response["delivery"], "verified", response)
+            self.assertEqual(response["to"], ["codex@alice"])
+            with self.assertRaises(ValidationError):
+                peer.send_message("cc@bob", "all@all", "test", "oops", reply_to=news["id"])
+        self.assertEqual(mb.sync(box, True)["received"], 2)
+        self.assertEqual(store.list_inbox("codex@alice")[0]["id"], response["id"])
+        self.assertEqual(self.store.list_inbox("human"), [])
+        team.announce(box, team.group("design", ["cc@bob"]))
+        g = store.send_message("codex@alice","#design","Review","body")
+        self.assertEqual(g["delivery"], "verified",g)
+        self.assertEqual(team.announce(box,team.group("design",["agy@alice"]))["delivery"],"verified")
+        self.assertIn(g["id"], [m["id"] for m in store.list_inbox("cc@bob")])
+        self.assertNotIn(g["id"], [m["id"] for m in store.list_inbox("agy@alice")])
+
     def test_roundtrip(self):
         a = self.send()
         self.assertEqual(a["delivery"], "verified", a)

@@ -244,6 +244,9 @@ def _is_addressed_to(msg: Message, agent_id: str, agent_plans: Set[str]) -> bool
     all_recipients = set(msg.to) | set(msg.cc)
     if any(_recipient_matches_agent(r, agent_id) for r in all_recipients):
         return True
+    if "@" in agent_id and "@" in msg.from_agent:
+        from .team import includes
+        return any(includes(r, agent_id, msg.refs) for r in msg.to)
     if "all" in all_recipients or "*" in all_recipients:
         return True
     for recipient in all_recipients:

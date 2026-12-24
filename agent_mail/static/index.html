@@ -238,6 +238,11 @@
               </div>
             </div>
 
+            <div id="team-tools" hidden>
+              <select id="team-identity" class="select-compact" aria-label="当前仓身份"></select>
+              <button id="team-people" class="btn btn-subtle btn-xs" type="button">通讯录</button>
+              <button id="team-groups" class="btn btn-subtle btn-xs" type="button">群组</button>
+            </div>
             <div id="mb-sync-note" class="mb-notice" role="status"></div>
             <div id="mail-list" class="scroll-list" role="listbox" aria-label="Messages"></div>
           </div>
@@ -429,6 +434,36 @@
     </div>
   </div>
 
+  <!-- Team directory and local mailbox setup -->
+  <div id="modal-team" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="team-title" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div><h2 id="team-title">通讯录</h2><div id="team-scope"></div></div>
+        <button class="icon-btn modal-close" data-close-modal="modal-team" type="button" aria-label="关闭">&times;</button>
+      </div>
+      <div id="team-browser" class="modal-body">
+        <label id="team-sync-label" hidden>
+          <input type="checkbox" id="team-sync">
+          <span>自动同步此邮箱</span>
+        </label>
+        <div class="team-search">
+          <input id="team-query" class="input" autocomplete="off" type="search" aria-label="搜索通讯录">
+          <button id="team-new" class="btn btn-primary btn-sm" type="button"></button>
+        </div>
+        <div id="team-rows"></div>
+      </div>
+      <form id="team-editor" class="modal-body" hidden>
+        <div id="team-fields"></div>
+        <p id="team-editor-hint" class="mb-notice"></p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-subtle" id="team-cancel">返回</button>
+          <button type="submit" class="btn btn-primary" id="team-submit">保存</button>
+        </div>
+      </form>
+      <div id="team-error" role="alert" hidden></div>
+    </div>
+  </div>
+
   <!-- MODAL: COMPOSE MAIL -->
   <div id="modal-compose" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-compose-title" hidden>
     <div class="modal-card modal-lg">
@@ -444,6 +479,7 @@
         <div class="form-row">
           <label class="form-label">To <span class="required">*</span></label>
           <div class="quick-recipients" id="compose-quick-to"></div>
+          <input class="input input-sm" id="team-to-filter" type="search" placeholder="搜索用户名、Agent、能力或群组" aria-label="搜索收件人" autocomplete="off" hidden>
           <select class="input" id="mb-recipient" aria-label="外部收件人"></select>
           <span id="mb-compose-note" class="mb-notice" hidden></span>
           <div class="chip-field chip-field-full">
@@ -730,6 +766,7 @@
   <script src="/static/vendor/purify.min.js" defer></script>
   <script src="/static/vendor/mermaid.min.js" defer></script>
   <script src="/static/mailboxes.js" defer></script>
+  <script src="/static/team.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

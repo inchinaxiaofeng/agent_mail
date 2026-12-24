@@ -84,6 +84,15 @@ class GitHubApiClient(
         encodeDefaults = false
     }
 
+    suspend fun authenticatedLogin(settings: AppSettings): String = withContext(Dispatchers.IO) {
+        validateRepoSettings(settings)
+        val request = buildRequest(baseUrl(settings)+"/user", settings).get().build()
+        httpClient.newCall(request).execute().use { response ->
+            require(response.isSuccessful)
+            json.decodeFromString<JsonObject>(response.body!!.string()).getValue("login").jsonPrimitive.content.lowercase()
+        }
+    }
+
     /**
      * Verifies repository access and returns default branch and permission summary.
      */
@@ -102,7 +111,7 @@ class GitHubApiClient(
                 repositoryId = dto.id,
                 fullName = dto.fullName.ifBlank { settings.repoFullName },
                 defaultBranch = dto.defaultBranch.ifBlank { AppSettings.DEFAULT_BRANCH },
-                isPrivate = dto.isPrivate,
+                isPrivate = dto.isPrivate && (dto.visibility == null || dto.visibility == "private"),
                 canPush = dto.permissions?.push ?: false,
                 canPull = dto.permissions?.pull ?: true,
                 description = dto.description.orEmpty(),
@@ -335,6 +344,7 @@ class GitHubApiClient(
         @SerialName("full_name") val fullName: String = "",
         @SerialName("default_branch") val defaultBranch: String = "main",
         @SerialName("private") val isPrivate: Boolean = false,
+        val visibility: String? = null,
         val description: String? = null,
         val permissions: RepoPermissionsDto? = null,
     )

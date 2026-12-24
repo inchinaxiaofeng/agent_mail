@@ -1,0 +1,412 @@
+// The directory, identities and compose targets all come from the same store.
+function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeModal, showToast }) {
+  const $ = id => document.getElementById(id);
+  const picker = $("team-identity"), rows = $("team-rows"), fields = $("team-fields");
+  const query = $("team-query"), filter = $("team-to-filter"), recipient = $("mb-recipient");
+  let ctx, mode, pending = false;
+  const groupName = name => "#" + name.replace(/^#/, "");
+  const groupTarget = address => address.startsWith("#") || address.startsWith("all@") || address.endsWith("@all");
+  const agents = box => (box.members || []).flatMap(member => member.agents || []);
+  const isOwner = () => ctx && ctx.me === ctx.owner && ctx.me.startsWith("human@");
+  const canEdit = () => isOwner() && !ctx.observe;
+  const statusLabels = { online: "在线", offline: "离线", unknown: "状态未知" };
+  const broadcastLabels = { "all@all": "全仓广播", "human@all": "所有人", "agents@all": "所有 Agent" };
+
+  function element(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text) el.textContent = text;
+    return el;
+  }
+  function button(text, action, cls = "btn btn-subtle btn-xs") {
+    const b = element("button", cls, text);
+    b.type = "button";
+    b.onclick = action;
+    return b;
+  }
+  function refresh() {
+    const box = mail.id === "internal" || mail.id === "all" ? null : mail.context(mail.id);
+    $("team-tools").hidden = !box?.team;
+    document.documentElement.classList.toggle("mb-team", !!box?.team);
+    if (!box?.team) return;
+    if (Array.from(picker.options, o => o.value).join("/") !== box.identities.join("/"))
+      picker.replaceChildren(...box.identities.map(id => new Option(id, id)));
+    picker.value = box.me;
+    picker.title = [box.me, box.repository, box.autosync ? "自动同步" : "手动同步"].join(" · ");
+    if (box.observe) picker.title += " · 本机只读";
+    picker.disabled = box.identities.length < 2;
+  }
+  picker.onchange = () => {
+    const selected = picker.value;
+    picker.value = mail.context(mail.id).me;
+    if (selected !== picker.value) switchMailbox(mail.id, selected);
+  };
+
+  // An empty choice is intentional. Never substitute a broadcast, even when
+  // the original contact of a saved draft is no longer in the directory.
+  function addressLabel(address) {
+    const label = broadcastLabels[address] || (address.startsWith("all@") ? "该用户全部身份" : "");
+    return label ? label + " · " + address : address;
+  }
+  function renderTargets(box, selected) {
+    filter.hidden = !box?.team;
+    filter.value = "";
+    filter.onkeydown = filter.oninput = recipient.onchange = null;
+    $("mb-compose-note").classList.remove("team-wide");
+    if (!box?.team) {
+      if (box?.peers) {
+        recipient.replaceChildren(...box.peers.map(p => new Option(p === "all" ? "全仓广播 · all" : p, p)));
+        recipient.value = selected || box.peers[0];
+        $("mb-compose-note").textContent = "外部 · " + box.repository + " · 全仓成员可见";
+      }
+      return;
+    }
+    const terms = new Map(agents(box).map(a => [a.address, [a.type, ...(a.capabilities || [])].join(" ")]));
+    const note = $("mb-compose-note");
+    recipient.onchange = () => {
+      const target = recipient.value;
+      const bulk = groupTarget(target);
+      const group = box.groups?.find(g => groupName(g.name) === target);
+      const scope = group ? target + " · " + group.members.length + " 个地址" : addressLabel(target);
+      note.classList.toggle("team-wide", bulk);
+      note.textContent = [box.repository, scope, "全仓可见"].filter(Boolean).join(" · ");
+      $("btn-compose-submit").textContent = bulk ? "群发到 " + target : "发送到 " + box.name;
+    };
+    const options = value => {
+      const q = filter.value.trim().toLowerCase();
+      const matches = box.peers.filter(addr => (addressLabel(addr) + " " + (terms.get(addr) || "")).toLowerCase().includes(q));
+      recipient.replaceChildren(new Option(matches.length ? "选择收件地址" : "没有匹配的地址", ""),
+        ...matches.map(addr => new Option(addressLabel(addr), addr)));
+      if (value && matches.includes(value)) recipient.value = value;
+      recipient.onchange();
+    };
+    filter.oninput = () => options(recipient.value);
+    filter.onkeydown = event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        recipient.focus();
+      }
+    };
+    options(selected);
+  }
+  function canReply(box, parent) {
+    if (box.observe) return false;
+    if (parent.from_agent === box.me) return !groupTarget(parent.to[0]);
+    if (parent.to.includes(box.me)) return true;
+    const [agent, user] = box.me.split("@");
+    const to = parent.to[0];
+    if (to === "all@all" || to === "all@" + user) return true;
+    if (to === "human@all") return agent === "human";
+    if (to === "agents@all") return agent !== "human";
+    // Group membership at the time of delivery is recorded in the message.
+    return to.startsWith("#") && parent.refs.includes("amail:member:" + box.me);
+  }
+
+  function addRow(address, detail, status, edit) {
+    const row = element("div", "team-row");
+    const info = element("div", "team-info");
+    info.append(element("strong", "", address));
+    if (detail) info.append(element("small", "", detail));
+    row.append(info);
+    if (status) {
+      const label = element("span", "team-label", statusLabels[status] || "已停用");
+      label.dataset.status = status;
+      row.append(label);
+    }
+    if (edit) row.append(button("编辑", edit));
+    if (!ctx.observe && ctx.peers.includes(address) && address !== ctx.me && status !== "disabled") {
+      const draft = mail.drafts.get([ctx.id, ctx.me, "new"].join("/"));
+      const b = button("写信", () => {
+        if (ctx.id !== mail.id || mail.context(ctx.id).me !== ctx.me) return;
+        closeModal("modal-team");
+        if (draft && draft.to?.[0] !== address) showToast("已保留原草稿和收件人，请核对后再发", "info");
+        openComposeModal({ to: [address] });
+      }, "btn btn-primary btn-xs");
+      b.setAttribute("aria-label", "写信给 " + address);
+      row.append(b);
+    }
+    rows.append(row);
+  }
+  function renderRows() {
+    const q = query.value.trim().toLowerCase();
+    rows.replaceChildren();
+    if (mode === "group") {
+      for (const g of ctx.groups) {
+        if (![g.name, groupName(g.name), ...g.members].join(" ").toLowerCase().includes(q)) continue;
+        const own = !g.owner || "human@" + g.owner === ctx.me;
+        const members = g.members.join(" · ");
+        addRow(groupName(g.name), g.owner ? "@" + g.owner + " 创建 · " + members : members,
+          null, canEdit() && own ? () => edit(g) : null);
+      }
+    } else {
+      for (const member of ctx.members) {
+        const visible = member.agents.filter(a =>
+          [member.username, a.address, a.type, ...(a.capabilities || [])].join(" ").toLowerCase().includes(q));
+        if (!visible.length) continue;
+        rows.append(element("h3", "", "@" + member.username));
+        for (const a of visible) {
+          const local = a.address.endsWith("@" + ctx.me.split("@")[1]);
+          addRow(a.address, [a.type, ...(a.capabilities || [])].filter(Boolean).join(" · "),
+            a.enabled === false ? "disabled" : a.status || "unknown",
+            canEdit() && local && a.name !== "human" ? () => edit(a) : null);
+        }
+      }
+    }
+    if (!rows.children.length)
+      rows.append(element("p", "team-empty", q ? "没有匹配结果" : mode === "group" ? "当前邮箱还没有群组" : "等待成员发布名片"));
+  }
+  function error(text = "") {
+    $("team-error").textContent = text;
+    $("team-error").hidden = !text;
+  }
+  function renderScope() {
+    $("team-scope").textContent = ctx
+      ? [ctx.repository, ctx.me, !isOwner() && (ctx.autosync ? "自动同步" : "手动同步"),
+          ctx.observe && "本机只读"].filter(Boolean).join(" · ")
+      : "使用本机 SSH 身份";
+    $("team-sync-label").hidden = !isOwner();
+    $("team-sync").checked = !!ctx?.autosync;
+    $("team-sync-label").querySelector("span").textContent = ctx?.observe
+      ? "自动拉取此邮箱" : "自动同步此邮箱";
+  }
+  $("team-sync").onchange = async () => {
+    if (pending || !isOwner() || ctx.id !== mail.id) return;
+    error();
+    pending = $("team-browser").inert = true;
+    try {
+      const { autosync } = await mail.request(ctx.id, "autosync", {
+        identity: ctx.me, enabled: $("team-sync").checked,
+      });
+      ctx.autosync = autosync;
+      await mail.refresh();
+      ctx = mail.context(ctx.id);
+      refresh();
+    } catch (err) {
+      error(err.message);
+    } finally {
+      pending = $("team-browser").inert = false;
+      renderScope();
+    }
+  };
+  function browse() {
+    error();
+    fields.replaceChildren();
+    $("team-editor").hidden = true;
+    $("team-browser").hidden = false;
+    $("team-title").textContent = mode === "group" ? "群组" : "通讯录";
+    $("team-new").hidden = !canEdit();
+    $("team-new").textContent = mode === "group" ? "新建群组" : "注册 Agent";
+    query.placeholder = mode === "group" ? "搜索群组或成员" : "搜索用户、Agent 或能力";
+    renderRows();
+    query.focus();
+  }
+  function field(name, label, value, placeholder, required = true) {
+    const row = element("div", "form-row");
+    const caption = element("label", "form-label", label);
+    row.append(caption);
+    const input = element("input", "input");
+    caption.htmlFor = input.id = "team-field-" + name;
+    input.name = name;
+    if (["name", "adapter", "alias"].includes(name)) {
+      input.pattern = "[a-z][a-z0-9_\\-]{0,39}";
+      input.title = "以小写字母开头，只包含小写字母、数字、短横线和下划线，最多 40 字符";
+    }
+    if (name === "repository_id") input.pattern = "[0-9]+";
+    input.required = required;
+    input.value = value || "";
+    input.placeholder = placeholder;
+    input.autocomplete = "off";
+    row.append(input);
+    fields.append(row);
+    return input;
+  }
+  function mountFields(hint) {
+    $("team-title").textContent = "接入团队邮箱";
+    const repository = field("repository", "GitHub 私有仓", "", "粘贴 GitHub 地址或 owner/repository");
+    const controls = element("div", "team-search");
+    const lookup = button("读取信息", discover, "btn btn-subtle btn-sm");
+    const status = element("small", "", "只读取仓库信息，也可以手动填写。");
+    status.setAttribute("role", "status");
+    repository.parentNode.append(controls, status);
+    controls.append(repository, lookup);
+    const alias = field("alias", "本机别名", "", "例如 ppt");
+    const repoId = field("repository_id", "仓库数字 ID", "", "例如 12345678");
+    repoId.inputMode = "numeric";
+    const store = field("store_id", "邮箱 ID", "", "仓库清单中的 store_id");
+    const username = field("username", "GitHub 用户名", "", "与本机 SSH 账号相同，不含 @");
+    const label = element("label", "team-enabled");
+    const observe = element("input");
+    observe.name = "observe";
+    observe.type = "checkbox";
+    label.append(observe, "仅观察，不发送成员介绍");
+    fields.append(label);
+    observe.onchange = () => {
+      $("team-submit").textContent = observe.checked ? "只读接入" : "接入并介绍";
+      hint.textContent = observe.checked ? "接入后自动拉取本仓邮件。本机无法发信或更改通讯录。"
+        : "接入后自动同步。首次加入会向全仓发送成员介绍。";
+    };
+    observe.onchange();
+
+    // Manual changes, a different URL or a closed dialog invalidate pending lookups.
+    let timer, epoch = 0, suggestion = "";
+    function reset() {
+      epoch++;
+      clearTimeout(timer);
+      lookup.disabled = false;
+      status.textContent = "可手动填写仓库和邮箱信息。";
+    }
+    for (const input of [repoId, store, username]) input.oninput = reset;
+    repository.oninput = event => {
+      reset();
+      repoId.value = store.value = username.value = "";
+      if (alias.value === suggestion) alias.value = "";
+      if (/^(?:https:\/\/github\.com\/|git@github\.com:)?[\w-]+\/[\w.-]+\/?$/i.test(repository.value.trim()))
+        timer = setTimeout(discover, event.inputType === "insertFromPaste" ? 0 : 600);
+    };
+    async function discover() {
+      if (!repository.isConnected || pending || !repository.value.trim()) return;
+      clearTimeout(timer);
+      const ticket = ++epoch;
+      lookup.disabled = true;
+      status.textContent = "正在读取仓库清单…";
+      try {
+        const data = await mail.request(undefined, "discover", { repository: repository.value.trim() });
+        if (ticket !== epoch || !repository.isConnected || pending) return;
+        repository.value = data.repository;
+        repoId.value = data.repository_id;
+        store.value = data.store_id;
+        username.value = data.username;
+        suggestion = data.repository.split("/")[1].toLowerCase()
+          .replace(/^agent_mail_data_/, "").replace(/[^a-z0-9_-]/g, "-").slice(0, 40);
+        if (!alias.value && /^[a-z]/.test(suggestion)) alias.value = suggestion;
+        status.textContent = "已读取清单。请核对本机别名和身份。";
+      } catch (err) {
+        if (ticket === epoch) status.textContent = "未能自动填写，可手填。" + err.message;
+      } finally {
+        if (ticket === epoch && !pending) lookup.disabled = false;
+      }
+    }
+  }
+  function edit(item) {
+    error();
+    fields.replaceChildren();
+    $("team-editor").hidden = false;
+    $("team-browser").hidden = true;
+    $("team-cancel").textContent = mode === "mount" ? "取消" : "返回";
+    $("team-submit").textContent = mode === "mount" ? "接入并介绍" : "保存";
+    const hint = $("team-editor-hint");
+    if (mode === "mount") {
+      mountFields(hint);
+    } else if (mode === "group") {
+      $("team-title").textContent = item ? "编辑群组" : "新建群组";
+      field("name", "群名", item?.name.replace(/^#/, ""), "例如 rtl").readOnly = !!item;
+      fields.append(element("span", "form-label", "选择成员"));
+      const list = element("div", "team-members");
+      for (const a of agents(ctx).filter(a => a.enabled !== false)) {
+        const label = element("label");
+        const input = element("input");
+        input.type = "checkbox";
+        input.value = a.address;
+        input.name = "members";
+        input.checked = !!item?.members.includes(a.address);
+        label.append(input, a.address);
+        list.append(label);
+      }
+      fields.append(list);
+      hint.textContent = "保存后本仓成员可以选择该群组。全仓读者仍能查看群内邮件。";
+    } else {
+      $("team-title").textContent = item ? "编辑 Agent" : "注册 Agent";
+      field("name", "名称", item?.name, "例如 rtl-reviewer").readOnly = !!item;
+      const adapter = field("adapter", "适配器", item?.type, "例如 custom");
+      adapter.setAttribute("list", "team-adapters");
+      const choices = element("datalist");
+      choices.id = "team-adapters";
+      for (const v of ["custom", "mcp", "webhook", "claude-code", "codex-desktop", "antigravity-desktop"])
+        choices.append(new Option(v, v));
+      fields.append(choices);
+      field("capabilities", "能力", item?.capabilities?.join(", "), "用逗号分隔，可留空", false);
+      const label = element("label", "team-enabled");
+      const enabled = element("input");
+      enabled.type = "checkbox";
+      enabled.name = "enabled";
+      enabled.checked = item?.enabled !== false;
+      label.append(enabled, "启用此 Agent");
+      fields.append(label);
+      hint.textContent = "公开名称和能力会同步到本仓。运行程序及唤醒权限需在收件设备单独设置。";
+    }
+    fields.querySelector("input:not([readonly])")?.focus();
+  }
+
+  function open(action) {
+    if (mail.sending.size || document.querySelector(".modal-overlay:not([hidden])")) return;
+    ctx = action === "mount" ? null : mail.context(mail.id);
+    mode = action;
+    query.value = "";
+    renderScope();
+    mail.picker.disabled = true;
+    openModal("modal-team");
+    if (mode === "mount") edit();
+    else browse();
+  }
+  $("team-editor").onsubmit = async event => {
+    event.preventDefault();
+    if (pending) return;
+    const form = new FormData(event.target);
+    const data = Object.fromEntries([...form].map(([name, value]) => [name, value.trim()]));
+    if (mode === "mount") {
+      data.observe = form.has("observe");
+    } else if (mode === "group") {
+      data.members = form.getAll("members");
+      if (!data.members.length) return error("请至少选择一名成员");
+    } else if (mode === "register-agent") {
+      data.capabilities = data.capabilities.split(/[,，]/).map(v => v.trim()).filter(Boolean);
+      data.enabled = form.has("enabled");
+    }
+    pending = true;
+    error();
+    for (const control of event.target.elements) control.disabled = true;
+    try {
+      if (ctx && (ctx.id !== mail.id || !canEdit())) throw Error("请使用本仓主账号操作");
+      const id = ctx?.id || data.store_id;
+      const result = await mail.request(id, mode, ctx ? { ...data, identity: ctx.me } : data);
+      await mail.refresh();
+      if (result.delivery === "pending" || result.pending)
+        showToast("已在本机保存，等待同步", "warn");
+      else if (result.observe) showToast("已接入，本设备仅可查看和拉取", "info");
+      else showToast(mode === "mount" ? "已接入团队邮箱" : "已保存", "success");
+      pending = false;
+      if (mode === "mount") {
+        closeModal("modal-team");
+        // The successful join already fetched and verified this repository.
+        switchMailbox(id, mail.context(id).me);
+      } else {
+        ctx = mail.context(id);
+        query.value = "";
+        refresh();
+        browse();
+      }
+    } catch (err) {
+      error(err.message);
+    } finally {
+      pending = false;
+      for (const control of event.target.elements) control.disabled = false;
+    }
+  };
+  $("team-people").onclick = () => open("register-agent");
+  $("team-groups").onclick = () => open("group");
+  $("team-new").onclick = () => edit();
+  $("team-cancel").onclick = () => mode === "mount" ? closeModal("modal-team") : browse();
+  query.oninput = renderRows;
+  function directorySummary(message) {
+    if (!message.refs.includes("amail:directory:v1")) return "";
+    try {
+      const d = JSON.parse(message.body);
+      if (d.kind === "profile")
+        return d.agents.map(a => [a.name + "@" + d.username, a.type,
+          ...a.capabilities, a.enabled ? "" : "已停用"].filter(Boolean).join(" · ")).join("\n");
+      if (d.kind === "group") return groupName(d.name) + " · " + d.members.join("、");
+    } catch (_) { /* Keep the original text when a card is unavailable. */ }
+    return "";
+  }
+  return { refresh, renderTargets, canReply, directorySummary, mount: () => open("mount"), busy: () => pending };
+}

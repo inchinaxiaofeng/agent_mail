@@ -1,7 +1,7 @@
 (() => {
   // This WebKit view has its own ephemeral website data store.
   localStorage.setItem('agent_mail_persona', 'human');
-  let identities = new Map();
+  let identities = new Map(), canMount = false;
   const send = window.fetch.bind(window);
   window.fetch = async (input, opts={}) => {
     const url = new URL(input, location.href);
@@ -17,11 +17,19 @@
         url.searchParams.set('agent','human');
     } else {
       const payload = JSON.parse(opts.body || '{}');
+      const box = identities.get(payload.store_id);
+      const actor = payload.identity || box?.me;
+      const registered = box && (actor === box.me || (box.team && box.identities.includes(actor)));
+      const owner = box?.team && actor === box.me && actor.startsWith('human@');
       const allowed = url.pathname === '/api/mailboxes' ?
-        (['list','thread','mark','sync','send'].includes(payload.action) &&
-         (payload.action !== 'send' || identities.has(payload.store_id) && identities.get(payload.store_id) === payload.from_agent)) : url.pathname === '/api/messages' ? payload.from_agent === 'human' :
+        ((canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
+          (registered && (['list','thread','mark','sync'].includes(payload.action) ||
+            (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
+            (owner && payload.action === 'autosync') ||
+            (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :
+        url.pathname === '/api/messages' ? payload.from_agent === 'human' :
         url.pathname === '/api/messages/state' && payload.agent === 'human';
-      if (method !== 'POST' || !allowed) throw Error('请在完整版中操作。悬浮窗仅支持 human 邮件。');
+      if (method !== 'POST' || !allowed) throw Error('请使用本仓已挂载的身份，内部邮件仅支持 human。');
     }
     const report = (unread) => {
       const overview = Number.isSafeInteger(unread) && unread >= 0;
@@ -31,8 +39,10 @@
     try {
       const resp = await send(url, {...opts, redirect:'error'});
       if (url.pathname === '/api/mailboxes' && method === 'GET') {
-        const boxes = resp.ok ? (await resp.clone().json()).boxes : [];
-        identities = new Map(boxes.map(box => [box.store_id, box.me]));
+        const data = resp.ok ? await resp.clone().json() : {};
+        const boxes = data.boxes || [];
+        canMount = data.can_mount === true;
+        identities = new Map(boxes.map(box => [box.store_id, box]));
       }
       if (url.pathname === '/api/overview') {
         const data = resp.ok ? await resp.clone().json() : null;

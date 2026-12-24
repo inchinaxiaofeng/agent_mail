@@ -1,35 +1,59 @@
 // Mailbox transport and selection. The mail list, thread and composers belong to app.js.
-function createMailboxes(api, onSelect) {
+function createMailboxes(api, onSelect, onMount) {
   const picker = document.createElement("select");
   picker.className = "mb-pick";
   picker.setAttribute("aria-label", "选择邮箱");
   let boxes = [], epoch = 0;
+  const active = new Map();
   const labels = { internal: "内部", all: "所有邮箱" };
   const mb = {
     picker, id: "internal", source: "internal", drafts: new Map(), sending: new Set(),
+    observed(id = mb.id) {
+      return !!boxes.find(b => b.store_id === id)?.observe;
+    },
     name(id) {
       const alias = boxes.find(b => b.store_id === id)?.alias;
-      return labels[id] || (alias === "chelsea" ? "Chelsea" : alias || "已停用");
+      return labels[id] || (alias === "chelsea" ? "Chelsea" : ["de", "ppt"].includes(alias) ? alias.toUpperCase() : alias || "已停用");
     },
     context(id, persona) {
       if (id === "internal") return { id, me: mb.id === "all" ? "human" : persona };
       const box = boxes.find(b => b.store_id === id);
       if (!box) throw Error("邮箱已停用，请重新选择");
-      return { id, me: box.me, peers: box.peers, name: mb.name(id), repository: box.repository };
+      const identities = box.team ? box.identities || [box.me] : [box.me];
+      const selected = mb.id === "all" ? box.me : active.get(id);
+      const me = identities.includes(selected) ? selected : box.me;
+      const peers = box.team ? (box.identity_peers?.[me] || box.peers).filter(p => p !== me) : box.peers;
+      return { ...box, id, me, peers, identities, name: mb.name(id), owner: box.me };
+    },
+    selectIdentity(id, identity) {
+      const ctx = mb.context(id);
+      if (!ctx.team || !ctx.identities.includes(identity)) throw Error("请选择已挂载的身份");
+      active.set(id, identity);
     },
     async refresh() {
       const ticket = ++epoch;
       const data = await api("/api/mailboxes");
       if (ticket !== epoch) return;
+      const previous = boxes.find(b => b.store_id === mb.id);
+      const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
+      const current = boxes.find(b => b.store_id === mb.id);
+      if (previous && current && (previousMe !== mb.context(mb.id).me || !!current.observe !== !!previous.observe)) {
+        onSelect(mb.id, mb.context(mb.id).me);
+      }
       window.amExternalUnread = boxes.reduce((n, b) => n + b.unread, 0);
       if (mb.id !== "internal" && mb.id !== "all" && !boxes.some(b => b.store_id === mb.id)) {
         picker.disabled = false;
         onSelect("internal");
       }
-      if (!boxes.length) { picker.remove(); return; }
+      const canMount = !window.amFixture && data.can_mount === true;
+      if (!boxes.length && !canMount) { picker.remove(); return; }
       const choices = [new Option("内部", "internal"), new Option("所有邮箱", "all")];
-      for (const b of boxes) choices.push(new Option("外部 · " + mb.name(b.store_id), b.store_id));
+      for (const b of boxes) {
+        const prefix = b.observe ? "只读 · " : b.team ? "团队 · " : "外部 · ";
+        choices.push(new Option(prefix + mb.name(b.store_id), b.store_id));
+      }
+      if (canMount) choices.push(new Option("＋ 接入邮箱", "mount"));
       if (Array.from(picker.options).map(o => o.value+o.text).join() !== choices.map(o => o.value+o.text).join()) {
         picker.replaceChildren(...choices);
         picker.value = mb.id;
@@ -43,21 +67,28 @@ function createMailboxes(api, onSelect) {
       const result = { ...(mb.id === "all" || mb.id === "internal" ? internal : {}) };
       for (const b of boxes) {
         if (mb.id !== "all" && mb.id !== b.store_id) continue;
+        const counts = b.counts_by_identity?.[mb.context(b.store_id).me] || b;
         for (const key of ["attention", "unread", "total_messages"])
-          result[key] = (result[key] || 0) + (b[key] || 0);
+          result[key] = (result[key] || 0) + (counts[key] || 0);
       }
       return result;
     },
     request(id, action, args = {}) {
       if (id === "internal" || (id === "all" && action !== "list"))
         throw Error("请选择目标邮箱");
+      const ctx = id === "all" || ["mount", "discover"].includes(action) ? null : mb.context(id);
+      if (ctx?.observe && ["send", "register-agent", "group"].includes(action)) throw Error("本机只读");
+      const scoped = ctx?.team ? { identity: ctx.me } : {};
+      if (args.identity && args.identity !== ctx?.me) throw Error("当前邮箱身份已变更，请重新打开");
       return api("/api/mailboxes", {
         method: "POST", headers: { "X-Amail": "mailboxes" },
-        body: { ...args, store_id: id, action },
+        body: { ...scoped, ...args, store_id: id, action },
       });
     },
     async send(ctx, message) {
       const { subject, body, type, expects_reply, reply_to, to } = message;
+      const current = mb.context(ctx.id);
+      if (ctx.me !== current.me || !current.peers.includes(to)) throw Error("收发身份已变更，请重新选择");
       if (!ctx.peers.includes(to) || !body.trim()) throw Error("请选择收件人并填写正文");
       return mb.request(ctx.id, "send", {
         subject, body, type, expects_reply, reply_to, to, from_agent: ctx.me,
@@ -69,6 +100,10 @@ function createMailboxes(api, onSelect) {
       window.amBoxDraft = mb.drafts.size > 0;
     },
   };
-  picker.onchange = () => onSelect(picker.value);
+  picker.onchange = () => {
+    if (picker.value !== "mount") return onSelect(picker.value);
+    picker.value = mb.id;
+    onMount();
+  };
   return mb;
 }

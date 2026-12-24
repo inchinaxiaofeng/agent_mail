@@ -7,9 +7,10 @@ import subprocess
 import urllib.error
 import urllib.request
 
+from . import team as directory
 from .frontmatter import parse_frontmatter
 from .ids import sanitize_token
-from .mailboxes import ID, get, require
+from .mailboxes import ID, get, reply_scope, require, senders, team
 from .models import MESSAGE_TYPES, Message
 from .store import ValidationError
 
@@ -128,6 +129,8 @@ class Exchange:
         meta = json.loads(self.git("cat-file", "blob", files[META]))
         require(
             meta.get("external") is True
+            and meta.get("addressing")
+            in (directory.MODES if team(self.box) else (None,))
             and meta.get("store_id") == self.box["store_id"]
             and meta.get("repository_id") == self.box["repository_id"],
             "Wrong remote mailbox",
@@ -144,15 +147,20 @@ class Exchange:
             and m.type in MESSAGE_TYPES
             and path
             == f"messages/{m.id}_{sanitize_token(m.from_agent)}_{sanitize_token(m.type)}.md"
-            and m.from_agent in members
             and len(m.to) == 1
-            and m.to[0] in members
+            and (
+                (
+                    directory.address(m.from_agent)
+                    and (directory.address(m.to[0]) or directory.broadcast(m.to[0]))
+                )
+                if team(self.box)
+                else (m.from_agent in members and m.to[0] in members)
+            )
             and m.to[0] != m.from_agent
             and not (
                 m.cc
                 or m.plan_id
-                or m.refs
-                or m.target_session
+                or ((m.refs or m.target_session) and not team(self.box))
                 or m.touched_files
                 or m.branch
                 or m.commit
@@ -184,7 +192,15 @@ class Exchange:
         )
         remote = self.head()
         self.git("merge-base", "--is-ancestor", new, remote)
-        return remote
+        if remote != new:
+            # A second writer appended between push and read-back. Verify our files
+            # survived, but leave their tip for the next full import and validation.
+            tip = self.inspect(remote)
+            require(
+                all(tip.get(p) == sha for p, sha in self.inspect(new).items()),
+                "Published data changed during push",
+            )
+        return new
 
     def run(self, pull_only=False, bootstrap=False):
         private(self.box)
@@ -231,11 +247,17 @@ class Exchange:
             ids[m.id] = m
             if path not in files:
                 require(
-                    pending.get(m.id) == digest(raw) and m.from_agent == self.box["me"],
+                    pending.get(m.id) == digest(raw)
+                    and m.from_agent in senders(self.box),
                     "Unqueued or modified file",
                 )
                 add[path] = raw
         require(set(pending) <= set(ids), "Missing outbox file")
+        keys = (
+            directory.verify_messages(self.box, ids.values(), prev.get("keys", {}))
+            if team(self.box)
+            else {}
+        )
         for m in ids.values():
             parent = ids.get(m.reply_to)
             root = ids.get(m.thread_id)
@@ -246,8 +268,9 @@ class Exchange:
                     parent
                     and parent.id != m.id
                     and parent.thread_id == m.thread_id
-                    and set([parent.from_agent, *parent.to])
-                    == set([m.from_agent, *m.to])
+                    and reply_scope(
+                        m.from_agent, m.to, parent.from_agent, parent.to, parent.refs
+                    )
                 ),
                 "Invalid thread",
             )
@@ -266,17 +289,19 @@ class Exchange:
                 "Unverified push",
             )
             files = verified
-        self.store._atomic_write_json(self.anchor, dict(head=head, files=files))
+        self.store._atomic_write_json(
+            self.anchor, {"head": head, "files": files, "keys": keys}
+        )
         remaining = (
             {p.split("/")[1][:26]: digest(raw) for p, raw in add.items()}
             if pull_only
             else {}
         )
         self.store._atomic_write_json(self.queue, remaining)
-        return dict(
-            mailbox=self.box["alias"],
-            head=head,
-            received=len(incoming),
-            published=0 if pull_only else len(add),
-            pending=len(remaining),
-        )
+        return {
+            "mailbox": self.box["alias"],
+            "head": head,
+            "received": len(incoming),
+            "published": 0 if pull_only else len(add),
+            "pending": len(remaining),
+        }

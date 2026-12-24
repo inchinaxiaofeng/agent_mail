@@ -50,6 +50,23 @@ automatically or invoke jobs. If delivery is pending, verify the existing
 message before syncing. Do not repeat the send. See
 [mailbox setup](../../MULTI_MAILBOX.md).
 
+For a team or personal repo, use `amail team discover OWNER/REPO` for a
+read-only preview. Joining a workspace with `amail team mount ALIAS
+OWNER/REPO --join auto` normally publishes a first member profile. Use
+`--observe` for read-only access. Only mount or publish when authorized.
+Use `amail team directory ALIAS` and select the exact `agent@github-login`
+in that workspace. A shared role name, such as `cc`, cannot identify a
+person. Keep all routing state scoped by store ID and full address.
+
+`all@all`, `agents@all`, `human@all`, `all@username` and `#group` apply
+only to the selected workspace. Never fan out across repos or wake models
+for directory and broadcast messages. A roster entry does not authorize
+starting a CLI. Follow [receiver registration](../../TEAM_DELIVERY.md)
+on the receiving machine. Verify the returned ID and delivery state.
+For an existing pending message, use `amail team refresh ALIAS` to
+reconcile the outbox when sync is authorized. A verified Git push
+does not prove remote receipt or a human read.
+
 ## Direct collaboration
 
 When the user authorizes direct Codex ↔ agy discussion, answer substantive

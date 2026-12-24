@@ -74,7 +74,8 @@
   const $ = (id) => document.getElementById(id);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-  const mail = createMailboxes(apiRequest, switchMailbox);
+  const mail = createMailboxes(apiRequest, switchMailbox, () => team.mount());
+  const team = teamControls(mail, { switchMailbox, openModal, closeModal, openComposeModal, showToast });
   const externalKinds = new Set(["note", "status", "question", "decision", "handoff"]);
   let listTicket = 0, detailTicket = 0, overviewTicket = 0;
   let replyContext = null, composeContext = null;
@@ -112,13 +113,15 @@
     renderThreadDetail();
   }
 
-  function switchMailbox(id) {
-    if (hasOpenModal() || mail.sending.size || id === mail.id) {
+  function switchMailbox(id, identity) {
+    if (hasOpenModal() || mail.sending.size || (id === mail.id && !identity)) {
       mail.picker.value = mail.id;
       return;
     }
     resetDetail();
+    if (identity) mail.selectIdentity(id, identity);
     mail.id = mail.source = id;
+    team.refresh();
     if (mail.picker.value !== id) mail.picker.value = id;
     clearTimeout(searchDebounce);
     const all = id === "all", external = !all && id !== "internal";
@@ -132,11 +135,11 @@
       : external ? "选择邮件查看原线程。本仓的全部成员可见共享邮件。" : originalIntro;
     for (const button of [$("btn-compose"), $("btn-empty-compose"), $("am-compose")]) {
       if (!button) continue;
-      button.disabled = all;
-      button.title = all ? "请先选择邮箱" : "写信 (C)";
+      button.disabled = all || mail.observed();
+      button.title = all ? "请先选择邮箱" : mail.observed() ? "本机只读" : "写信 (C)";
     }
-    $("btn-sync-now").title = external ? "同步当前外部邮箱与待发邮件" : "Sync mail";
-    $("btn-refresh-mail").title = external ? "同步当前邮箱与待发邮件" : "刷新邮件";
+    $("btn-sync-now").title = mail.observed() ? "拉取当前邮箱" : external ? "同步当前外部邮箱与待发邮件" : "Sync mail";
+    $("btn-refresh-mail").title = mail.observed() ? "拉取当前邮箱" : external ? "同步当前邮箱与待发邮件" : "刷新邮件";
     noteFor(id, syncNotes.get(id) || "");
     for (const option of $("filter-type").options) {
       option.disabled = external && !!option.value && !externalKinds.has(option.value) && option.value !== "tasks";
@@ -148,16 +151,18 @@
     renderMailList();
     navigate("mail:" + state.mailView);
     loadOverview().catch(err => showToast(err.message, "error"));
-    if (external && !window.amFixture) syncMailbox(true);
+    if (external && !identity && !window.amFixture) syncMailbox(true);
   }
 
   async function syncMailbox(pullOnly) {
     const id = mail.id;
     if (id === "internal" || id === "all") return;
+    const box = mail.context(id);
+    if (pullOnly && box.team && !box.autosync) return;
     if (syncNotes.get(id) === "同步中…") return;
     noteFor(id, "同步中…");
     try {
-      const r = await mail.request(id, "sync", { pull_only: pullOnly });
+      const r = await mail.request(id, "sync", { pull_only: pullOnly || !!box.observe });
       noteFor(id, r.pending ? "待发 " + r.pending + " 封 · 点刷新重试" : "");
       if (id !== mail.id) return;
       if (!pullOnly) showToast("同步完成 · 新收 " + r.received + " · 待发 " + r.pending, "success");
@@ -1099,6 +1104,7 @@
   async function loadOverview() {
     const ticket = ++overviewTicket;
     await mail.refresh().catch(() => {});
+    team.refresh();
     const agent = mail.id === "internal" ? state.persona : "human";
     const data = await apiRequest(`/api/overview${qs({ agent })}`);
     if (ticket !== overviewTicket) return;
@@ -1355,9 +1361,9 @@
       const clearBtn = $("btn-inline-clear-filters");
       if (clearBtn) clearBtn.addEventListener("click", clearMailFilters);
       const compBtn = $("btn-inline-compose");
-      if (compBtn && mail.id === "all") {
+      if (compBtn && (mail.id === "all" || mail.observed())) {
         compBtn.disabled = true;
-        compBtn.textContent = "请先选择邮箱";
+        compBtn.textContent = mail.observed() ? "本机只读" : "请先选择邮箱";
       }
       if (compBtn) compBtn.addEventListener("click", () => openComposeModal());
       return;
@@ -1419,7 +1425,7 @@
   // --------------------------------------------------------------------------
   async function fetchThread(ctx, tid, msgId, markRead) {
     if (ctx.peers) {
-      const data = await mail.request(ctx.id, "thread", { thread_id: tid });
+      const data = await mail.request(ctx.id, "thread", { thread_id: tid, identity: ctx.me });
       return data.messages.map(m => normMessage({ ...m, store_id: ctx.id }));
     }
     const query = qs({ agent: ctx.me, mark_read: markRead ? "true" : "false" });
@@ -1542,7 +1548,7 @@
     const parent = msgs.find(m => m.id === ctx.parent);
     const address = parent?.from_agent === ctx.me ? parent.to[0] : parent?.from_agent;
     const canReply = parent && (!external || (ctx.peers.includes(address) &&
-      (parent.from_agent === ctx.me || parent.to.includes(ctx.me))));
+      (ctx.team ? team.canReply(ctx, parent) : parent.from_agent === ctx.me || parent.to.includes(ctx.me) || parent.to.includes("all"))));
     $("reply-form").hidden = !canReply;
     $("reply-form").classList.toggle("mb-external", external);
     for (const b of $$("#reply-type-pills .type-preset"))
@@ -1612,8 +1618,10 @@
   }
 
   function renderCodeCoordinates(m) {
+    const refs = m.store_id === "internal" ? m.refs
+      : m.refs.filter(r => !/^amail:(?:directory|member|key|sig):/.test(r));
     const hasCoords = Boolean(
-      m.repo || m.branch || m.commit || (m.touched_files && m.touched_files.length) || (m.refs && m.refs.length)
+      m.repo || m.branch || m.commit || (m.touched_files && m.touched_files.length) || refs.length
     );
     if (!hasCoords) return "";
 
@@ -1631,10 +1639,10 @@
         `<button type="button" class="coord-chip clickable" data-copy-text="${escapeHtml(m.commit)}" title="Copy full commit SHA">${escapeHtml(shortCommit)}</button></span>`
       );
     }
-    if (m.refs && m.refs.length) {
+    if (refs.length) {
       items.push(
         `<span class="coord-item"><span class="coord-key">refs</span> ` +
-        m.refs.map((r) => `<span class="coord-chip">${escapeHtml(r)}</span>`).join(" ") +
+        refs.map((r) => `<span class="coord-chip">${escapeHtml(r)}</span>`).join(" ") +
         `</span>`
       );
     }
@@ -1661,6 +1669,9 @@
   }
 
   function renderThreadMessageCard(m) {
+    const summary = replyContext?.team && team.directorySummary(m);
+    const body = summary ? '<div class="team-summary">' + escapeHtml(summary) + '</div>'
+      : renderMarkdown(m.body, m.store_id !== "internal");
     const toHtml = m.to.length
       ? `<span class="addr-label">To</span> ${m.to.map((r) => renderAgentBadge(r, "agent-sm")).join(" ")}`
       : "";
@@ -1697,7 +1708,7 @@
           </div>
         </div>
         ${renderCodeCoordinates(m)}
-        <div class="thread-msg-body markdown-body">${renderMarkdown(m.body, m.store_id !== "internal")}</div>
+        <div class="thread-msg-body markdown-body">${body}</div>
       </article>`;
   }
 
@@ -1708,7 +1719,7 @@
       if (!ctx || msgIds.some(id => !state.threadMessages.some(m => m.id === id))) return;
       if (ctx.peers) {
         const flag = patch.archive ? "archive" : patch.ack ? "ack" : "read";
-        for (const id of msgIds) await mail.request(ctx.id, "mark", { id, flag });
+        for (const id of msgIds) await mail.request(ctx.id, "mark", { id, flag, identity: ctx.me });
       } else await apiRequest("/api/messages/state", {
         method: "POST",
         body: { agent: ctx.me, msg_ids: msgIds, ...patch },
@@ -2523,6 +2534,11 @@
   function closeModal(id, sent = false) {
     const el = $(id);
     if (!el) return;
+    if (id === "modal-team") {
+      if (team.busy()) return;
+      $("team-fields").replaceChildren();
+      mail.picker.disabled = false;
+    }
     if (id === "modal-compose" && composeContext) {
       const ctx = composeContext;
       if ($("btn-compose-submit").disabled) return;
@@ -2550,6 +2566,7 @@
   // Compose Modal
   function openComposeModal(prefill = {}) {
     if (mail.id === "all") return showToast("请先选择邮箱", "info");
+    if (mail.observed()) return showToast("本机只读", "info");
     if (hasOpenModal() || mail.sending.size) return;
     const ctx = mail.context(mail.id, state.persona);
     composeContext = Object.freeze({ ...ctx, key: [ctx.id, ctx.me, "new"].join("/") });
@@ -2561,14 +2578,9 @@
     $("btn-compose-submit").textContent = external ? "发送到 " + ctx.name : "Send Message";
     for (const o of $("compose-type").options)
       o.hidden = o.disabled = external && !externalKinds.has(o.value);
-    if (external) {
-      prefill = mail.drafts.get(composeContext.key) || {};
-      $("mb-recipient").replaceChildren(...ctx.peers.map(p => new Option(p, p)));
-      $("mb-recipient").value = prefill.to?.[0] || ctx.peers[0];
-      $("mb-compose-note").textContent = "外部 · " + ctx.repository + " · 全仓成员可见";
-    }
     const saved = mail.drafts.get(composeContext.key);
     if (saved) prefill = saved;
+    team.renderTargets(ctx, prefill.to?.[0]);
     state.composeTo = dedupeList(prefill.to || []);
     $("compose-from-pill").outerHTML = `<span id="compose-from-pill" class="agent-badge ${getAgentStyle(ctx.me).className}" ${getAgentStyle(ctx.me).styleAttr}>from: ${escapeHtml(ctx.me)}</span>`;
     $("compose-to-input").value = "";
@@ -2594,7 +2606,8 @@
     renderComposeToChips();
     openModal("modal-compose");
     setTimeout(() => {
-      if (external || state.composeTo.length) $("compose-subject").focus();
+      if (ctx.team && !$("mb-recipient").value) $("team-to-filter").focus();
+      else if (external || state.composeTo.length) $("compose-subject").focus();
       else $("compose-to-input").focus();
     }, 30);
   }
@@ -2649,11 +2662,12 @@
     if (ctx.peers) {
       const btn = $("btn-compose-submit");
       const subject = $("compose-subject").value.trim(), body = $("compose-body").value;
+      if (!ctx.peers.includes($("mb-recipient").value)) return showToast("请选择收件地址", "warn");
       if (!subject || !body.trim()) return showToast("请填写主题和正文", "warn");
       mail.sending.add(ctx.key);
       btn.disabled = true;
       btn.textContent = "Sending…";
-      const fields = ["mb-recipient","compose-type","compose-subject","compose-body","compose-expects-reply"];
+      const fields = ["team-to-filter","mb-recipient","compose-type","compose-subject","compose-body","compose-expects-reply"];
       fields.forEach(id => $(id).disabled = true);
       try {
         const res = await mail.send(ctx, {
@@ -2673,7 +2687,8 @@
         mail.sending.delete(ctx.key);
         btn.disabled = false;
         fields.forEach(id => $(id).disabled = false);
-        btn.textContent = "发送到 " + ctx.name;
+        if (ctx.team && composeContext) $("mb-recipient").onchange();
+        else btn.textContent = "发送到 " + ctx.name;
       }
       return;
     }

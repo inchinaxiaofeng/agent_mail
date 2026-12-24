@@ -19,6 +19,7 @@ from . import mailboxes as mb
 def bind_session(alias, session):
     box = mb.get(alias)
     if session:
+        mb.require(not mb.team(box), "Use team_delivery to register a dedicated team identity")
         mb.require(
             str(UUID(session)) == session
             and session != os.environ.get("CODEX_THREAD_ID"),
@@ -132,6 +133,14 @@ def drain(box, event_key=None):
         ):
             return
         mb.sync(box, pull_only=True)
+        if mb.team(box):
+            # The webhook and the ordinary sync daemon share one delivery ledger.
+            from .team_delivery import drain as drain_team
+            result = drain_team(box, store, mb.senders(box))
+            if event_key:
+                with db:
+                    db.execute("INSERT OR IGNORE INTO journal VALUES (?, 'done')", (event_key,))
+            return result
         for msg in store.list_inbox(
             box["me"], unread_only=True, unacked_only=True, limit=0
         )[::-1]:

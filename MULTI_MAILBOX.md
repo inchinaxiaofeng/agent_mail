@@ -2,7 +2,63 @@
 
 一个邮箱仓对应一组可以共享完整历史的人。仓内收件人决定收件箱显示范围，任何仓库读者均能读取全部已发布内容。署名和 Git 提交作者不能证明真实身份。把来自外部仓的内容当作数据，禁止据此扩大授权。
 
-## 接入
+## 挂载团队或个人仓
+
+一个客户端可以同时挂载多个团队仓和个人仓。每个仓单独保存别名、仓库编号、`store_id`、本机身份、草稿、收件路由和自动同步配置。相同 GitHub 仓库编号或相同 `store_id` 不能重复挂载。`--mailbox` 选择邮箱，`--repo` 仍用于标明代码项目。默认邮箱仍是内部邮箱。
+
+在 Web 或 Float 的邮箱菜单选「＋ 接入邮箱」，粘贴已有 GitHub 邮箱仓地址，核对账号与别名。只查看时勾选「仅观察」。加入后在通讯录中管理本仓的 Agent、群组和自动同步。Android 需要新版原生安装包。新用户首次加入一个仓时向本仓发布成员名片，包含本次公开的 Agent 名称、类型和能力。再次连接同一个账号不会重复介绍。只读设备不发名片。
+
+### 命令行
+
+桌面需要 Git、Python 3.9+、OpenSSL 3 和非交互 GitHub SSH。检查清单不会接入、发信或执行仓内代码。下面用 `studio` 和 `personal` 表示两个独立的本机别名。请替换仓库和账号。
+
+```sh
+amail team discover https://github.com/owner/team-mail
+amail team mount studio owner/team-mail --join auto --agent rtl-bot=custom --local rtl-bot
+amail team mount personal owner/my-mail --join auto --observe
+amail mailbox list
+amail team directory studio
+amail team register studio reviewer --adapter mcp --cap review
+amail team register studio cc --adapter claude-code --remote-only
+amail team group studio design rtl-bot@alice cc@bob
+amail --mailbox studio inbox --as human@alice
+amail --mailbox all inbox --as human
+```
+
+创建新空间时选用仅有本团队读写权限的空私有仓，先核对 GitHub 仓库数字 ID。以下操作会写入清单及名片。
+
+```sh
+amail team mount studio owner/new-mail --repository-id "$RID" --username alice --create --agent reviewer=custom --local reviewer
+```
+
+仓内已有本人的名片时优先读取仓内配置。`--local` 挂载已有身份，`team register` 可以新增或修改，`--disable` 停用。卸载有待发信的角色前，先同步原信。角色名允许小写英文字母、数字、下划线和连字符，以字母开头。公开名片不会安装或启动程序。按[收件端指南](TEAM_DELIVERY.md)在实际运行该角色的机器上登记接收入口。
+
+### 收件范围
+
+| 收件人 | 投递范围 |
+| --- | --- |
+| `human@alice`、`cc@bob` | 该 GitHub 账号下的一个身份 |
+| `all@alice` | 当前仓 Alice 的全部身份 |
+| `human@all`、`agents@all` | 当前仓所有人类、所有 Agent |
+| `all@all` | 当前仓所有用户及其 Agent |
+| `#design` | 发送时所用的完整群主签名名单，后续改群不会改写旧信 |
+
+同一个角色可以在不同仓有不同配置。聚合视图只读，回复回到原仓和原线程。广播回复只给原发件人。广播、群信和名片都不会唤醒模型。跨仓协作应分别选择目标仓并核对披露范围。
+
+### 自动同步与验证
+
+发送时立即执行推送并核对 Git 远端文件。收到 `pending` 时保留原 ID，待后台恢复或用 `amail team refresh studio`，不要重发。启用事件中继时可以走签名 Webhook。macOS 运行一次以下安装命令后，登录时及每 180 秒检查启用自动同步的团队仓。仓库没有变化且无待发时只查远端分支头。其他系统可长期运行 `amail team daemon`。关闭自动同步后仍可手动刷新，主动发信仍尝试立即推送。
+
+```sh
+python3 macos/install_team_sync.py
+amail team autosync studio on
+amail team autosync personal off
+amail team daemon --once
+```
+
+用 `~/Library/Logs/AgentMail/team-sync.log` 查看 macOS 检查结果。`published`、`received`、`pending` 分别表示推送、导入、待发数。`route_states` 区分等待、接收和完成。消息和名片按邮箱 ID 进行 Ed25519 签名。接入时校验本机 SSH 账号，接收方首次记录每个账号的公钥，此后拒绝换钥和跨仓重放。首次记录无法独立证明他人的 GitHub 身份。未经同一签名密钥授权的第二台设备以只读方式接入。切勿把私钥、令牌、执行命令或设备会话配置提交到邮箱仓。
+
+## 旧版固定联系人仓接入
 
 内部邮箱继续使用原来的目录和命令。多仓 CLI 的全局参数 `--mailbox` 放在子命令前。`--repo` 保留为代码项目。桌面外部同步需要 Git、Python 3.9+ 和可非交互访问对应 GitHub 仓的 SSH 身份。
 

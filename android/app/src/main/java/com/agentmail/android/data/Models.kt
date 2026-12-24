@@ -128,6 +128,7 @@ data class MailMessage(
     val isAddressedToMe: Boolean = false,
     val needsAttention: Boolean = false,
     val path: String = "",
+    val targetSession: String? = null,
 ) {
     /** Collapsed single-line preview capped at [maxChars] matching `models.py`. */
     fun bodyPreview(maxChars: Int = 160): String {
@@ -160,7 +161,7 @@ data class MailMessage(
         "commit" to commit,
         "touched_files" to touchedFiles,
         "refs" to refs,
-    )
+    ).apply { if (!targetSession.isNullOrEmpty()) put("target_session",targetSession) }
 
     companion object {
         fun fromFrontmatter(
@@ -194,6 +195,7 @@ data class MailMessage(
                 touchedFiles = toStringList(data["touched_files"]),
                 refs = toStringList(data["refs"]),
                 path = path,
+                targetSession = data["target_session"]?.toString()?.takeIf { it.isNotEmpty() },
             )
         }
     }

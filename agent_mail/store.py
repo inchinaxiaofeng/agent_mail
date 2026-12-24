@@ -758,8 +758,14 @@ class MailStore:
     # Cursors (CRDT grow-only sets, one file per agent per node)
     # ------------------------------------------------------------------
 
+    def _cursor_token(self, agent_id):
+        # Keep account separators distinct from hyphens in agent names.
+        if self.mailbox and "@" in agent_id:
+            return "team-" + agent_id.encode().hex()
+        return sanitize_token(agent_id)
+
     def _cursor_path(self, agent_id: str, node: Optional[str] = None) -> Path:
-        safe_agent = sanitize_token(agent_id)
+        safe_agent = self._cursor_token(agent_id)
         safe_node = sanitize_token(node or self.node, fallback="local")
         return self.cursors_dir / f"{safe_agent}__{safe_node}.json"
 
@@ -770,7 +776,7 @@ class MailStore:
         if not self.cursors_dir.exists():
             return read_ids, acked_ids, archived_ids
 
-        safe_agent = sanitize_token(agent_id)
+        safe_agent = self._cursor_token(agent_id)
         for path in self.cursors_dir.glob(f"{safe_agent}__*.json"):
             try:
                 state = CursorState.from_dict(self._read_json(path))
@@ -1145,6 +1151,9 @@ class MailStore:
                 _recipient_matches_agent(r, clean_agent) for r in all_recipients
             )
             is_broadcast = "all" in all_recipients or "*" in all_recipients
+            if self.mailbox and "@" in clean_agent:
+                from .team import includes
+                is_broadcast = any(includes(r, clean_agent, msg.refs) for r in msg.to)
 
             if msg.from_agent == clean_agent:
                 # Keep sent messages out of sender's inbox/unread unless explicitly in `to`

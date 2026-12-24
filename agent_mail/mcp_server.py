@@ -965,9 +965,10 @@ class AgentMailMCPServer:
         self._tools = _build_tool_definitions()
         if store.mailbox:
             self._tools = [t for t in self._tools if t["name"] in ("mail_read","mail_inbox","mail_thread")]
-            self._tools.append(dict(name="mail_draft",description="Save a local reply suggestion for human review. Cannot send.",
-                inputSchema=dict(type="object",properties={"msg_id":{"type":"string"},"body":{"type":"string"}},
-                                 required=["msg_id","body"])))
+            if not store.mailbox.get("observe"):
+                self._tools.append(dict(name="mail_draft",description="Save a local reply suggestion for human review. Cannot send.",
+                    inputSchema=dict(type="object",properties={"msg_id":{"type":"string"},"body":{"type":"string"}},
+                                     required=["msg_id","body"])))
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             "mail_init": self._tool_init,
             "mail_register": self._tool_register,
@@ -1467,23 +1468,37 @@ class AgentMailMCPServer:
                 from . import mailboxes as mb
                 box = self.store.mailbox
                 try:
-                    mb.open_box(box)
-                    mb.require(mb.get(box['alias'])==box and tool_name in [t['name'] for t in self._tools]
-                               and not any(tool_args.get(k) for k in ('mark_read','ack','force'))
-                               and tool_args.get('agent',box['me'])==box['me']
-                               and tool_args.get('store_id',box['store_id'])==box['store_id'],
-                               'External mailbox is scoped and read-only')
-                    if tool_name=="mail_draft":
-                        msg = self.store.read_message(tool_args['msg_id'])
-                        mb.require(msg['from'] in box['peers'] and box['me'] in msg['to']
-                                   and isinstance(tool_args['body'],str) and len(tool_args['body'])<=50000,
-                                   'Invalid draft')
-                        self.store._atomic_write_json(self.store.tmp_dir/('draft-'+msg['id']+'.json'),
-                                                      {'body':tool_args['body']})
-                        data = {'draft_for':msg['id']}
+                    identity = self.default_agent or box["me"]
+                    mb.require(
+                        mb.open_box(box).home == self.store.home
+                        and identity in mb.senders(box)
+                        and tool_name in [t["name"] for t in self._tools]
+                        and not any(tool_args.get(k) for k in ("mark_read", "ack", "force"))
+                        and tool_args.get("agent", identity) == identity
+                        and tool_args.get("store_id", box["store_id"]) == box["store_id"],
+                        "External mailbox is scoped and read-only",
+                    )
+                    scoped = self
+                    if mb.team(box):
+                        from .team_delivery import VerifiedInbox
+                        scoped = AgentMailMCPServer(VerifiedInbox(self.store, identity), identity)
+                    if tool_name == "mail_draft":
+                        msg = scoped.store.read_message(tool_args["msg_id"], agent_id=identity)
+                        mb.require(
+                            not box.get("observe") and (mb.team(box) or msg["from"] in box["peers"])
+                            and msg["to"] == [identity] and msg["from"] != identity
+                            and not msg["is_acked"] and not msg["is_archived"]
+                            and isinstance(tool_args["body"], str) and len(tool_args["body"]) <= 50000,
+                            "Invalid draft",
+                        )
+                        self.store._atomic_write_json(
+                            self.store.tmp_dir / ("draft-" + msg["id"] + ".json"),
+                            {"body": tool_args["body"]},
+                        )
+                        data = {"draft_for": msg["id"]}
                     else:
-                        data = self._handlers[tool_name](dict(tool_args,agent=box['me']))
-                    return _tool_result(mb.tag(box,{'data':data}))
+                        data = scoped._handlers[tool_name](dict(tool_args, agent=identity))
+                    return _tool_result(mb.tag(box, {"data": data, "identity": identity}))
                 except (AgentMailError,KeyError,ValueError,TypeError,OSError) as exc:
                     return _tool_result({'error':str(exc)},is_error=True)
             handler = self._handlers.get(tool_name)
@@ -1670,10 +1685,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.mailbox:
         from . import mailboxes as mb
-        if args.home or args.agent or args.node:
-            parser.error("External connection fixes home, agent and node")
+        if args.home or args.node:
+            parser.error("External connection fixes home and node")
         store = mb.open_box(mb.get(args.mailbox))
-        default_agent = store.mailbox['me']
+        default_agent = args.agent or store.mailbox["me"]
+        if default_agent not in mb.senders(store.mailbox):
+            parser.error("Select a mounted local identity in this mailbox")
     else:
         store = MailStore(home=home, node=node)
     server = AgentMailMCPServer(store=store, default_agent=default_agent)

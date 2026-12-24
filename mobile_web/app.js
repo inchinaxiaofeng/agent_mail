@@ -205,10 +205,10 @@
 
   const state = {
     bootstrapped: false,
-    appVersion: "0.3.1",
+    appVersion: "0.4.0",
     bundleSource: "builtin",
     bundleSha: "",
-    bundleVersion: "0.3.1",
+    bundleVersion: "0.4.0",
     ota: defaultOta(),
     otaBanner: null,
     settings: defaultSettings(),
@@ -274,14 +274,14 @@
   }
 
   function pickMailbox(id) {
-    if (state.activeSheet || state.isSendingReply || state.openThreadId) return mail.mount();
+    if (state.activeSheet || state.isSendingReply || state.openThreadId) { mail.mount();return false; }
     mail.select(id);
     state.mailSearch = "";
     state.mailPlanFilter = null;
     if (state.mailFilter === "tasks") state.mailFilter = "all";
     renderAll(false);
     if (mail.scoped) reloadMailbox();
-    if (mail.external) syncMailbox(true);
+    if (mail.external) syncMailbox(!mail.box.auto_sync);
   }
 
   async function openScopedThread(id, tid) {
@@ -1243,6 +1243,9 @@
 
     let tagsHtml = msgTypePillHtml(msg.type);
     if (mail.id === "all") tagsHtml += '<span class="meta-pill">' + escapeHtml(mail.name(msg.store_id)) + '</span>';
+    if (msg.directory) tagsHtml += '<span class="meta-pill">通讯录更新</span>';
+    else if (msg.store_id && msg.store_id!=="internal" && toList[0] && mail.target(toList[0])!==toList[0])
+      tagsHtml += '<span class="meta-pill">广播</span>';
     if (msg.pending) tagsHtml += '<span class="meta-pill">待同步</span>';
     if (priority === "urgent" || priority === "high") {
       tagsHtml +=
@@ -1889,7 +1892,7 @@
       '<div class="top-bar-subtitle">App v' +
       escapeHtml(state.appVersion) +
       " · UI " +
-      escapeHtml(state.bundleVersion || "0.3.1") +
+      escapeHtml(state.bundleVersion || "0.4.0") +
       " (" +
       (isOta ? "OTA" : "Built-in") +
       ")</div>" +
@@ -1908,7 +1911,7 @@
       "</div>" +
       '<div class="settings-kv-grid">' +
       '<div class="kv-item"><span class="kv-label">Bundle Version</span><span class="kv-value">' +
-      escapeHtml(state.bundleVersion || "0.3.1") +
+      escapeHtml(state.bundleVersion || "0.4.0") +
       "</span></div>" +
       '<div class="kv-item"><span class="kv-label">Bundle SHA</span><span class="kv-value mono">' +
       escapeHtml(state.bundleSha ? shortSha(state.bundleSha) : "built-in") +
@@ -2139,7 +2142,7 @@
   // Full-Screen Detail Overlays: Thread Detail & Plan Detail
   // --------------------------------------------------------------------------
   function getReplyDraft(threadId, msgs) {
-    threadId = mail.source + "/" + threadId;
+    threadId = (mail.external ? mail.key(mail.box) : mail.source) + "/" + threadId;
     if (!state.replyDrafts[threadId]) {
       const latest = msgs[msgs.length - 1] || {};
       const me = mail.external ? mail.box.me : currentAgentId().toLowerCase();
@@ -2468,7 +2471,8 @@
 
     if (mail.external) {
       const dock = document.getElementById("quickReplyDock");
-      dock.hidden = !latest.to?.includes(mail.box.me) || !mail.box.peers.includes(latest.from);
+      dock.hidden = mail.box.readonly || latest.directory ||
+        !(latest.incoming ?? latest.to?.includes(mail.box.me)) || !mail.box.peers.includes(latest.from);
       if (dock.hidden) dock.style.display = "none";
       const to = dock.querySelector("[data-toggle-reply-to]");
       to.disabled = true;
@@ -2663,7 +2667,8 @@
   // --------------------------------------------------------------------------
   function openComposeSheet(prefill) {
     if (mail.id === "all") return showToast("请先选择邮箱");
-    const opts = mail.external ? mail.drafts.get(mail.id) || {to:mail.box.peers[0]} : prefill || {};
+    if(mail.external && mail.box.readonly)return showToast("本机无匹配的签名密钥");
+    const opts = mail.external ? mail.drafts.get(mail.key(mail.box)) || {to:mail.box.team?"":mail.box.peers[0]} : prefill || {};
     state.activeSheet = {
       type: "compose",
       box: mail.external ? mail.box : null,
@@ -2711,8 +2716,8 @@
   function closeSheet() {
     const s = state.activeSheet;
     if (s?.submitting && s.box) return;
-    if (s?.box && (s.body || s.subject)) mail.drafts.set(s.box.store_id, s);
-    else if (s?.box) mail.drafts.delete(s.box.store_id);
+    if (s?.box && (s.body || s.subject)) mail.drafts.set(mail.key(s.box), s);
+    else if (s?.box) mail.drafts.delete(mail.key(s.box));
     state.activeSheet = null;
     renderSheet();
   }
@@ -2748,7 +2753,8 @@
         "</div>" +
         '<div class="sheet-body">' +
         '<div class="field-group">' +
-        '<span class="field-label">Quick Recipients</span>' +
+        (s.box?.team?'<span class="field-label">收件地址 · '+escapeHtml(s.to?mail.target(s.to):"请选择")+'</span>':
+          '<span class="field-label">Quick Recipients</span>') +
         '<div class="pill-grid">' +
         recipientChips
           .map(
@@ -2758,7 +2764,7 @@
               '" data-toggle-compose-to="' +
               escapeHtml(r) +
               '">' +
-              escapeHtml(r) +
+              escapeHtml(s.box?.team?mail.target(r):r) +
               "</button>"
           )
           .join("") +
@@ -3294,7 +3300,7 @@
       if (mail.external) {
         const id=mail.source, tid=state.openThreadId;
         await mail.send(mail.box,draft.toText,subject,body,draft.msgType,draft.expectsReply,draft.parent);
-        delete state.replyDrafts[id+"/"+tid];
+        delete state.replyDrafts[mail.key(mail.box)+"/"+tid];
         state.isSendingReply = false;
         if (mail.source===id && tid===state.openThreadId) await openScopedThread(id,tid);
         if (mail.scoped) await reloadMailbox();
@@ -4273,6 +4279,11 @@
   function boot() {
     applyTheme(state.themeMode);
     bindEvents();
+    document.addEventListener("visibilitychange",()=>{
+      if(document.visibilityState!=="visible" || state.activeSheet || state.openThreadId || mail.dialog.open)return;
+      if(mail.id==="all")reloadMailbox();
+      else if(mail.external && mail.box?.auto_sync)syncMailbox(false);
+    });
     renderAll(false);
 
     // Signal native shell IMMEDIATELY that JS booted & rendered initial UI

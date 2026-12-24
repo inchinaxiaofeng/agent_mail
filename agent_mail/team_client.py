@@ -1,0 +1,410 @@
+"""Workspace membership, local role management and unattended Git transport."""
+
+import concurrent.futures
+import json
+import re
+import subprocess
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+from . import mailboxes as mb
+from . import team
+from .exchange import Exchange
+from .sync import _sync_lock
+
+
+def github_user():
+    auth = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-T",
+            "git@github.com",
+        ],
+        capture_output=True,
+        check=False,  # GitHub SSH returns non-zero for its successful greeting.
+        timeout=20,
+        text=True,
+    )
+    match = re.search(
+        r"Hi ([a-zA-Z0-9-]+)! You've successfully authenticated",
+        auth.stdout + auth.stderr,
+    )
+    mb.require(match, "Could not verify GitHub SSH identity")
+    return match[1].lower()
+
+
+def discover(repository):
+    """Read an existing team manifest into a throwaway bare cache. Never publish."""
+    mb.require(isinstance(repository, str), "Expected a GitHub repository")
+    name = re.sub(r"^(https://github\.com/|git@github\.com:)", "", repository.strip())
+    name = re.sub(r"(?:\.git)?/?$", "", name)
+    mb.require(mb.REPO.fullmatch(name), "Expected owner/repo or a GitHub URL")
+    username = github_user()
+    with tempfile.TemporaryDirectory() as tmp:
+        ex = Exchange({"repository": name}, SimpleNamespace(tmp_dir=Path(tmp)))
+        ex.cache.mkdir()
+        ex.git("init", "--bare")
+        ex.git("fetch", "--no-tags", "--depth=1", ex.url, "refs/heads/main")
+        size = ex.git("cat-file", "-s", "FETCH_HEAD:.agent_mail.json")
+        mb.require(int(size) < 16384, "Oversize mailbox manifest")
+        manifest = json.loads(ex.git("cat-file", "blob", "FETCH_HEAD:.agent_mail.json"))
+    mb.require(
+        isinstance(manifest, dict)
+        and manifest.get("external") is True
+        and manifest.get("addressing") in team.MODES
+        and str(manifest.get("repository_id", "")).isdigit()
+        and mb.ID.fullmatch(str(manifest.get("store_id", ""))),
+        "Not a team repository",
+    )
+    return {
+        "username": username,
+        "repository": name,
+        "repository_id": str(manifest["repository_id"]),
+        "store_id": manifest["store_id"],
+    }
+
+
+def mount(
+    alias,
+    repository,
+    repository_id,
+    username,
+    store_id=None,
+    *,
+    create=False,
+    agents=(),
+    local=(),
+    resume=False,
+    observe=False,
+):
+    username = username.lower()
+    mb.require(
+        team.address("human@" + username) and username == github_user(),
+        "GitHub identity mismatch",
+    )
+    mb.require(
+        bool(create) != bool(store_id),
+        "Specify an existing store ID or create a fresh mailbox",
+    )
+    mb.require(not (observe and create), "Read-only clients cannot create workspaces")
+    me = "human@" + username
+    roster = team.profile(username, [{"name": "human", "type": "human"}, *agents])
+    peers = [
+        a["name"] + "@" + username for a in roster["agents"] if a["name"] != "human"
+    ]
+    enabled = [name + "@" + username for name in local]
+    mb.validate_members(me, peers, enabled if create else [])
+    mb.require(
+        len(enabled) == len(set(enabled))
+        and all(team.address(name) for name in enabled),
+        "Invalid local agent",
+    )
+    old = None
+    if resume:
+        # Resume an interrupted bootstrap or renamed repository, never a different mailbox.
+        home = mb.location(store_id)
+        meta = json.loads((home / ".agent_mail.json").read_text())
+        mb.require(
+            meta.get("external") is True
+            and meta["store_id"] == store_id
+            and meta["repository_id"] == str(repository_id)
+            and meta.get("addressing") in team.MODES
+            and not list((home / "messages").iterdir()),
+            "Not an empty pending team registration",
+        )
+        with _sync_lock(mb.config().parent):
+            boxes = mb.entries()
+            mb.require(
+                alias not in boxes
+                and mb.NAME.fullmatch(alias)
+                and alias not in ("all", "internal")
+                and mb.REPO.fullmatch(repository)
+                and str(repository_id).isdigit()
+                and not any(
+                    b["store_id"] == store_id
+                    or b["repository_id"] == str(repository_id)
+                    or b["repository"].lower() == repository.lower()
+                    for b in boxes.values()
+                ),
+                "Invalid or duplicate registration",
+            )
+            boxes[alias] = {
+                "alias": alias,
+                "repository": repository,
+                "repository_id": str(repository_id),
+                "store_id": store_id,
+                "me": me,
+                "peers": peers,
+                "local_agents": [],
+                "enabled": True,
+                "observe": True,
+                "mounting": True,
+            }
+            mb.save(boxes)
+    elif alias in mb.entries():
+        old = mb.entries()[alias]
+        if create:
+            store_id = old["store_id"]
+        mb.require(
+            old["repository"] == repository
+            and old["repository_id"] == str(repository_id)
+            and old["store_id"] == store_id
+            and old["me"] == me
+            and not old["enabled"],
+            "Already mounted or mismatched repository",
+        )
+        if not enabled:
+            enabled = old.get("local_agents", [])
+    else:
+        mb.bind(alias, repository, repository_id, me, peers, store_id, mounting=True)
+    box = mb.update(
+        alias,
+        enabled=True,
+        observe=not create,
+        autosync=False,
+        mounting=True,
+        auto_profile=False,
+    )
+    try:
+        result = mb.sync(box, pull_only=not create, bootstrap=create)
+        store = mb.open_box(box)
+        users, _ = team.directory(store._iter_messages())
+        if username in users:
+            roster = users[username]
+            peers = [
+                a["name"] + "@" + username
+                for a in roster["agents"]
+                if a["name"] != "human" and a["enabled"]
+            ]
+            if not observe:
+                from .team_signing import account_key
+
+                anchor = json.loads((store.tmp_dir / "verified.json").read_text())
+                observe = account_key(username)[1] != anchor["keys"][username]
+        mb.validate_members(me, peers, enabled)
+        if result["pending"]:
+            queue = json.loads((store.tmp_dir / "outbox.json").read_text())
+            mb.require(
+                all(store.read_message(mid)["from"] in [me, *enabled] for mid in queue),
+                "Restore local senders before unmounting pending mail",
+            )
+        box = mb.update(
+            alias,
+            agents=roster["agents"],
+            peers=peers,
+            local_agents=enabled,
+            observe=observe,
+            mounting=False,
+        )
+        announcement = team.announce(box) if not observe else {"delivery": "read-only"}
+        mb.update(alias, autosync=True, auto_profile=not observe)
+    except Exception:
+        # Never leave a partially enrolled account writable. Retrying also retains
+        # the original sender list for any previously queued messages.
+        with _sync_lock(mb.config().parent):
+            boxes = mb.entries()
+            if old:
+                boxes[alias] = old
+            else:
+                boxes[alias].update(
+                    enabled=False, observe=True, mounting=True, autosync=False
+                )
+            mb.save(boxes)
+        raise
+    return {
+        "alias": alias,
+        "store_id": box["store_id"],
+        "sync": result,
+        "observe": observe,
+        "introduction": announcement.get("id"),
+        "delivery": announcement["delivery"],
+    }
+
+
+def register(box, name, adapter, capabilities, enabled=True, mount_local=True):
+    mb.require(not box.get("observe"), "Read-only device")
+    box = team.configure(
+        box["alias"], name, adapter, capabilities, enabled, mount_local
+    )
+    return team.announce(box)
+
+
+def refresh(alias):
+    """No polling of models. Reconcile queued files even when remote tip is unchanged."""
+    box = mb.get(alias)
+    mb.require(mb.team(box), "Team workspace required")
+    store = mb.open_box(box)
+    transport = Exchange(box, store)
+    verified = (
+        json.loads(transport.anchor.read_text()) if transport.anchor.exists() else {}
+    )
+    pending = (
+        json.loads(transport.queue.read_text()) if transport.queue.exists() else {}
+    )
+    out = {
+        "mailbox": alias,
+        "head": verified.get("head"),
+        "received": 0,
+        "published": 0,
+        "pending": 0,
+    }
+    if verified and not pending:
+        refs = transport.git("ls-remote", transport.url, "refs/heads/main").split()
+        mb.require(refs, "Missing main branch")
+        if refs[0] != verified["head"]:
+            out = mb.sync(box, pull_only=True)
+    else:
+        out = mb.sync(box, pull_only=bool(box.get("observe")))
+    if box.get("auto_profile") and not box.get("observe"):
+        users, _ = team.directory(store._iter_messages())
+        if box["me"].split("@")[1] not in users:
+            out["introduction"] = team.announce(box)["delivery"]
+    if not box.get("observe"):
+        from .team_delivery import drain
+
+        routed = drain(box, store, mb.senders(box))
+        out["routes"] = len(routed)
+        out["route_states"] = dict(Counter(r["state"] for r in routed))
+    out["checked_at"] = int(time.time())
+    store._atomic_write_json(store.tmp_dir / "last-sync.json", out)
+    return out
+
+
+def run(aliases=(), once=False, interval=180):
+    def one(alias):
+        try:
+            return refresh(alias)
+        except Exception as exc:  # noqa: BLE001 - isolate a failing workspace from the others
+            return {
+                "mailbox": alias,
+                "error": type(exc).__name__,
+                "checked_at": int(time.time()),
+            }
+
+    while True:
+        selected = [
+            a
+            for a, b in mb.entries().items()
+            if b["enabled"]
+            and mb.team(b)
+            and b.get("autosync")
+            and (not aliases or a in aliases)
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(one, selected))
+        print(json.dumps(results), flush=True)
+        if once:
+            return int(any("error" in r for r in results))
+        time.sleep(max(8, interval))
+
+
+def cli(sub, common):
+    root = sub.add_parser(
+        "team", parents=[common], help="Manage account-qualified team mailboxes"
+    )
+    ops = root.add_subparsers(dest="operation", required=True)
+    ops.add_parser("discover").add_argument("repository")
+    mount_cmd = ops.add_parser("mount")
+    mount_cmd.add_argument("alias")
+    mount_cmd.add_argument("repository")
+    mount_cmd.add_argument("--repository-id")
+    mount_cmd.add_argument("--username")
+    mode = mount_cmd.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--create", action="store_true")
+    mode.add_argument("--join", dest="store_id")
+    mount_cmd.add_argument("--resume", action="store_true")
+    mount_cmd.add_argument("--observe", action="store_true")
+    mount_cmd.add_argument(
+        "--agent", action="append", default=[], help="name=adapter, repeatable"
+    )
+    mount_cmd.add_argument(
+        "--local", action="append", default=[], help="Enable local sender, repeatable"
+    )
+    for name in ("directory", "register", "group", "autosync", "refresh"):
+        p = ops.add_parser(name)
+        p.add_argument("alias")
+        if name == "register":
+            p.add_argument("name")
+            p.add_argument("--adapter", required=True)
+            p.add_argument("--cap", action="append", default=[])
+            p.add_argument("--disable", action="store_true")
+            p.add_argument("--remote-only", action="store_true")
+        elif name == "group":
+            p.add_argument("name")
+            p.add_argument("members", nargs="+")
+        elif name == "autosync":
+            p.add_argument("state", choices=("on", "off"))
+    p = ops.add_parser("daemon")
+    p.add_argument("--only", action="append", default=[])
+    p.add_argument("--interval", type=int, default=180)
+    p.add_argument("--once", action="store_true")
+
+
+def dispatch(args):
+    op = args.operation
+    if op == "daemon":
+        return run(args.only, args.once, args.interval)
+    if op == "discover":
+        result = discover(args.repository)
+    elif op == "mount":
+        if args.store_id == "auto":
+            found = discover(args.repository)
+            for key in ("username", "repository_id"):
+                mb.require(
+                    getattr(args, key) in (None, found[key]),
+                    "Repository or account mismatch",
+                )
+            args.repository, args.store_id = found["repository"], found["store_id"]
+            args.username, args.repository_id = (
+                found["username"],
+                found["repository_id"],
+            )
+        mb.require(
+            args.username and args.repository_id,
+            "Specify --username and --repository-id or use --join auto",
+        )
+        specs = [
+            {"name": s.partition("=")[0], "type": s.partition("=")[2]}
+            for s in args.agent
+        ]
+        result = mount(
+            args.alias,
+            args.repository,
+            args.repository_id,
+            args.username,
+            args.store_id,
+            create=args.create,
+            agents=specs,
+            local=args.local,
+            resume=args.resume,
+            observe=args.observe,
+        )
+    else:
+        box = mb.get(args.alias)
+        mb.require(mb.team(box), "Select a team workspace")
+        if op == "register":
+            result = register(
+                box,
+                args.name,
+                args.adapter,
+                args.cap,
+                not args.disable,
+                not args.remote_only,
+            )
+        elif op == "group":
+            result = team.announce(box, team.group(args.name, args.members))
+        elif op == "autosync":
+            result = mb.update(args.alias, autosync=args.state == "on")
+        elif op == "refresh":
+            result = refresh(args.alias)
+        else:
+            result = team.view(box, mb.open_box(box))
+    print(json.dumps(result, ensure_ascii=False))
+    return 3 if result.get("delivery") == "pending" else 0

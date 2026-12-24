@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 
+from . import team as directory
 from .ids import generate_id
 from .store import ExternalStore, ValidationError, resolve_home
 from .sync import _sync_lock
@@ -12,6 +13,31 @@ from .sync import _sync_lock
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*")
 ID = re.compile(r"[A-Z0-9]{26}")
+
+
+TEAM_MODE = directory.MODE
+
+
+def team(box):
+    return directory.address(box["me"])
+
+
+def senders(box):
+    return [box["me"], *box.get("local_agents", [])]
+
+
+def contacts(box, store):
+    return directory.targets(box, store) if team(box) else box["peers"]
+
+
+def reply_scope(author, to, parent_author, parent_to, refs=()):
+    if directory.broadcast(parent_to[0]):
+        return (
+            author != parent_author
+            and to == [parent_author]
+            and directory.includes(parent_to[0], author, refs)
+        )
+    return {author, *to} == {parent_author, *parent_to}
 
 
 def require(ok, reason):
@@ -47,7 +73,7 @@ def entries():
                 type(box["enabled"]) is bool and type(box["peers"]) is list,
                 "Bad mailbox policy",
             )
-            validate_members(box["me"], box["peers"])
+            validate_members(box["me"], box["peers"], box.get("local_agents", []))
             for key in ("store_id", "repository_id", "repository"):
                 value = str(box[key]).lower()
                 require(value not in seen, "duplicate mailbox binding")
@@ -57,8 +83,21 @@ def entries():
         raise ValidationError("Invalid local mailbox registry") from exc
 
 
-def validate_members(me, peers):
+def validate_members(me, peers, local_agents=()):
     names = [me, *peers]
+    if directory.address(me):
+        require(
+            len(set(names)) == len(names) and all(directory.address(n) for n in names),
+            "Use unique agent@github-login addresses",
+        )
+        require(
+            all(
+                a in peers and a.split("@")[1] == me.split("@")[1] for a in local_agents
+            ),
+            "Local agents must belong to this account",
+        )
+        return
+    require(not local_agents, "Local agents require a team mailbox")
     require(
         peers
         and len(set(names)) == len(names)
@@ -82,13 +121,23 @@ def location(sid):
     return root
 
 
-def bind(alias, repository, repository_id, me, peers, store_id=None):
+def bind(
+    alias,
+    repository,
+    repository_id,
+    me,
+    peers,
+    store_id=None,
+    local_agents=(),
+    *,
+    mounting=False,
+):
     require(NAME.fullmatch(alias) and alias not in ("internal", "all"), "Invalid alias")
     require(
         REPO.fullmatch(repository) and str(repository_id).isdigit(),
         "Invalid GitHub repository",
     )
-    validate_members(me, peers)
+    validate_members(me, peers, local_agents)
     sid = store_id or generate_id()
     home = location(sid)
     path = config()
@@ -107,20 +156,25 @@ def bind(alias, repository, repository_id, me, peers, store_id=None):
             require(
                 json.loads(original.read_text())["store_id"] != sid, "Internal store ID"
             )
-        box = dict(
-            alias=alias,
-            repository=repository,
-            repository_id=str(repository_id),
-            store_id=sid,
-            me=me,
-            peers=peers,
-            enabled=True,
-        )
+        box = {
+            "alias": alias,
+            "repository": repository,
+            "repository_id": str(repository_id),
+            "store_id": sid,
+            "me": me,
+            "peers": peers,
+            "enabled": True,
+        }
         home.mkdir(parents=True, mode=0o700)
         store = ExternalStore(home, node="local")
         store.init()
         meta = json.loads(store.meta_path.read_text())
         meta.update(store_id=sid, external=True, repository_id=str(repository_id))
+        if team(box):
+            if mounting:
+                box.update(mounting=True, observe=True)
+            box["local_agents"] = list(local_agents)
+            meta["addressing"] = TEAM_MODE
         store._atomic_write_json(store.meta_path, meta)
         boxes[alias] = box
         save(boxes)
@@ -173,20 +227,31 @@ def validate_outgoing(store, msg):
                 p for b in entries().values() for p in b["peers"] if p != "human"
             }
             require(
-                not any(n.split("#")[0] in external for n in msg.to + msg.cc),
+                not any(
+                    n.split("#")[0] in external
+                    or directory.address(n.split("#")[0])
+                    or directory.broadcast(n)
+                    for n in [msg.from_agent, *msg.to, *msg.cc]
+                ),
                 "External recipient requires --mailbox",
             )
         return
     require(get(box["alias"]) == box, "Mailbox changed")
+    require(not box.get("observe") and not box.get("mounting"), "Read-only device")
     require(
-        msg.from_agent == box["me"] and len(msg.to) == 1 and msg.to[0] in box["peers"],
+        msg.from_agent in senders(box)
+        and len(msg.to) == 1
+        and msg.to[0] != msg.from_agent
+        and (
+            msg.to[0] in contacts(box, store) or (team(box) and msg.to[0] == box["me"])
+        ),
         "Select one contact in this mailbox",
     )
     require(
         not (
             msg.cc
-            or msg.target_session
-            or msg.refs
+            or (msg.target_session and not team(box))
+            or (msg.refs and not (team(box) and msg.refs == [directory.DIRECTORY]))
             or msg.plan_id
             or msg.touched_files
             or msg.branch
@@ -211,11 +276,19 @@ def validate_outgoing(store, msg):
         parent = store.read_message(msg.reply_to)
         require(
             msg.thread_id == parent["thread_id"]
-            and set([msg.from_agent, *msg.to]) == set([parent["from"], *parent["to"]]),
+            and reply_scope(
+                msg.from_agent,
+                msg.to,
+                parent["from"],
+                parent["to"],
+                parent.get("refs", []),
+            ),
             "Wrong reply scope",
         )
     else:
         require(msg.thread_id == msg.id, "Use reply_to in the original mailbox")
+    if team(box):
+        directory.prepare(box, store, msg)
 
 
 def tag(box, item):
@@ -227,7 +300,9 @@ def sync(box, pull_only=False, bootstrap=False):
 
     store = open_box(box)
     with _sync_lock(store.home):
-        return Exchange(box, store).run(pull_only, bootstrap)
+        return Exchange(box, store).run(
+            pull_only or bool(box.get("observe")), bootstrap
+        )
 
 
 def deliver(box, msg):

@@ -11,6 +11,7 @@ os.environ['HOME']=str(temp.resolve())
 os.environ.pop('AGENT_MAIL_HOME',None)
 from agent_mail.mailboxes import bind
 bind('chelsea','owner/sample',123,'human',['partner'])
+bind('de','owner/team',124,'human@alice',['cc@alice','cc@bob'],local_agents=['cc@alice'])
 store = MailStore()
 store.init()
 for sender, typ, title, text in [
