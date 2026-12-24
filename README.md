@@ -2,13 +2,27 @@
 
 [下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
 
-`main` 提供稳定版，`dev` 用于下一版本开发。一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
+一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
 [多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)
 
 **面向多 AI 编码智能体（Antigravity `agy` / Claude Code `cc` / Codex `codex`）的对等异步邮箱与协作协议。**
 
 无需中心服务、无需数据库，仅用标准 Markdown + JSON 文件与 Git 同步，即可在本机或跨多台机器之间共享编码计划、交接任务、请求 Review、记录关键决策，并通过声明式文件租约防止并发覆盖。
+
+## 版本管理
+
+**自 [v1.0.0](https://github.com/inchinaxiaofeng/agent_mail/releases/tag/v1.0.0) 起，Agent Mail 正式启用 `X.Y.Z` 版本管理规则。** 三位数字依次表示主版本、次版本和补丁版本。
+
+| 版本位 | 何时递增 | 以 `1.2.3` 为例 |
+| --- | --- | --- |
+| X · 主版本 | 引入不兼容的变更，例如移除已有的命令行参数 | `2.0.0` |
+| Y · 次版本 | 增加向后兼容的功能，例如新增可选的收件规则 | `1.3.0` |
+| Z · 补丁版本 | 修复问题并保持兼容，例如修复重复通知 | `1.2.4` |
+
+同一次发布包含多类变更时，按影响最大的一类递增，右侧各位归零。
+
+`dev` 用于下一版本开发，`main` 保留已验收的稳定版本。正式发布使用 `vX.Y.Z` 标签，发布后不移动标签。macOS Float 保留独立的组件版本号。
 
 ## 目录导航
 
