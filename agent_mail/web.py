@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 import webbrowser
 
-from . import __version__
+from . import __version__, afk
 from .models import MESSAGE_TYPES, PLAN_STATUSES, Message, parse_iso, utc_now
 from .store import (
     AgentMailError,
@@ -282,8 +282,9 @@ def _needs_attention(
     is_read: bool,
     is_acked: bool,
     is_archived: bool,
+    replies=None,
 ) -> bool:
-    if is_archived:
+    if is_archived or (replies is not None and replies.is_replied(msg, agent_id)):
         return False
     if not _is_addressed_to(msg, agent_id, agent_plans):
         return False
@@ -345,6 +346,23 @@ def _inherit_reply_recipients(parent: Message, from_agent: str) -> List[str]:
 # ----------------------------------------------------------------------
 
 
+def _mail_counts(store, agent_id, messages, replies):
+    read, acked, archived = store._load_merged_cursor(agent_id)
+    plans = store._plan_ids_for_agent(agent_id)
+    unread = attention = pending_ack = 0
+    for msg in messages:
+        if msg.id in archived or not _is_addressed_to(msg, agent_id, plans):
+            continue
+        seen, done, _ = _message_flags(msg, agent_id, read, acked, archived)
+        unread += int(not seen)
+        if replies.is_replied(msg, agent_id):
+            pending_ack += int(not done)
+        elif not seen or (not done and (msg.expects_reply or msg.type in ATTENTION_TYPES)):
+            attention += 1
+    return {"unread": unread, "attention": attention, "awaiting_ack": pending_ack,
+            "total_messages": len(messages)}
+
+
 class AgentMailWebAPI:
     """Stateless REST API service backed by MailStore."""
 
@@ -359,21 +377,8 @@ class AgentMailWebAPI:
     def get_overview(self, agent: Optional[str] = None) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
         all_msgs = list(self.store._iter_messages(reverse=True))
-        read_ids, acked_ids, archived_ids = self.store._load_merged_cursor(agent_id)
-        agent_plans = self.store._plan_ids_for_agent(agent_id)
-
-        attention_count = 0
-        unread_count = 0
-        for msg in all_msgs:
-            is_read, is_acked, is_archived = _message_flags(
-                msg, agent_id, read_ids, acked_ids, archived_ids
-            )
-            if not is_archived and _is_addressed_to(msg, agent_id, agent_plans):
-                if not is_read:
-                    unread_count += 1
-                if _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived):
-                    attention_count += 1
-
+        counts = _mail_counts(self.store, agent_id, all_msgs, _build_reply_lookup(all_msgs))
+        counts.pop("awaiting_ack")  # Only the mailbox list exposes this separate counter.
         active_plans = self.store.list_plans(status="active")
         active_claims = self.store.list_claims(include_inactive=False)
         claim_conflicts = self.store.detect_claim_conflicts()
@@ -383,14 +388,13 @@ class AgentMailWebAPI:
             "home": str(self.store.home),
             "node": self.store.node,
             "default_agent": self.default_agent,
+            "afk": afk.status(self.store.home),
             "agent": agent_id,
             "version": __version__,
             "git": _get_git_status(self.store.home),
             "claim_conflicts": claim_conflicts,
             "counts": {
-                "attention": attention_count,
-                "unread": unread_count,
-                "total_messages": len(all_msgs),
+                **counts,
                 "active_plans": len(active_plans),
                 "active_claims": len(active_claims),
                 "claim_conflicts": len(claim_conflicts),
@@ -453,7 +457,7 @@ class AgentMailWebAPI:
                 if is_archived or not _is_addressed_to(msg, agent_id, agent_plans):
                     continue
             elif clean_view == "attention":
-                if not _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived):
+                if not _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived, reply_lookup):
                     continue
             elif clean_view == "sent":
                 if msg.from_agent != agent_id:
@@ -1001,6 +1005,10 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
     def _dispatch_api_get(self, segments: List[str], qs: Dict[str, List[str]]) -> Tuple[int, Any]:
         api = self.web_server.api
 
+        if segments == ["api", "mail-revision"]:
+            from .mailbox_api import revision
+            return HTTPStatus.OK, {"revision": revision(self.web_server.store)}
+
         # GET /api/overview
         if segments == ["api", "overview"]:
             return HTTPStatus.OK, api.get_overview(agent=_query_str(qs, "agent"))
@@ -1064,6 +1072,23 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
 
         raise _HTTPError(HTTPStatus.NOT_FOUND, "API endpoint not found", code="not_found")
 
+    def _set_availability(self, body: Dict[str, Any]) -> Tuple[int, Any]:
+        # Local-only compose action. Received messages and sender names never
+        # control availability. Do not create, deliver, archive or ACK mail.
+        host = self.headers.get("Host", "")
+        port = self.web_server.server_port
+        if (self.client_address[0] != "127.0.0.1"
+                or self.web_server.server_address[0] != "127.0.0.1"
+                or host not in (f"127.0.0.1:{port}", f"localhost:{port}")
+                or self.headers.get("Origin") != f"http://{host}"
+                or self.headers.get_content_type() != "application/json"
+                or self.headers.get("X-Agent-Mail-Action") != "availability"
+                or self.web_server.default_agent != "human" or body.get("from_agent") != "human"):
+            raise _HTTPError(HTTPStatus.FORBIDDEN, "Local human UI required", code="forbidden")
+        if set(body) != {"from_agent", "availability_command"}:
+            raise ValidationError("Expected a standalone AFK command")
+        return HTTPStatus.OK, afk.switch(self.web_server.store.home, body["availability_command"])
+
     def _dispatch_api_post(self, segments: List[str]) -> Tuple[int, Any]:
         api = self.web_server.api
 
@@ -1075,6 +1100,17 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # POST /api/messages
         if segments == ["api", "messages"]:
             body = self._read_json_body(allow_empty=False)
+            if "availability_command" in body:
+                return self._set_availability(body)
+            # An already-open older compose view must not send the command as mail.
+            refs = _body_str_list(body, "refs") or []
+            if isinstance(refs, str):
+                refs = refs.split(",")
+            if (self.headers.get("Origin") and body.get("from_agent") == "human"
+                    and not body.get("reply_to")
+                    and (_body_str(body, "subject", "").strip() in afk.COMMANDS
+                         or any(ref.strip() in afk.COMMANDS for ref in refs))):
+                raise ValidationError("请重新载入 Agent Mail，再单独提交 AFK 开关。邮件未发送。")
             return HTTPStatus.CREATED, api.create_message(body)
 
         # POST /api/plans

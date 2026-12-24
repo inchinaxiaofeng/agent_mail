@@ -28,6 +28,8 @@ ADAPTERS = (
     "human",
     "session",
     "codex-desktop",
+    "codex-live",
+    "agy-live",
     "agy-desktop",
     "custom",
     "cli",
@@ -35,6 +37,7 @@ ADAPTERS = (
     "webhook",
     "http",
 )
+LIVE_ADAPTERS = {"codex-live": "codex@", "agy-live": "agy@"}
 SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
@@ -132,6 +135,8 @@ def register(
     tool="",
     project="",
     ttl=0,
+    live_peer=None,
+    live_model="",
 ):
     """Registration is an explicit, local grant. No endpoint is read from shared mail."""
     scope = _scope(box, identity)
@@ -154,6 +159,20 @@ def register(
         _endpoint(url)
         if adapter == "mcp":
             mb.require(SESSION.fullmatch(tool), "Provide the local MCP tool name")
+    if adapter in LIVE_ADAPTERS:
+        snapshot = VerifiedInbox(mb.open_box(box))
+        users, _ = directory(snapshot._iter_messages())
+        active = {a["name"] + "@" + user for user, profile in users.items()
+                  for a in profile["agents"] if a["enabled"]}
+        peers = list(live_peer) if live_peer else ["*"]
+        mb.require(
+            identity.startswith(LIVE_ADAPTERS[adapter]) and identity in active and not new
+            and all(a == "*" or (address(a) and a != identity and a in active) for a in peers)
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", live_model),
+            "Live replies require a matching local identity, directory peers (or *) and a model",
+        )
+    else:
+        mb.require(not live_peer and not live_model, "Live settings require a live adapter")
     if adapter == "codex-desktop":
         mb.require(
             not new
@@ -176,6 +195,20 @@ def register(
         tool=tool,
         project=project,
     )
+    if adapter in LIVE_ADAPTERS:
+        # Mail timestamps have millisecond precision. Remember only existing same-tick
+        # or future-dated mail, so activation never consumes the existing backlog.
+        from datetime import datetime
+        since = time.time()
+        cutoff = int(since * 1000) / 1000
+        initial = [m.id for m, _ in snapshot.messages.values() if m.to == [identity]
+                   and datetime.fromisoformat(m.created_at.replace("Z", "+00:00")).timestamp() >= cutoff]
+        cfg.update(
+            live_peer=["*"] if "*" in peers else sorted(set(peers)),
+            live_model=live_model,
+            since=since,
+            initial_ids=initial,
+        )
     root = _workspace(box, identity)
     mb.require(root.resolve() == root, "Unsafe receiver workspace")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -213,7 +246,7 @@ def _choose(db, scope, msg):
         return None, None, "thread-busy"
     owner = db.execute(
         "SELECT session FROM deliveries WHERE store=? AND identity=? AND thread=? "
-        "AND state IN ('queued','completed','offered') ORDER BY updated DESC LIMIT 1",
+        "AND state IN ('queued','completed','offered','replied','pending-sync') ORDER BY updated DESC LIMIT 1",
         (*scope, msg["thread_id"]),
     ).fetchone()
     # An explicit or previously bound destination is sticky even if offline.
@@ -320,6 +353,10 @@ def _codex(box, event, prompt):
 
 def _dispatch(box, cfg, event):
     adapter = cfg["adapter"]
+    if adapter in LIVE_ADAPTERS:
+        from .team_live import respond
+
+        return respond(box, cfg, event)
     if adapter == "human":
         mailbox_events.notify(box, event["message_id"])
         return "notified"
@@ -438,7 +475,7 @@ class VerifiedInbox(ExternalStore):
 
 
 def drain(box, store, identities):
-    """Route previously verified, direct, unread messages. Never sync or ACK."""
+    """Route verified unread direct messages. Only explicit live replies can publish. Never ACK."""
     mb.require(
         store.mailbox == box and store.home == mb.location(box["store_id"]), "Store binding mismatch"
     )
@@ -456,6 +493,17 @@ def drain(box, store, identities):
             pending = snapshot.list_inbox(identity, unread_only=True, unacked_only=True, limit=0)
             pending_ids = {msg["id"] for msg in pending}
             with db:
+                for row in db.execute(
+                    "SELECT message_id FROM deliveries WHERE store=? AND identity=? AND state='pending-sync'",
+                    scope,
+                ).fetchall():
+                    if any(m.reply_to == row["message_id"] and m.from_agent == identity
+                           for m, _ in snapshot.messages.values()):
+                        db.execute(
+                            "UPDATE deliveries SET state='replied',updated=? WHERE store=? AND "
+                            "identity=? AND message_id=? AND state='pending-sync'",
+                            (time.time(), *scope, row["message_id"]),
+                        )
                 for row in db.execute(
                     "SELECT message_id FROM deliveries WHERE store=? AND identity=? AND state='waiting'",
                     scope,
@@ -475,7 +523,7 @@ def drain(box, store, identities):
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     old = db.execute(
-                        "SELECT state FROM deliveries WHERE store=? AND identity=? AND message_id=?",
+                        "SELECT state,reason FROM deliveries WHERE store=? AND identity=? AND message_id=?",
                         (*scope, mid),
                     ).fetchone()
                     if old and old["state"] != "waiting":
@@ -484,6 +532,8 @@ def drain(box, store, identities):
                         continue
                     sid, cfg, reason = _choose(db, scope, msg)
                     state = "reserved" if sid else "waiting"
+                    if not sid and old and old["reason"] == reason and identity == box["me"]:
+                        continue  # No new routing event for an unchanged human inbox.
                     db.execute(
                         "INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
                         (*scope, mid, msg["thread_id"], sid, state, reason, time.time()),
@@ -528,6 +578,12 @@ def main(argv=None):
             p.add_argument("--adapter", required=True, choices=ADAPTERS)
             for opt in ("thread", "repo", "message", "url", "tool", "project"):
                 p.add_argument("--" + opt, default="")
+            p.add_argument(
+                "--live-peer",
+                action="append",
+                help="Allowed sender (repeatable; omit or pass '*' for all active directory members)",
+            )
+            p.add_argument("--live-model", default="", help="Explicit local live CLI model")
             p.add_argument("--default", action="store_true")
             p.add_argument("--new", action="store_true")
             p.add_argument("--ttl", type=int, default=0)

@@ -1513,6 +1513,13 @@ class AgentMailMCPServer:
 
             try:
                 result = handler(tool_args)
+                if tool_name == "mail_send" and self.default_agent == result.get("from") == "codex":
+                    # The MCP process can serve many threads. Only the host's per-call
+                    # metadata identifies the caller. Never use target_session for this.
+                    meta = params.get("_meta")
+                    if isinstance(meta, dict) and isinstance(meta.get("threadId"), str):
+                        from .desktop import after_send
+                        after_send(self.store, result, caller=meta["threadId"])
                 return _tool_result(result, is_error=False)
             except ClaimConflictError as exc:
                 return _tool_result(

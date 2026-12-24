@@ -357,6 +357,8 @@
       reply_to: m.reply_to || "",
       priority: m.priority || "normal",
       expects_reply: Boolean(m.expects_reply),
+      is_replied: Boolean(m.is_replied),
+      needs_reply: Boolean(m.needs_reply),
       repo: m.repo || "",
       branch: m.branch || "",
       commit: m.commit || "",
@@ -1110,6 +1112,7 @@
     if (ticket !== overviewTicket) return;
     state.overview = data;
     renderOverview();
+    renderComposeAfk();
   }
 
   function renderOverview() {
@@ -1404,7 +1407,7 @@
               ${m.pending ? '<span class="pill pill-expects">待同步</span>' : ""}
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
-              ${m.expects_reply && !m.is_acked ? `<span class="pill pill-expects">needs reply</span>` : ""}
+              ${m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : m.needs_reply ? `<span class="pill pill-expects">needs reply</span>` : ""}
               ${m.plan_id ? `<span class="pill pill-plan-link" data-jump-plan="${escapeHtml(m.plan_id)}" title="Open plan ${escapeHtml(m.plan_id)}">#${escapeHtml(m.plan_id)}</span>` : ""}
               ${m.branch ? `<span class="pill pill-branch">${escapeHtml(m.branch)}</span>` : ""}
               ${m.is_acked ? `<span class="pill pill-acked">&#10003; acked</span>` : ""}
@@ -1695,7 +1698,7 @@
             <div class="thread-msg-pills">
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
-              ${m.expects_reply ? `<span class="pill pill-expects">expects reply</span>` : ""}
+              ${m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : m.needs_reply ? `<span class="pill pill-expects">needs reply</span>` : ""}
               ${
                 m.is_acked
                   ? `<span class="pill pill-acked" title="Acknowledged">&#10003; acked</span>`
@@ -2563,6 +2566,38 @@
     return $$(".modal-overlay").some((m) => !m.hidden);
   }
 
+  // A local action, never a command parsed from incoming messages or replies.
+  function composeAfk() {
+    const refs = splitCsv($("compose-refs").value);
+    const fields = [$("compose-subject").value.trim(), ...refs];
+    const commands = new Set(fields.filter(v => v === "/afk:on" || v === "/afk:off"));
+    if (!commands.size) return {};
+    if (state.persona !== "human") return { error: "请切换到 human 身份操作。" };
+    if (commands.size > 1 || refs.some(v => !commands.has(v)) || $("compose-body").value.trim()
+        || ["repo", "branch", "commit", "files"].some(id => $("compose-" + id).value.trim())) {
+      return { error: "请单独提交一个 AFK 开关，任务和其他引用请另发。草稿已保留。" };
+    }
+    return { command: [...commands][0] };
+  }
+
+  function renderComposeAfk() {
+    if (composeContext?.peers) return;
+    const { command, error } = composeAfk();
+    const el = $("compose-afk");
+    const btn = $("btn-compose-submit");
+    const current = state.overview?.afk;
+    el.hidden = state.persona !== "human" && !error;
+    const label = command === "/afk:on" ? "开启全局 AFK" : "关闭全局 AFK";
+    const status = current ? (current.enabled ? "AFK 已开启" : "AFK 已关闭") : "AFK";
+    el.textContent = error || (command ? label + " · 仅本机，不发送邮件"
+      : status + " · 在主题或 Refs 单填 /afk:on 或 /afk:off，无需收件人");
+    if (!btn.disabled && (error || command || btn.dataset.afk)) {
+      btn.textContent = error ? "检查 AFK 命令" : command ? label : "Send Message";
+      if (error || command) btn.dataset.afk = "true";
+      else delete btn.dataset.afk;
+    }
+  }
+
   // Compose Modal
   function openComposeModal(prefill = {}) {
     if (mail.id === "all") return showToast("请先选择邮箱", "info");
@@ -2601,6 +2636,7 @@
     }
     $("mb-discard").hidden = !saved;
 
+    renderComposeAfk();
     setComposeEditorTab("write");
     renderComposeQuickRecipients();
     renderComposeToChips();
@@ -2674,12 +2710,12 @@
           to: $("mb-recipient").value, subject, body, type: $("compose-type").value,
           expects_reply: $("compose-expects-reply").checked,
         });
-        $("compose-subject").value = $("compose-body").value = "";
-        btn.disabled = false;
-        closeModal("modal-compose", true);
         showDelivery(ctx, res);
         await Promise.allSettled([loadOverview(), loadMessages()]);
+        // Closing re-enables mailbox and identity switching. Release the send guard first.
         mail.sending.delete(ctx.key);
+        btn.disabled = false;
+        closeModal("modal-compose", true);
         if (ctx.id === mail.id) openThread(res.thread_id, res.id, { markRead: false, source: ctx.id });
       } catch (err) {
         showToast("发送未确认，请先核对已发送 · " + err.message, "error");
@@ -2696,6 +2732,37 @@
       renderComposeToChips();
       renderComposeQuickRecipients();
     });
+
+    const { command, error } = composeAfk();
+    if (error) {
+      renderComposeAfk();
+      $("compose-afk").scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (command) {
+      const btn = $("btn-compose-submit");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const result = await apiRequest("/api/messages", {
+          method: "POST",
+          headers: { "X-Agent-Mail-Action": "availability" },
+          body: { from_agent: state.persona, availability_command: command },
+        });
+        if (state.overview) state.overview.afk = result;
+        $("compose-subject").value = "";
+        $("compose-refs").value = "";
+        btn.disabled = false;
+        closeModal("modal-compose", true);
+        showToast(result.enabled ? "全局 AFK 已开启" : "全局 AFK 已关闭", "success", 1500);
+      } catch (err) {
+        showToast("AFK 未确认，请检查状态 · " + err.message, "error", 5000);
+      } finally {
+        btn.disabled = false;
+        renderComposeAfk();
+      }
+      return;
+    }
 
     const subject = $("compose-subject").value.trim();
     if (!state.composeTo.length) {
@@ -2987,12 +3054,19 @@
     await Promise.allSettled(tasks);
   }
 
+  let lastRevision = "", lastCheck = 0;
   async function pollTick() {
     if (state.pollingPaused || document.hidden || state.isPolling || hasOpenModal()) return;
     const typing = isUserTyping();
     state.isPolling = true;
     updatePollIndicator("syncing");
     try {
+      let revision = "";
+      if (state.section === "mail" && !window.amFixture) {
+        const res = await apiRequest("/api/mail-revision").catch(() => null);
+        revision = res?.revision || "";
+        if (revision && revision === lastRevision && Date.now() - lastCheck < 60000) return;
+      }
       await loadOverview();
       if (!typing) {
         if (state.section === "mail") {
@@ -3010,6 +3084,8 @@
               renderThreadDetail({ scrollToBottom: false });
             }
           }
+          lastRevision = revision;
+          lastCheck = Date.now();
         } else if (state.section === "plans") {
           await loadPlans();
         } else if (state.section === "peers") {
@@ -3437,6 +3513,7 @@
       if (composeContext && !$("btn-compose-submit").disabled && confirm("确认丢弃当前邮箱的草稿？"))
         closeModal("modal-compose", true);
     });
+    $("compose-form").addEventListener("input", renderComposeAfk);
     $("compose-form").addEventListener("submit", handleComposeSubmit);
 
     // New Plan Modal interactions

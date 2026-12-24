@@ -2,11 +2,14 @@
 
 import concurrent.futures
 import json
+import os
 import re
+import select
 import subprocess
 import tempfile
 import time
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -272,15 +275,84 @@ def refresh(alias):
         routed = drain(box, store, mb.senders(box))
         out["routes"] = len(routed)
         out["route_states"] = dict(Counter(r["state"] for r in routed))
+        if any(r["state"] in ("replied", "pending-sync") for r in routed):
+            # A live reply has its own push, after the original fetch.
+            out["head"] = json.loads(transport.anchor.read_text())["head"]
+            out["pending"] = len(json.loads(transport.queue.read_text()))
+            out["published"] += sum(r["state"] == "replied" for r in routed)
     out["checked_at"] = int(time.time())
     store._atomic_write_json(store.tmp_dir / "last-sync.json", out)
     return out
 
 
-def run(aliases=(), once=False, interval=180):
+def _delay(box, live, now):
+    """Next remote check; a verified local import makes the inbox immediately due."""
+    tmp = mb.location(box["store_id"]) / "tmp"
+    try:
+        last = (tmp / "last-sync.json").stat().st_mtime
+        if box["alias"] in live:
+            if (tmp / "verified.json").stat().st_mtime > last:
+                return 0
+            if (tmp / "live-reply").exists() and now - (tmp / "live-reply").stat().st_mtime < 180:
+                return max(0, last + 15 - now)
+    except OSError:
+        return 0
+    return max(0, last + 180 - now)
+
+
+def _due(box, live, now):
+    return not _delay(box, live, now)
+
+
+def _wait_live(selected, live, interval):
+    # Watch atomic replacements via the parent directory. Subscribe before
+    # recomputing deadlines, so a concurrent delivery cannot be missed.
+    boxes = [mb.get(a) for a in selected]
+    with ExitStack() as stack:
+        queue = None
+        if hasattr(select, "kqueue"):
+            queue = select.kqueue()
+            stack.callback(queue.close)
+            paths = [mb.config().parent] + [
+                mb.location(b["store_id"]) / "tmp" for b in boxes if b["alias"] in live
+            ]
+            for path in paths:
+                if not path.is_dir():
+                    continue
+                fd = os.open(path, os.O_RDONLY)
+                stack.callback(os.close, fd)
+                queue.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                    fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE)], 0, 0)
+        now = time.time()
+        delays = [max(8, interval)]
+        for box in boxes:
+            retry = Exchange(box, mb.open_box(box)).retry_at()
+            if retry > now:
+                delays.append(retry - now)
+            else:
+                delays.append(max(2, _delay(box, live, now)))
+        if queue is None:
+            time.sleep(min(15, *delays))
+        else:
+            queue.control(None, 1, min(delays))
+
+
+def run(aliases=(), once=False, interval=180, live=()):
     def one(alias):
         try:
-            return refresh(alias)
+            box = mb.get(alias)
+            retry = Exchange(box, mb.open_box(box)).retry_at()
+            if retry > time.time():
+                if live:
+                    return None  # The first rate-limit event was already reported.
+                return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": retry}
+            if live and not retry and not _due(box, live, time.time()):
+                return None
+            result = refresh(alias)
+            if alias in live and result.get("route_states", {}).get("replied"):
+                (mb.location(box["store_id"]) / "tmp" / "live-reply").touch()
+            return result
         except Exception as exc:  # noqa: BLE001 - isolate a failing workspace from the others
             return {
                 "mailbox": alias,
@@ -299,10 +371,22 @@ def run(aliases=(), once=False, interval=180):
         ]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(one, selected))
-        print(json.dumps(results), flush=True)
+        results = [r for r in results if r is not None]
+        if live:
+            # Keep the complete last check in last-sync.json, log only changes.
+            results = [r for r in results if r.get("error") or r.get("received") or r.get("published")
+                       or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
+        if results or not live:
+            print(json.dumps(results), flush=True)
         if once:
             return int(any("error" in r for r in results))
-        time.sleep(max(8, interval))
+        if live:
+            if any("error" in r for r in results):
+                time.sleep(30)
+            else:
+                _wait_live(selected, live, interval)
+        else:
+            time.sleep(max(8, interval))
 
 
 def cli(sub, common):
@@ -343,6 +427,7 @@ def cli(sub, common):
             p.add_argument("state", choices=("on", "off"))
     p = ops.add_parser("daemon")
     p.add_argument("--only", action="append", default=[])
+    p.add_argument("--live", action="append", default=[], help="Adaptive checks for this mailbox")
     p.add_argument("--interval", type=int, default=180)
     p.add_argument("--once", action="store_true")
 
@@ -350,7 +435,7 @@ def cli(sub, common):
 def dispatch(args):
     op = args.operation
     if op == "daemon":
-        return run(args.only, args.once, args.interval)
+        return run(args.only, args.once, args.interval, args.live)
     if op == "discover":
         result = discover(args.repository)
     elif op == "mount":

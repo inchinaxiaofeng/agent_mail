@@ -134,6 +134,7 @@ class _ReplyLookup:
         for m in messages:
             if m.reply_to:
                 self._direct_replies.setdefault((m.reply_to, m.from_agent), set()).add(m.id)
+                continue  # An explicit parent covers that message alone.
             tid = m.thread_id or m.id
             self._by_thread_sender.setdefault((tid, m.from_agent), []).append(m)
 
@@ -144,6 +145,8 @@ class _ReplyLookup:
         direct_ids = self._direct_replies.get((msg.id, clean_agent))
         if direct_ids and any(rid != msg.id for rid in direct_ids):
             return True
+        if "@" in clean_agent:
+            return False  # Signed team messages always have an explicit parent.
         tid = msg.thread_id or msg.id
         candidates = self._by_thread_sender.get((tid, clean_agent))
         if not candidates:
@@ -1554,8 +1557,12 @@ class ExternalStore(MailStore):
     """Only created after registry resolution by the mailbox entry points."""
 
     def send_message(self, *args, **kwargs):
-        from .mailboxes import deliver
         from .sync import _sync_lock
         with _sync_lock(self.home):
-            msg = super().send_message(*args, **kwargs)
-            return deliver(self.mailbox, msg)
+            return self._send_locked(*args, **kwargs)
+
+    def _send_locked(self, *args, **kwargs):
+        """Caller holds the external store sync lock, including any last-minute checks."""
+        from .mailboxes import deliver
+        msg = super().send_message(*args, **kwargs)
+        return deliver(self.mailbox, msg)

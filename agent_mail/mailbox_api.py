@@ -1,5 +1,6 @@
 """UI surface for the local owner's external mailboxes. Never change the server's default store."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -8,8 +9,26 @@ from . import team, team_client
 from .store import ValidationError
 
 
+def revision(store):
+    """Cheap change detector for append-only mail and atomically replaced cursor files."""
+    paths = [store.home / x for x in ("messages", "cursors", "plans", "registry", "claims", "tmp/afk.json")]
+    if store.home == (Path.home() / ".agent_mail").resolve():
+        paths.append(mb.config())
+        for box in mb.entries().values():
+            if box["enabled"]:
+                paths.extend(mb.location(box["store_id"]) / x for x in
+                             ("messages", "cursors", "tmp/outbox.json", "tmp/verified.json"))
+    stamps = []
+    for path in paths:
+        try:
+            stamps.append(path.stat().st_mtime_ns)
+        except FileNotFoundError:
+            stamps.append(0)
+    return hashlib.sha256(str(stamps).encode()).hexdigest()
+
+
 def request(server, body, method):
-    from .web import AgentMailWebAPI
+    from .web import AgentMailWebAPI, _build_reply_lookup, _mail_counts
 
     internal = server.store
     enabled = internal.home == (Path.home() / ".agent_mail").resolve()
@@ -20,26 +39,18 @@ def request(server, body, method):
             row = {k: b[k] for k in ("alias", "store_id", "me", "peers", "repository")}
             store = mb.open_box(b)
             ids = mb.senders(b)
-            contacts = mb.contacts(b, store)
+            messages = list(store._iter_messages())
+            replies = _build_reply_lookup(messages)
+            roster = team.directory(messages) if mb.team(b) else None
+            contacts = team.targets(b, store, roster) if roster else b["peers"]
             row["peers"] = [a for a in contacts if a != b["me"]]
-            total = sum(1 for _ in store._iter_messages())
-            counts = {}
-            for identity in ids:
-                counts[identity] = {
-                    "unread": len(
-                        store.list_inbox(identity, unread_only=True, limit=0)
-                    ),
-                    "attention": AgentMailWebAPI(store, identity).list_messages(
-                        agent=identity, view="attention", limit=1
-                    )["total"],
-                    "total_messages": total,
-                }
+            counts = {identity: _mail_counts(store, identity, messages, replies) for identity in ids}
             row.update(counts[b["me"]])
             if mb.team(b):
                 from .team_delivery import presence
 
                 status = presence(b)
-                row.update(team.view(b, store))
+                row.update(team.view(b, store, roster))
                 for member in row["members"]:
                     for agent in member["agents"]:
                         agent["status"] = status.get(agent["address"], "unknown")

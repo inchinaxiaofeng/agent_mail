@@ -1,7 +1,10 @@
 """Install the current user's timer for enabled, opt-in team workspaces."""
 
+import argparse
+import json
 import os
 import plistlib
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,13 +13,16 @@ LABEL = "local.agent-mail.team-sync"
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--live", action="append", default=[], help="Adaptive checks for this team alias")
+    args = parser.parse_args()
     home = Path.home()
     tool = Path(__file__).resolve().parents[1] / "bin" / "amail"
     dst = home / "Library" / "LaunchAgents" / (LABEL + ".plist")
     dst.parent.mkdir(exist_ok=True, parents=True)
     log = home / "Library" / "Logs" / "AgentMail"
     log.mkdir(mode=0o700, exist_ok=True, parents=True)
-    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    path = f"{home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     job = {
         "Label": LABEL,
         "RunAtLoad": True,
@@ -37,6 +43,22 @@ def main():
         "StandardOutPath": str(log / "team-sync.log"),
         "StandardErrorPath": str(log / "team-sync.err"),
     }
+    if args.live:
+        boxes = json.loads((home / ".config/agent-mail/mailboxes.json").read_text())
+        job.pop("StartInterval")
+        # Live requests have a wall-clock model timeout. Background QoS can
+        # starve the interpreter and its child even before inference begins.
+        job.pop("ProcessType")
+        job["KeepAlive"] = True
+        job["ProgramArguments"].remove("--once")
+        for alias in args.live:
+            box = boxes.get(alias, {})
+            sid = box.get("store_id", "")
+            if not (re.fullmatch("[0-9A-HJKMNP-TV-Z]{26}", sid) and box.get("autosync")
+                    and box.get("enabled") and "@" in box.get("me", "")):
+                parser.error("Enable team sync first")
+            job["ProgramArguments"].extend(["--live", alias])
+
     domain = "gui/" + str(os.getuid())
     with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as f:
         plistlib.dump(job, f)

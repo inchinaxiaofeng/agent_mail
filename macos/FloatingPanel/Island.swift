@@ -21,6 +21,8 @@ struct MailStatus: Equatable {
     static let command = Notification.Name("local.clawdstudio.island.command.v1")
     static let mail = Notification.Name("local.clawdstudio.island.mail.v1")
     var anchor: NSRect?
+    var panelDrag = false
+    var dragAnchor: NSRect?
     var replacesIsland = false
     var focusNavigation = false
     var lastSeen: Date?
@@ -61,8 +63,9 @@ struct MailStatus: Equatable {
     }
 
     static func layout(_ anchor: NSRect, in bounds: NSRect, height: CGFloat,
+                       panelWidth: CGFloat = compactWidth,
                        replacesIsland: Bool = false) -> NSRect {
-        let w = min(width,bounds.width)
+        let w = min(panelWidth, bounds.width)
         let x = max(bounds.minX,min(anchor.midX - w/2,bounds.maxX-w))
         // A capable host vacates the compact frame, but keeps its logical
         // anchor alive. Legacy hosts still need space above the mail panel.
@@ -126,6 +129,7 @@ extension PanelApp {
         if !visible { detach(); return }
         guard let expanded = Island.bool(info["expanded"]), let rect = Island.frame(info["frame"]) else { return }
         island.focusNavigation = Island.bool(info["focusNavigation"]) == true
+        island.panelDrag = Island.bool(info["panelDrag"]) == true
         attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         if expanded && island.presented { present(false) }
     }
@@ -137,6 +141,30 @@ extension PanelApp {
         attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         present(action == "show")
         if action == "show", Island.bool(info["focus"]) == true { panel.focusIsland() }
+    }
+
+    // Preview locally so a heartbeat cannot move the window under the cursor.
+    // Only the final geometry crosses the process boundary.
+    func moveShared(_ point:NSPoint, offset:NSPoint, finished:Bool) {
+        guard island.panelDrag, island.replacesIsland, island.presented, !island.folded,
+              var anchor = island.anchor,
+              let screen = NSScreen.screens.first(where:{ $0.frame.contains(point) }) ?? panel.screen else { return }
+        let b = screen.visibleFrame.insetBy(dx:6,dy:6)
+        let center = min(b.maxX-anchor.width/2,max(b.minX+anchor.width/2,point.x-offset.x))
+        let top = min(b.maxY,max(b.minY+anchor.height,point.y-offset.y))
+        anchor.origin = NSPoint(x:center-anchor.width/2,y:top-anchor.height)
+        island.dragAnchor = anchor
+        resize(requested)
+        guard finished else { return }
+        island.dragAnchor = nil
+        island.anchor = anchor
+        let info = ["source":"mail","frame":NSStringFromRect(panel.frame)]
+        #if TEST
+        island.simulatedPosts.append(info)
+        #else
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("local.clawdstudio.island.move.v1"),object:nil,userInfo:info,deliverImmediately:true)
+        #endif
     }
 
     func navigate(_ direction: String) {
@@ -166,8 +194,9 @@ extension PanelApp {
         island.expiry = timer
         RunLoop.main.add(timer,forMode:.common)
         #endif
+        grip.isHidden = !island.panelDrag || !replacesIsland
+        if grip.isHidden { island.dragAnchor = nil }
         if first {
-            grip.isHidden = true
             if island.folded { present(false) }
         }
         if changed { resize(requested) }
@@ -181,6 +210,8 @@ extension PanelApp {
         guard island.anchor != nil else { return }
         island.expiry?.invalidate()
         island.focusNavigation = false
+        island.panelDrag = false
+        island.dragAnchor = nil
         island.anchor = nil
         island.replacesIsland = false
         island.lastSeen = nil
@@ -204,6 +235,7 @@ extension PanelApp {
         island.startup = false
         if island.anchor == nil { island.standaloneVisible = visible }
         if visible && island.anchor != nil && island.folded { setFolded(false) }
+        if !visible { island.dragAnchor = nil }
         island.presented = visible
         #if !TEST
         if visible {

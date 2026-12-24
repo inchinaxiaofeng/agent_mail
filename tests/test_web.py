@@ -553,12 +553,12 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         self.assertEqual(status, 200)
         self.assertEqual({m["id"] for m in inbox_res["messages"]}, {m1["id"], m3["id"]})
 
-        # Needs Attention for human (m1 review.request/unread + m3 blocker/unread)
+        # m2 directly answered m1. The unread blocker m3 still needs attention.
         status, att_res = self._request_json(
             self.base_url, "GET", "/api/messages", params={"agent": "human", "view": "attention"}
         )
         self.assertEqual(status, 200)
-        self.assertEqual({m["id"] for m in att_res["messages"]}, {m1["id"], m3["id"]})
+        self.assertEqual({m["id"] for m in att_res["messages"]}, {m3["id"]})
 
         # Sent for human (only m2)
         status, sent_res = self._request_json(
@@ -611,12 +611,12 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         self.assertTrue(read_res["message"]["is_read"])
         self.assertFalse(read_res["message"]["is_acked"])
 
-        # m1 is read, but still in attention because review.request + expects_reply and not yet acked
+        # Reading the answered m1 does not reopen it or supply an ACK.
         status, att_after_read = self._request_json(
             self.base_url, "GET", "/api/messages", params={"agent": "human", "view": "attention"}
         )
         self.assertEqual(status, 200)
-        self.assertIn(m1["id"], {m["id"] for m in att_after_read["messages"]})
+        self.assertEqual({m["id"] for m in att_after_read["messages"]}, {m3["id"]})
 
         # Unread filter now excludes m1
         status, unread_res = self._request_json(

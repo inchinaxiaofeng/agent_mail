@@ -4,11 +4,14 @@
   const post = info => window.webkit.messageHandlers.agentMailFloat.postMessage(info);
   if (!$('persona-select') || !$('mail-list') || localStorage.getItem('agent_mail_persona') !== 'human') return;
   const icon = (path,size=17) => '<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="'+path+'"/></svg>';
+  const zoomExpandIcon = 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7';
+  const zoomRestoreIcon = 'M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7';
   const bar = document.createElement('div');
   bar.id = 'am-bar';
   bar.innerHTML = '<span class="am-logo">'+icon('M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6',19)+'</span>'+
     '<strong>Agent Mail</strong><span class="am-role">human</span><span id="am-status"></span>'+
     '<button id="am-compose" title="写信 (C)">'+icon('M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M17 3l4 4M10 14l-1 3 4-1 9-9a1 1 0 0 0 0-1l-4-4a1 1 0 0 0-1 0Z',15)+'写信</button>'+
+    '<button id="am-zoom" title="放大">'+icon(zoomExpandIcon,15)+'</button>'+
     '<button id="am-fold" title="折叠">'+icon('M6 15l6-6 6 6')+'</button>'+
     '<button id="am-hide" title="隐藏 (⌘W)">'+icon('M6 6l12 12M18 6L6 18',16)+'</button>';
   document.body.prepend(bar);
@@ -39,8 +42,19 @@
   $('btn-refresh-mail').title='刷新邮件';
   $('am-compose').onclick=()=>{post({action:'expand'}); $('btn-compose').click(); update();};
   window.amSetFolded=fold=>{root.classList.toggle('am-folded',fold); update();};
+  window.amSetEnlarged=enlarged=>{
+    root.classList.toggle('am-enlarged',enlarged);
+    const btn=$('am-zoom');
+    if(btn){
+      btn.innerHTML=icon(enlarged?zoomRestoreIcon:zoomExpandIcon,15);
+      btn.title=enlarged?'还原':'放大';
+      btn.setAttribute('aria-label',btn.title);
+    }
+    update();
+  };
   window.amHasDraft=()=>window.amBoxDraft || (!$('modal-team').hidden && !$('team-editor').hidden) || !!$('reply-body').value || !$('modal-compose').hidden ||
     ['compose-subject','compose-body','compose-to-input','compose-cc'].some(id=>!!$(id).value);
+  $('am-zoom').onclick=()=>post({action:'zoom'});
   $('am-fold').onclick=()=>post({action:'fold'});
   $('am-hide').onclick=()=>post({action:'hide'});
   $('btn-thread-back').title='返回列表';
@@ -104,6 +118,7 @@
     queued=false;
     localize();
     const folded=root.classList.contains('am-folded');
+    const enlarged=root.classList.contains('am-enlarged');
     const modal=!!q('.modal-overlay:not([hidden])');
     const detail=view.classList.contains('mobile-detail-open') || view.hidden;
     const unread=Number($('count-unread').textContent)||0;
@@ -142,8 +157,8 @@
     const listHeight = rows.reduce((n,v)=>n+v.getBoundingClientRect().height+parseFloat(getComputedStyle(v).marginTop),0);
     const notice = ($('mb-sync-note')?.offsetHeight || 0) + ($('team-tools')?.offsetHeight || 0);
     const headerHeight = bar.offsetHeight + nav.offsetHeight + toolbar.offsetHeight + notice;
-    const h = folded?52:modal?690:detail?638:empty?288+notice:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
-    const key=h+':'+unread;
+    const h = folded?52:enlarged?780:modal?690:detail?638:empty?288+notice:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
+    const key=h+':'+unread+':'+(enlarged?1:0);
     if(last!==key){last=key;post({height:h});}
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }

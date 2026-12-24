@@ -7,7 +7,10 @@ let home = URL(string: CommandLine.arguments[1])!
 #else
 let home = URL(string: "http://127.0.0.1:8765/")!
 #endif
-let width: CGFloat = 390
+let compactWidth: CGFloat = 390
+let enlargedWidth: CGFloat = 940
+let compactMaxHeight: CGFloat = 712
+let enlargedMaxHeight: CGFloat = 820
 
 final class HUD: NSPanel {
     var editing = false
@@ -73,33 +76,67 @@ final class MailWebView: WKWebView {
 final class Grip: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+    weak var owner: PanelApp?
+    private var grab: (start:NSPoint, offset:NSPoint)?
+    private var dragging = false
+
     override func mouseDown(with event: NSEvent) {
-        NSCursor.closedHand.push()
-        window?.performDrag(with: event)
-        NSCursor.pop()
+        guard let window, let owner else { return }
+        if owner.island.anchor == nil {
+            NSCursor.closedHand.push()
+            window.performDrag(with:event)
+            NSCursor.pop()
+            return
+        }
+        let point = window.convertPoint(toScreen:event.locationInWindow)
+        grab = (point,NSPoint(x:point.x-window.frame.midX,y:point.y-window.frame.maxY))
+        dragging = false
+    }
+    override func mouseDragged(with event:NSEvent) {
+        guard let grab, let window else { return }
+        let point = window.convertPoint(toScreen:event.locationInWindow)
+        guard dragging || hypot(point.x-grab.start.x,point.y-grab.start.y) > 3 else { return }
+        dragging = true
+        owner?.moveShared(point,offset:grab.offset,finished:false)
+    }
+    override func mouseUp(with event:NSEvent) {
+        defer { grab = nil; dragging = false }
+        guard dragging, let grab, let window else { return }
+        owner?.moveShared(window.convertPoint(toScreen:event.locationInWindow),offset:grab.offset,finished:true)
     }
 }
 
 final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
-    let panel = HUD(contentRect: NSRect(x: 0, y: 0, width: width, height: 90),
+    let panel = HUD(contentRect: NSRect(x: 0, y: 0, width: compactWidth, height: 90),
                     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let island = Island()
     let glass = NSGlassEffectView()
     lazy var item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let menu = NSMenu()
+    var zoomItem: NSMenuItem?
     let grip = Grip()
     let offline = NSTextField(wrappingLabelWithString: "正在连接 Agent Mail…")
     var requested: CGFloat = 90
+    var enlarged = false
+    var currentWidth: CGFloat { island.folded ? compactWidth : (enlarged ? enlargedWidth : compactWidth) }
+    var maxPanelHeight: CGFloat { enlarged ? enlargedMaxHeight : compactMaxHeight }
     var web: WKWebView!
     var retry: Timer?
     var moving = false
     var booted = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String {
+            menu.addItem(withTitle:"Agent Mail Float " + version, action:nil, keyEquivalent:"")
+            menu.addItem(.separator())
+        }
         for (name, action) in [("显示 / 隐藏", #selector(toggle)), ("折叠 / 展开", #selector(fold)),
+                               ("放大悬浮窗", #selector(toggleEnlarged)),
                                ("移回屏幕边缘", #selector(reset)), ("重新载入", #selector(reloadIfSafe)),
                                ("在浏览器中打开", #selector(browser)), ("退出 Agent Mail Float", #selector(quit))] {
-            menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
+            let entry = menu.addItem(withTitle: name, action: action, keyEquivalent: "")
+            entry.target = self
+            if action == #selector(toggleEnlarged) { zoomItem = entry }
         }
         #if !TEST
         item.button?.target = self
@@ -123,7 +160,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false // Avoid WindowServer’s outer stroke around the glass.
         panel.delegate = self
         panel.acceptsMouseMovedEvents = true
         glass.frame = panel.contentView!.bounds
@@ -131,6 +168,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         glass.layer?.cornerCurve = .continuous
         glass.style = .regular
         glass.cornerRadius = 26
+        glass.layer?.cornerRadius = glass.cornerRadius
+        glass.layer?.masksToBounds = true
         #if compiler(>=6.4)
         if #available(macOS 27.0, *) { glass.effectIsInteractive = true }
         #endif
@@ -169,7 +208,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         offline.alignment = .center
         offline.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         root.addSubview(offline)
-        grip.frame = NSRect(x: 0, y: root.bounds.height - 52, width: 102, height: 52)
+        grip.owner = self
+        grip.frame = NSRect(x: 0, y: root.bounds.height - 52, width: 118, height: 52)
         grip.autoresizingMask = [.minYMargin]
         grip.toolTip = "按住移动 Agent Mail"
         root.addSubview(grip)
@@ -249,7 +289,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             offline.isHidden = true
             web.isHidden = false
             if first && island.folded { setFolded(true) }
-            if island.folded == (height == 52) { resize(min(712, max(52, ceil(height)))) }
+            if first && enlarged { syncEnlarged() }
+            if island.folded == (height == 52) { resize(min(maxPanelHeight, max(52, ceil(height)))) }
         }
         if let success = m["overview"] as? Bool {
             recordCount(success ? m["unread"] as? Int : nil)
@@ -257,6 +298,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         switch m["action"] as? String {
         case "hide": present(false)
         case "fold": fold()
+        case "zoom": toggleEnlarged()
         case "expand": setFolded(false); present(true)
         default: break
         }
@@ -284,41 +326,35 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         guard let screen = NSScreen.screens.first else { return }
         let bounds = screen.visibleFrame
         let clawd = !NSRunningApplication.runningApplications(withBundleIdentifier: "local.clawdstudio.float").isEmpty
-        let x = clawd ? bounds.minX + 18 : bounds.maxX - width - 18
+        let x = clawd ? bounds.minX + 18 : bounds.maxX - currentWidth - 18
         place(NSPoint(x:x, y:bounds.maxY - 64), on:screen)
     }
     func place(_ point:NSPoint, on screen:NSScreen) {
         let bounds = screen.visibleFrame.insetBy(dx: 5, dy: 5)
+        let w = min(currentWidth, bounds.width)
         let h = min(requested, bounds.height)
-        let x = max(bounds.minX, min(point.x, bounds.maxX - width))
+        let x = max(bounds.minX, min(point.x, bounds.maxX - w))
         let y = max(bounds.minY, min(point.y, bounds.maxY) - h)
-        let frame = NSRect(x:x, y:y, width:width, height:h)
+        let frame = NSRect(x:x, y:y, width:w, height:h)
         apply(frame)
     }
     func apply(_ frame: NSRect) {
-        // Match the shared island. Preserve the native rim when expanded,
-        // clipping the outside stroke only on the standalone compact bar.
+        // Keep the backdrop and WebKit inside the same continuous contour.
         let compact = frame.height == 52
-        let raised = !compact
-        if panel.hasShadow != raised { panel.hasShadow = raised }
         let radius: CGFloat = compact ? 25 : 26
-        if glass.cornerRadius != radius {
-            glass.cornerRadius = radius
-            glass.layer?.cornerRadius = compact ? radius : 0
-            glass.layer?.masksToBounds = compact
-        }
+        glass.cornerRadius = radius
+        glass.layer?.cornerRadius = radius
         if panel.frame != frame {
             moving = true
             panel.setFrame(frame, display:true)
-            panel.invalidateShadow()
             moving = false
         }
     }
     func resize(_ height:CGFloat) {
         requested = height
-        if let anchor = island.anchor, let screen = Island.screen(anchor) {
+        if let anchor = island.dragAnchor ?? island.anchor, let screen = Island.screen(anchor) {
             apply(Island.layout(anchor, in:screen.visibleFrame.insetBy(dx:5,dy:5),
-                                height:height, replacesIsland:island.replacesIsland))
+                                height:height, panelWidth:currentWidth, replacesIsland:island.replacesIsland))
         } else if let screen = panel.screen ?? NSScreen.main {
             place(NSPoint(x:panel.frame.minX, y:panel.frame.maxY), on:screen)
         }
@@ -344,6 +380,24 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             menu.popUp(positioning:nil, at:NSPoint(x:0, y:button.bounds.height), in:button)
         } else { toggle() }
     }
+    func syncEnlarged() {
+        zoomItem?.title = enlarged ? "还原悬浮窗" : "放大悬浮窗"
+        if booted {
+            web.evaluateJavaScript("window.amSetEnlarged?.(\(enlarged ? "true" : "false"))")
+        }
+    }
+    func setEnlarged(_ value: Bool) {
+        if value && island.folded {
+            setFolded(false)
+        }
+        enlarged = value
+        syncEnlarged()
+        if !island.folded {
+            resize(enlarged ? min(maxPanelHeight, max(requested, 780)) : min(maxPanelHeight, requested))
+        }
+        present(true)
+    }
+    @objc func toggleEnlarged() { setEnlarged(!enlarged) }
     @objc func fold() {
         if island.anchor != nil { toggle(); return }
         setFolded(!island.folded)
