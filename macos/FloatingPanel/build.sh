@@ -1,7 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-target="../Agent Mail Float.app"
+# An existing installation may live outside the checkout. Build from this
+# repository even when replacing that copy, leaving any live drafts alone.
+output_dir="${AGENT_MAIL_FLOAT_DIR:-$(dirname "$PWD")}"
+[[ "$output_dir" = /* && -d "$output_dir" ]] || { echo "Expected an existing absolute output directory" >&2; exit 2; }
+target="$output_dir/Agent Mail Float.app"
 if [[ -n "${1:-}" && "$1" != "--test" ]]; then echo "usage: $0 [--test]" >&2; exit 2; fi
 opts=(-O)
 temp=$(mktemp -d "$PWD/.build.XXXXXXXX")

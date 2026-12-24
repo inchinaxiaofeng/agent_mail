@@ -64,7 +64,7 @@ extension PanelApp {
                 try await wait("document.querySelectorAll('#mail-list .msg-card').length===4 && !!document.querySelector('#am-bar')")
                 _ = try await web.evaluateJavaScript("window.I=id=>document.getElementById(id);window.Q=s=>document.querySelector(s);true")
                 try await wait("I('persona-select').value==='human' && I('persona-select').disabled && I('count-unread').textContent==='4'")
-                try await wait("Q('#am-bar .mb-pick')?.options.length===4 && Q('.mb-pick').getBoundingClientRect().left>102")
+                try await wait("!!I('am-zoom') && Q('#am-bar .mb-pick')?.options.length===4 && Q('.mb-pick').getBoundingClientRect().left>118 && I('am-bar').scrollWidth<=390")
                 try await wait("!Q('.mb-panel') && Q('#mail-list .msg-card .mb-source') && I('am-compose').disabled && I('am-nav').offsetHeight>0","window.originalList=I('mail-list');Q('.mb-pick').value='all';Q('.mb-pick').dispatchEvent(new Event('change'))")
                 try await wait("I('mail-list')===originalList && Q('.list-empty-state') && innerHeight===288 && I('am-nav').offsetHeight>0 && !I('am-compose').disabled","Q('.mb-pick').selectedIndex=2;Q('.mb-pick').dispatchEvent(new Event('change'))")
                 try await snap("external")
@@ -79,7 +79,7 @@ extension PanelApp {
                 try await wait("I('modal-compose').hidden && !Q('.mb-pick').disabled", "Q('#compose-form [data-close-modal]').click()")
                 try await wait("I('mail-list')===originalList && document.querySelectorAll('#mail-list .msg-card').length===4 && !I('am-compose').disabled","Q('.mb-pick').value='internal';Q('.mb-pick').dispatchEvent(new Event('change'))")
                 guard let glass = panel.contentView as? NSGlassEffectView else { fatalError("no glass") }
-                precondition(glass.cornerRadius == 26 && glass.layer?.cornerCurve == .continuous && panel.hasShadow)
+                precondition(glass.cornerRadius == 26 && glass.layer?.cornerCurve == .continuous && !panel.hasShadow)
                 #if compiler(>=6.4)
                 if #available(macOS 27.0, *) { precondition(glass.effectIsInteractive) }
                 #endif
@@ -143,6 +143,33 @@ extension PanelApp {
                 panel.alphaValue = 0
                 panel.orderFrontRegardless()
                 precondition(!panel.handleIslandKey(shortcut(48)))
+                var movable = replacing(host(true)).userInfo!
+                movable["panelDrag"] = true
+                let dragHost = Notification(name:Island.host,userInfo:movable)
+                hostChanged(dragHost)
+                precondition(!grip.isHidden && glass.layer?.masksToBounds == true &&
+                             glass.layer?.cornerRadius == 26 && !panel.hasShadow)
+                let origin = panel.frame
+                let first = NSPoint(x:origin.minX+53,y:origin.maxY-24)
+                let last = NSPoint(x:first.x+52,y:first.y-31)
+                let initial = island.simulatedPosts.count
+                @MainActor func dragEvent(_ type:NSEvent.EventType, _ point:NSPoint) {
+                    let event = NSEvent.mouseEvent(with:type,location:panel.convertPoint(fromScreen:point),
+                        modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                        windowNumber:panel.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+                    panel.sendEvent(event)
+                }
+                dragEvent(.leftMouseDown,first)
+                dragEvent(.leftMouseDragged,last)
+                hostChanged(dragHost)
+                resize(requested)
+                precondition(panel.frame == origin.offsetBy(dx:52,dy:-31) && island.simulatedPosts.count == initial)
+                dragEvent(.leftMouseUp,last)
+                let drop = island.simulatedPosts.last!
+                precondition(island.simulatedPosts.count == initial+1 && Set(drop.keys) == ["source","frame"] &&
+                             drop["source"] as? String == "mail" && Island.frame(drop["frame"]) == panel.frame &&
+                             island.status.expanded && island.dragAnchor == nil)
+                print("OK Mail title drag survives heartbeat, sends one drop and clips expanded glass")
                 var attached = host(true).userInfo!
                 attached["focusNavigation"] = true
                 hostChanged(Notification(name:Island.host,userInfo:attached))
@@ -174,7 +201,7 @@ extension PanelApp {
                 try await wait("innerHeight===52")
                 precondition(glass.cornerRadius == 25 && glass.layer?.masksToBounds == true && !panel.hasShadow)
                 try await wait("innerHeight>400","I('am-fold').click()")
-                precondition(glass.cornerRadius == 26 && glass.layer?.masksToBounds == false && panel.hasShadow)
+                precondition(glass.cornerRadius == 26 && glass.layer?.masksToBounds == true && glass.layer?.cornerRadius == 26 && !panel.hasShadow)
                 try await wait("getComputedStyle(Q('.msg-card')).borderRadius==='13px' && getComputedStyle(I('am-nav')).borderRadius==='11px'")
                 try await wait("I('am-nav').scrollWidth<=I('am-nav').clientWidth && I('am-bar').scrollWidth<=innerWidth")
                 try await wait("I('mail-list').scrollHeight<=I('mail-list').clientHeight+1 || innerHeight>=630")
@@ -186,6 +213,8 @@ extension PanelApp {
                         precondition(screen.contains(result) && !result.intersects(hostRect))
                         let replacement = Island.layout(hostRect,in:screen,height:720,replacesIsland:true)
                         precondition(screen.contains(replacement) && replacement.height == screen.height)
+                        let wide = Island.layout(hostRect,in:screen,height:780,panelWidth:enlargedWidth,replacesIsland:true)
+                        precondition(screen.contains(wide) && wide.width == min(enlargedWidth, screen.width))
                     }
                 }
                 print("OK native glass, startup, host and command filtering, heartbeat, geometry")
@@ -319,6 +348,19 @@ extension PanelApp {
                 hostChanged(host(false))
                 precondition(island.presented && !island.folded && island.anchor == nil)
                 try await wait("I('compose-body').value==='草稿' && I('reply-body').value==='模拟回复'")
+                // Enlarge / restore two-column layout while preserving drafts and fold behavior.
+                try await wait("I('modal-compose').hidden","Q('#compose-form [data-close-modal]').click()")
+                let expectedWide = min(enlargedWidth, bounds.width)
+                try await wait("document.documentElement.classList.contains('am-enlarged') && I('am-zoom').title==='还原' && Math.abs(innerWidth-\(Int(expectedWide)))<=1 && I('mail-list-pane').getBoundingClientRect().width>200 && I('mail-detail-pane').getBoundingClientRect().width>300 && I('mail-detail-pane').getBoundingClientRect().left>=I('mail-list-pane').getBoundingClientRect().right-1","I('am-zoom').click()")
+                precondition(enlarged && zoomItem?.title == "还原悬浮窗" && abs(panel.frame.width - expectedWide) < 1)
+                try await snap("enlarged")
+                try await wait("innerHeight===52 && innerWidth===390","I('am-fold').click()")
+                precondition(island.folded && enlarged && abs(panel.frame.width - compactWidth) < 1 && abs(panel.frame.height - 52) < 1)
+                try await wait("document.documentElement.classList.contains('am-enlarged') && Math.abs(innerWidth-\(Int(expectedWide)))<=1 && innerHeight>600","I('am-fold').click()")
+                precondition(!island.folded && enlarged && abs(panel.frame.width - expectedWide) < 1)
+                try await wait("!document.documentElement.classList.contains('am-enlarged') && I('am-zoom').title==='放大' && innerWidth===390 && I('reply-body').value==='模拟回复'","I('am-zoom').click()")
+                precondition(!enlarged && zoomItem?.title == "放大悬浮窗" && abs(panel.frame.width - compactWidth) < 1)
+                print("OK enlarge/restore two-column layout, fold while enlarged, draft preserved")
                 present(false)
                 hostChanged(host(true))
                 hostChanged(host(false))

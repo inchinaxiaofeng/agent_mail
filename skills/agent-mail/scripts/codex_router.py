@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 if (ROOT / "agent_mail" / "router.py").is_file():
     sys.path.insert(0, str(ROOT))
 
-from agent_mail.models import parse_recipient_address
+from agent_mail.desktop import Desktop
 from agent_mail.router import MailRouter
 from agent_mail.store import MailStore, resolve_home
 from agent_mail.watch import load_watch_config
@@ -25,49 +25,9 @@ ID = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 LEASE = 900
 
 
-def match(text, word):
-    return re.search(r"(?<![a-z0-9])" + re.escape(word.casefold()) +
-                     r"(?![a-z0-9])", text.casefold()) is not None
-
-
-def choose(m, db, live, hub, sessions):
-    addresses = [parse_recipient_address(a) for a in m["to"] + m.get("cc", [])]
-    explicit = {s for a, s in addresses if a == "codex" and s}
-    if m.get("target_session"):
-        explicit.add(m["target_session"])
-    if explicit:
-        if len(explicit) == 1 and next(iter(explicit)) in sessions:
-            return next(iter(explicit)), "explicit"
-        return hub, "unknown-or-multiple-targets"
-    tid, plan = m["thread_id"], m.get("plan_id")
-    for field, value in (("owned_threads", tid), ("owned_plans", plan)):
-        if not value:
-            continue
-        owners = {s["session_id"] for s in live if value in s.get(field, [])}
-        if field == "owned_threads":
-            owners.update(r[0] for r in db.execute(
-                "SELECT session FROM deliveries WHERE tid=? AND state='queued' "
-                "ORDER BY rowid DESC LIMIT 1",
-                (tid,)))
-        if owners:
-            if len(owners) == 1 and next(iter(owners)) in sessions:
-                return next(iter(owners)), field
-            return hub, "ownership-conflict"
-    repo = Path(m.get("repo", "").rstrip("/")).name.removesuffix(".git")
-    text = " ".join([repo, m["subject"], plan or "", *m.get("touched_files", [])])
-    hits = {sid for sid, s in sessions.items() if any(match(text, w) for w in s["keywords"])}
-    projects = {sid for sid, s in sessions.items() if repo.casefold() == s["project"].casefold()}
-    if hits and projects:
-        hits &= projects
-    elif not hits:
-        hits = projects
-    if len(hits) == 1:
-        return next(iter(hits)), "context"
-    return hub, "ambiguous-or-unmatched"
-
-
 class Inbox:
     def __init__(self, home, db, config, workspace):
+        self.config = config
         self.hub = config["router"]
         self.sessions = config["sessions"]
         self.workspace = workspace
@@ -90,7 +50,36 @@ class Inbox:
         db.execute("CREATE INDEX IF NOT EXISTS by_thread ON deliveries(tid, state)")
         db.execute("CREATE TABLE IF NOT EXISTS health(key TEXT PRIMARY KEY, value INTEGER)")
 
+        db.execute("CREATE TABLE IF NOT EXISTS busy(id TEXT PRIMARY KEY, since INTEGER)")
+        self._core = None
+
+    @property
+    def core(self):
+        if self._core is None:
+            core = Desktop(self.store, "codex")
+            # Import the old local ledger once. Pending sends remain uncertain.
+            key = "desktop:" + core.scope[0]
+            migrated = self.db.execute("SELECT 1 FROM health WHERE key=?", (key,)).fetchone()
+            bindings, history = {}, {}
+            if not migrated:
+                for mid, tid, sid, state in self.db.execute(
+                        "SELECT id,tid,session,state FROM deliveries ORDER BY rowid"):
+                    history[mid] = dict(delivered_to_session=sid, thread_id=tid,
+                                        role="router" if sid == self.hub else "worker",
+                                        uncertain=state != "queued")
+                    if state == "queued" and sid != self.hub:
+                        bindings[tid] = dict(session_id=sid)
+            core.seed(self.config, bindings, history)
+            if not migrated:
+                with self.db:
+                    self.db.execute("INSERT OR IGNORE INTO health VALUES(?,1)", (key,))
+            self._core = core
+        return self._core
+
     def heartbeat(self):
+        if self.core.hub() != self.hub:
+            raise RuntimeError("Desktop router unavailable or changed")
+        self.sessions = self.core.sessions()
         agents = load_watch_config(home=self.store.home)["agents"]
         if agents.get("codex", {"enabled": False}).get("enabled", True):
             raise RuntimeError("Check codex watch ownership before polling")
@@ -111,23 +100,32 @@ class Inbox:
         now = int(time.time()) if now is None else now
         out = []
         deferred_threads = set()
+        core = self.core
+        core.reconcile()
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             live = self.heartbeat()
             messages = self.store.list_inbox(agent_id="codex", unread_only=False, limit=0)
             # An ACK or archive can remove a reservation from the inbox before
             # finish runs. Such rows must not block later replies indefinitely.
-            outstanding = {m["id"] for m in messages if not m.get("is_acked")}
+            outstanding = {m["id"] for m in messages if not m.get("is_acked") and not m.get("is_replied")}
+            for mid, in db.execute("SELECT id FROM busy").fetchall():
+                if mid not in outstanding or (core.delivery(mid) or {}).get("state") in {"handled", "review", "delivered"}:
+                    db.execute("DELETE FROM busy WHERE id=?", (mid,))
             for mid, in db.execute("SELECT id FROM deliveries WHERE state IN ('pending','checking')").fetchall():
                 if mid not in outstanding:
+                    core.finish(mid, "handled")
                     db.execute("UPDATE deliveries SET state='review', updated=? WHERE id=?", (now, mid))
             for m in reversed(messages):
-                if m.get("is_acked") or m["from"] in {"codex", "agent-mail-watch"}:
+                if m["id"] not in outstanding or m["from"] in {"codex", "agent-mail-watch"}:
                     continue
                 mid = m["id"]
                 if not ID.fullmatch(mid):
                     raise ValueError("Invalid Agent Mail message ID")
                 prev = db.execute("SELECT state, updated FROM deliveries WHERE id=?", (mid,)).fetchone()
+                if prev and prev[0] == "review" and (core.delivery(mid) or {}).get("state") == "delegated":
+                    db.execute("DELETE FROM deliveries WHERE id=?", (mid,))
+                    prev = None
                 if prev:
                     if prev[0] in {"queued", "review"} or now - prev[1] < LEASE:
                         continue
@@ -146,15 +144,14 @@ class Inbox:
                     route = self.router.route_message(m, "codex", dry_run=True, unmatched_policy="wait")
                     if route["action"] not in {"offered", "wait"}:
                         continue  # An existing offer, acceptance, or monitor already owns this.
-                    sid, why = choose(m, db, live, self.hub, self.sessions)
-                    if why == "unknown-or-multiple-targets":
-                        # This session may be registered on another device.
-                        # No local reservation, so binding it later still works.
+                    choice = core.route(m, live)
+                    if not choice:
                         continue
-                    if not any(parse_recipient_address(a)[0] == "codex" for a in m["to"]):
-                        sid, why = self.hub, "indirect"
+                    sid, why = choice["session_id"], choice["reason"]
                     if defer and defer(mid, sid):
                         deferred_threads.add(m["thread_id"])
+                        continue
+                    if not core.reserve(m, choice):
                         continue
                     action = "triage" if sid == self.hub else "dispatch"
                     db.execute("INSERT INTO deliveries VALUES(?,?,?,?,?,?)",
@@ -173,8 +170,9 @@ class Inbox:
                     router=self.hub, projects=len(self.sessions) - 1, deliveries=rows)
 
     def finish(self, mid, outcome):
-        if outcome not in {"queued", "review"}:
+        if outcome not in {"queued", "review", "triaged", "handled"}:
             raise ValueError("Unknown delivery result")
+        core = self.core
         with self.db as db:
             db.execute("BEGIN IMMEDIATE")
             rec = db.execute("SELECT session, state FROM deliveries WHERE id=?", (mid,)).fetchone()
@@ -182,6 +180,10 @@ class Inbox:
                 raise ValueError("No pending delivery")
             if outcome == "queued" and (rec[0] == self.hub or rec[1] == "checking"):
                 raise ValueError("Requires local review")
+            if outcome == "triaged" and (rec[0] != self.hub or rec[1] == "checking"):
+                raise ValueError("Expected active triage")
+            core.finish(mid, "delivered" if outcome in {"queued", "triaged"} else outcome)
+            outcome = "queued" if outcome == "queued" else "review"
             db.execute("UPDATE deliveries SET state=?,updated=? WHERE id=?",
                        (outcome, int(time.time()), mid))
 
@@ -196,7 +198,7 @@ def main(argv=None):
     commands.add_parser("status", help="Show last scan and delivery metadata")
     finish = commands.add_parser("finish", help="Record a notification outcome without ACK")
     finish.add_argument("id")
-    finish.add_argument("outcome", choices=["queued", "review"])
+    finish.add_argument("outcome", choices=["queued", "review", "triaged"])
     args = parser.parse_args(argv)
     home = resolve_home()
     state = (args.state_dir or home / "tmp" / "codex-router").expanduser().resolve()

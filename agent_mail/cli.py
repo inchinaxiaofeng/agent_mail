@@ -129,6 +129,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_afk = sub.add_parser("afk", parents=[common], help="Show local AFK status")
+    p_afk.add_argument("action", choices=["status"])
+    for command in ("/afk:on", "/afk:off"):
+        sub.add_parser(command, parents=[common], help="Set local availability without sending mail")
+
     # init
     from . import team_client
     team_client.cli(sub, common)
@@ -583,6 +588,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sess_reg.add_argument(
         "--role", default="worker", choices=SESSION_ROLES, help="Session role (worker or router)"
     )
+    p_sess_reg.add_argument("--replies-only", action="store_true", help="Only wake for answers to this Desktop session's questions")
     p_sess_reg.add_argument("--workspace", default="", help="Workspace directory path")
     p_sess_reg.add_argument(
         "--thread",
@@ -624,11 +630,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sess_reg.add_argument(
         "--ttl", dest="ttl_seconds", type=float, default=120.0, help="Heartbeat TTL in seconds"
     )
+    p_sess_reg.add_argument("--repo", default="", help="Desktop project alias")
     p_sess_reg.add_argument("--pid", type=int, default=None, help="Optional process ID")
 
     p_sess_list = session_sub.add_parser(
         "list", parents=[common], help="List registered local sessions"
     )
+    p_sess_list.add_argument("--message", help="Exact Desktop delivery and delegation ID")
     p_sess_list.add_argument("--as", "--agent", dest="agent", default=None, help="Filter by agent ID")
     p_sess_list.add_argument(
         "--all",
@@ -654,6 +662,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sess_unreg = session_sub.add_parser(
         "unregister", parents=[common], help="Unregister a local session"
     )
+    for command in (p_sess_reg, p_sess_list, p_sess_unreg):
+        command.add_argument("--desktop", action="store_true", help="Persistent internal Desktop routing")
+    p_sess_unreg.add_argument("--as", dest="agent")
+    for op in ("delegate", "bind", "unbind"):
+        cmd = session_sub.add_parser(op, parents=[common], help=f"Desktop {op}")
+        cmd.add_argument("--as", dest="agent", required=True, choices=["codex", "agy"])
+        cmd.add_argument("--message" if op == "delegate" else "--thread", required=True)
+        if op != "unbind":
+            cmd.add_argument("--to", required=True, help="Registered worker session")
+        if op == "bind":
+            cmd.add_argument("--peer", required=True)
     p_sess_unreg.add_argument(
         "--session", "--session-id", dest="session_id", required=True, help="Session ID"
     )
@@ -914,6 +933,15 @@ def _dispatch(args: argparse.Namespace) -> int:
             mb.require(args.agent_id in mb.senders(box), "Wrong identity")
         mb.require(not getattr(args,"ack",False), "Use explicit local ack")
 
+    if cmd in ("afk", "/afk:on", "/afk:off"):
+        from . import afk
+        result = afk.status(store.home) if cmd == "afk" else afk.switch(store.home, cmd)
+        if as_json:
+            _emit_json(result)
+        else:
+            print("AFK ON" if result["enabled"] else "AFK OFF")
+        return 0
+
     if cmd == "init":
         if args.git or args.remote:
             existed_before = store.meta_path.exists()
@@ -1098,6 +1126,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         if store.mailbox:
             _emit_json(msg)
             return 0 if msg["delivery"]=="verified" else 3
+        from .desktop import after_send
+        after_send(store, msg)
         if as_json:
             _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
@@ -1134,6 +1164,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         if store.mailbox:
             _emit_json(msg)
             return 0 if msg["delivery"]=="verified" else 3
+        from .desktop import after_send
+        after_send(store, msg)
         if as_json:
             _emit_json(msg if pretty else slim_send_receipt(msg))
         else:
@@ -1477,6 +1509,14 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "session":
         router = MailRouter(store)
         subcmd = args.session_command
+        if subcmd == "register" and args.replies_only and not args.desktop:
+            raise ValidationError("--replies-only requires --desktop")
+        if subcmd == "list" and args.message and not args.desktop:
+            raise ValidationError("--message requires --desktop")
+        if getattr(args, "desktop", False) or subcmd in ("delegate", "bind", "unbind"):
+            from .desktop import cli as desktop_cli
+            _emit_json(desktop_cli(store, args))
+            return 0
 
         if subcmd == "register":
             rec = router.register_session(

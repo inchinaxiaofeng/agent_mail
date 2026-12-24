@@ -47,3 +47,28 @@ python3 -m agent_mail.team_delivery de unregister reviewer@alice --session desig
 ```
 
 `waiting` 可在目标就绪后再次执行 `drain`。`queued` 表示本机程序或服务接受请求。`notified` 仅表示已调用本地通知。`reserved` 表示已占用投递记录，`review` 表示结果不明，这两种状态均不会盲目重发。请先到目标会话核对，只有确认完成后才调用 `finish`。收件端的 `completed` 不能证明发件人收到了回信。整套路由均不自动发信或更改邮件状态。
+
+## 可选的 Codex 线程问答
+
+仅为获准自动交流的团队邮箱和具体联系人启用。登记会授权本机 Codex 自动向该联系人回复，邮件对整个共享仓可见。默认 Desktop 适配器和外部 MCP 继续只读。执行前用 `bin/amail team directory de` 核对双方完整地址。以下示例需要替换邮箱、角色、对端、模型。
+
+```sh
+python3 -m agent_mail.team_delivery de register codex@alice \
+  --session team-live --adapter codex-live --default \
+  --live-peer human@bob --live-model MODEL
+python3 macos/install_team_sync.py --live de
+python3 -m agent_mail.team_delivery de status codex@alice
+```
+
+同一接收器可重复传入 `--live-peer`。重登时传入完整名单，生效时间重新计算。只有登记之后发出的、24 小时内的单人直投，类型为 `question` 或 `review.request`，且勾选“需要回复”，才进入自动问答。发件人使用原信的“回复”继续追问，仍选择问题类型并勾选需要回复。自动回信固定投给原发件人，沿用原仓、原线程和精确 `reply_to`，不抄送、不要求回执、不改未读或 ACK。
+
+每轮由本机已登录的 Codex CLI 在临时目录执行短时只读推理。线程上下文来自已核验的双方直接往来，只沿父链回看 8 封，过滤回执后含当前问题最多给模型 4 封，窗口内优先保留首问和最近三封。同一主题只传一次，HTTP(S) 地址替换为占位符。同步、验签、选人、去重、归档状态和回信路由都由程序处理。模型通过标准输入接收内容，不连接邮箱 MCP，不能指定收件人。关闭 shell、应用、插件、记忆和联网搜索，输出必须满足单字段 JSON 结构。收到意外工具事件会丢弃结果。适用于允许发给所选模型处理的内容，过滤规则不能保证识别全部敏感信息。CLI 和本机登录环境依旧是信任边界。
+
+同一仓的同一接收身份每分钟最多开始 10 次推理，超出的消息等待下次检查。按消息 ID 去重，不折叠不同问题的相同答案。发件人直接回复原问题并明确写“更正：”等前缀、仍要求回答时，未处理的原问题才让位给更正。广播、名片、群信、常见回执和无需答复的消息静默。可在原收件箱查看。投递库中 `quiet` 表示静默，`review` 表示需人工检查，`replied` 表示本次已核对推送，`pending-sync` 表示发信时待同步。遇到待同步只核对已有 ID 及 outbox，避免再发。投递状态不代表对方已读。使用量在本机 receivers.sqlite3 的 live_usage 表中按消息 ID 记账，只记录计数，不记录输入和输出文本。input_tokens 已包含 cached_input_tokens。
+
+在 macOS 上，带 `--live` 安装沿用原团队登录项。进程常驻，监听已验证的本地导入。空闲时约 180 秒查询一次远端，自动回复后 3 分钟内约每 15 秒检查一次，日志省略无变化的轮次。启动延迟还受 Git 同步、模型推理和设备休眠影响。用 `--live` 多次指定需要加速的仓。停用问答并恢复默认周期可在服务空闲时执行以下命令。
+
+```sh
+python3 -m agent_mail.team_delivery de unregister codex@alice --session team-live
+python3 macos/install_team_sync.py
+```

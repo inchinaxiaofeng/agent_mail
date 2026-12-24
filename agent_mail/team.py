@@ -106,8 +106,8 @@ def directory(messages):
     return users, groups
 
 
-def view(box, store):
-    users, groups = directory(store._iter_messages())
+def view(box, store, roster=None):
+    users, groups = roster if roster is not None else directory(store._iter_messages())
     members = []
     for username, row in sorted(users.items()):
         agents = [
@@ -118,8 +118,8 @@ def view(box, store):
     return {"team": True, "members": members, "groups": list(groups.values())}
 
 
-def targets(box, store):
-    users, groups = directory(store._iter_messages())
+def targets(box, store, roster=None):
+    users, groups = roster if roster is not None else directory(store._iter_messages())
     names = dict.fromkeys(box["peers"])
     for user, row in users.items():
         for agent in row["agents"]:
@@ -195,7 +195,7 @@ def configure(alias, name, adapter, capabilities=(), enabled=True, mount=True):
         return box
 
 
-def verify_messages(box, messages, trusted):
+def verify_messages(box, messages, trusted, *, unchanged=()):
     from .team_signing import verify
 
     ordered = sorted(messages, key=lambda m: m.id)
@@ -208,7 +208,11 @@ def verify_messages(box, messages, trusted):
             "Expected qualified addressing",
         )
         owner = m.from_agent.split("@")[1]
-        pub = verify(box["store_id"], m)
+        # Only reuse a verified signature for identical pinned bytes. Replay the
+        # complete signed roster and per-message authorization in chronological order.
+        pub = trusted.get(owner) if m.id in unchanged else None
+        if not pub:
+            pub = verify(box["store_id"], m)
         check(keys.get(owner, pub) == pub, "Account signing key changed")
         tags = m.refs[:-2]
         target = m.to[0]

@@ -354,6 +354,52 @@ class Mailboxes(unittest.TestCase):
             )
         self.assertEqual(mb.open_box(team).list_inbox("human")[0]["type"], "status")
 
+    def test_one_visibility_request_per_pull_or_push(self):
+        from urllib.error import HTTPError
+
+        with patch.dict(os.environ, AMAIL_TOKEN_EXT=""), patch(
+            "agent_mail.exchange.private", new=check_private
+        ), patch("urllib.request.urlopen", side_effect=HTTPError(
+            "https://api.github.com/repos/owner/box", 404, "private", {}, None
+        )) as lookup:
+            mb.sync(self.box, pull_only=True)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(self.send()["delivery"], "verified")
+            self.assertEqual(lookup.call_count, 2)
+            for call in lookup.call_args_list:
+                self.assertEqual(call.args[0].full_url, "https://api.github.com/repos/owner/box")
+                self.assertFalse(call.args[0].has_header("Authorization"))
+
+    def test_authenticated_visibility_uses_one_response(self):
+        from io import BytesIO
+
+        meta = {"id": 42, "visibility": "private", "full_name": "owner/box", "default_branch": "main"}
+        with patch.dict(os.environ, AMAIL_TOKEN_EXT="example"):
+            for delta in ({}, {"id": 43}, {"full_name": "different/box"}, {"default_branch": "dev"}):
+                response = BytesIO(json.dumps({**meta, **delta}).encode())
+                with self.subTest(delta=delta), patch("urllib.request.urlopen", return_value=response) as lookup:
+                    if delta:
+                        with self.assertRaises(ValidationError):
+                            check_private(self.box)
+                    else:
+                        check_private(self.box)
+                    self.assertEqual(lookup.call_count, 1)
+                    self.assertEqual(lookup.call_args.args[0].get_header("Authorization"), "Bearer example")
+
+    def test_no_push_still_checks_pending_reconciliation(self):
+        from agent_mail.exchange import digest
+
+        mid = self.send()["id"]
+        _, path = self.store._resolve_message(mid)
+        queue = self.store.tmp_dir / "outbox.json"
+        self.store._atomic_write_json(queue, {mid: digest(path.read_bytes())})
+        with patch("agent_mail.exchange.private", side_effect=ValidationError("public")) as lookup:
+            with self.assertRaises(ValidationError):
+                mb.sync(self.box)
+            lookup.assert_called_once()
+        self.assertIn(mid, json.loads(queue.read_text()))
+        self.assertEqual(mb.sync(self.box)["pending"], 0)
+
     def test_public_visibility_is_rejected(self):
         from io import BytesIO
 

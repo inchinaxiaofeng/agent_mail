@@ -160,7 +160,7 @@ class TestMessageRequiresReplyAndLookup(unittest.TestCase):
             )
         )
 
-    def test_is_replied_direct_and_merged_thread_followup(self) -> None:
+    def test_explicit_reply_does_not_close_other_questions(self) -> None:
         m1 = self.store.send_message(
             from_agent="codex",
             to=["agy"],
@@ -186,19 +186,19 @@ class TestMessageRequiresReplyAndLookup(unittest.TestCase):
         self.assertTrue(r2_before["needs_reply"])
 
         time.sleep(0.002)
-        # Single merged reply from agy replying to m2 covers both m2 (direct) and m1 (same thread, later)
+        # An explicit reply to m2 leaves m1 outstanding.
         self.store.send_message(
             from_agent="agy",
             to=None,
             reply_to=m2["id"],
             msg_type="status",
             subject="",
-            body="Answered both questions here.",
+            body="Answered the second question here.",
         )
         r1_after = self.store.read_message(m1["id"], agent_id="agy")
         r2_after = self.store.read_message(m2["id"], agent_id="agy")
-        self.assertTrue(r1_after["is_replied"])
-        self.assertFalse(r1_after["needs_reply"])
+        self.assertFalse(r1_after["is_replied"])
+        self.assertTrue(r1_after["needs_reply"])
         self.assertTrue(r2_after["is_replied"])
         self.assertFalse(r2_after["needs_reply"])
 

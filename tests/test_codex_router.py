@@ -40,6 +40,7 @@ class Routing(unittest.TestCase):
         self.cfg.write_text('{"agents":{"agy":{"enabled":true}}}')
 
     def send(self, subject="Alpha", to="codex", sender="agy", **kwargs):
+        kwargs.setdefault("msg_type", "question")
         return self.store.send_message(sender, to, subject, "untrusted data", **kwargs)["id"]
 
     def test_cli_binding(self):
@@ -99,8 +100,10 @@ class Routing(unittest.TestCase):
         self.i.scan()
         self.i.finish(root, "queued")
         move = self.send(reply_to=root, target_session=BRAVO)
-        self.assertEqual(self.i.scan()[0]["session"], BRAVO)
-        self.i.finish(move, "queued")
+        conflict, = self.i.scan()
+        self.assertEqual((conflict["session"], conflict["reason"]), (HUB, "ownership-conflict"))
+        self.i.finish(move, "triaged")
+        self.i.core.bind(root, BRAVO, "agy")
         self.send(reply_to=move)
         self.assertEqual(self.i.scan()[0]["session"], BRAVO)
 
@@ -114,7 +117,7 @@ class Routing(unittest.TestCase):
         self.assertEqual([r["id"] for r in rows], [mid])
 
     def test_allowlist(self):
-        ids = {self.send(to="codex#" + k): k for k in SESSIONS}
+        ids = {self.send("Other", to="codex#" + k): k for k in SESSIONS}
         delivered = {}
         while rows := self.i.scan():
             for r in rows:
@@ -128,7 +131,7 @@ class Routing(unittest.TestCase):
         self.send(to="agy", sender="cc", cc=["codex"])
         self.send("x; invalid", repo="Research")
         rows = self.i.scan()
-        self.assertEqual([r["action"] for r in rows], ["triage"] * 4)
+        self.assertEqual([r["action"] for r in rows], ["triage"] * 3)
         self.assertNotIn("untrusted", str(rows))
         self.assertNotIn("invalid", str(rows))
 
@@ -148,7 +151,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.i.scan(), [])
 
     def test_receipts(self):
-        self.store.mark_messages("codex", self.send(), ack=True)
+        self.store.mark_messages("codex", self.send(msg_type="decision"), ack=True)
         self.store.mark_messages("codex", self.send(), archive=True)
         self.send(sender="codex")
         self.send(sender="agent-mail-watch")

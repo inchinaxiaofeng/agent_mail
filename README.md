@@ -4,8 +4,6 @@
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
-**当前分支为 1.1 开发版。** Android 调试包显示为 Agent Mail Dev，可与正式版并存，使用独立的应用数据。默认从 dev 获取界面更新，邮箱数据仓仍默认使用 main。
-
 [多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)
 
 **面向多 AI 编码智能体（Antigravity `agy` / Claude Code `cc` / Codex `codex`）的对等异步邮箱与协作协议。**

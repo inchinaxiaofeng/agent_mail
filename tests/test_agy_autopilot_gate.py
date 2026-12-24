@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent_mail.desktop import Desktop
 from agent_mail.store import MailStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -627,6 +628,907 @@ class AutopilotGateTests(unittest.TestCase):
         self.assertIn(msg["id"], data["dispatched"]["prompt"])
         # --dry-run must NOT create dispatch_state.json
         self.assertFalse((self.state_dir / "dispatch_state.json").exists())
+
+    def _write_sessions_json(
+        self,
+        router_id: str = "conv-router",
+        sessions: dict | None = None,
+    ) -> Path:
+        path = self.state_dir / "sessions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if sessions is None:
+            sessions = {
+                "conv-amail": {"project": "AgentMail", "keywords": ["agent-mail", "amail"]},
+                "conv-dte": {"project": "DTE", "keywords": ["dte", "wavedrom"]},
+            }
+        payload: dict = {"sessions": sessions}
+        if router_id:
+            payload["router"] = router_id
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    def test_choose_agy_session_priority_and_ambiguity(self) -> None:
+        sessions_path = self._write_sessions_json()
+        cfg = gate.load_sessions_config(sessions_path)
+        bindings = {
+            "T_BOUND": {"session_id": "conv-dte", "updated_at": "2026-12-24T00:00:00Z", "source": "auto"},
+        }
+        live = [
+            {
+                "session_id": "conv-amail",
+                "owned_threads": ["T_LIVE"],
+                "owned_plans": ["P_LIVE"],
+            }
+        ]
+
+        # 1) Explicit agy#<cid> beats thread_binding, live router, project, keyword
+        c1 = gate.choose_agy_session(
+            {
+                "id": "M1",
+                "thread_id": "T_BOUND",
+                "to": ["agy#conv-amail"],
+                "repo": "DTE",
+                "subject": "dte wavedrom",
+            },
+            cfg,
+            bindings,
+            live_sessions=live,
+        )
+        self.assertEqual(c1["session_id"], "conv-amail")
+        self.assertEqual(c1["role"], "worker")
+        self.assertEqual(c1["reason"], "explicit")
+
+        # 1b) Explicit target_session in allowlist
+        c1b = gate.choose_agy_session(
+            {"id": "M1B", "thread_id": "T_NEW", "to": ["agy"], "target_session": "conv-dte"},
+            cfg,
+            bindings,
+            live_sessions=live,
+        )
+        self.assertEqual(c1b["session_id"], "conv-dte")
+        self.assertEqual(c1b["reason"], "explicit")
+
+        # 2) thread_bindings beats live router / project / keyword
+        c2 = gate.choose_agy_session(
+            {"id": "M2", "thread_id": "T_BOUND", "to": ["agy"], "repo": "AgentMail", "subject": "amail"},
+            cfg,
+            bindings,
+            live_sessions=live,
+        )
+        self.assertEqual(c2["session_id"], "conv-dte")
+        self.assertEqual(c2["reason"], "thread_binding")
+
+        # 3) Live MailRouter owned_threads / owned_plans beats project / keyword
+        c3a = gate.choose_agy_session(
+            {"id": "M3A", "thread_id": "T_LIVE", "to": ["agy"], "repo": "DTE"},
+            cfg,
+            bindings,
+            live_sessions=live,
+        )
+        self.assertEqual(c3a["session_id"], "conv-amail")
+        self.assertEqual(c3a["reason"], "live_router_thread")
+
+        c3b = gate.choose_agy_session(
+            {"id": "M3B", "thread_id": "T_OTHER", "plan_id": "P_LIVE", "to": ["agy"], "repo": "DTE"},
+            cfg,
+            bindings,
+            live_sessions=live,
+        )
+        self.assertEqual(c3b["session_id"], "conv-amail")
+        self.assertEqual(c3b["reason"], "live_router_plan")
+
+        # 4a) Unique project (msg.repo) match
+        c4a = gate.choose_agy_session(
+            {"id": "M4A", "thread_id": "T4A", "to": ["agy"], "repo": "/Users/marinus/Lab/AgyProjects/AgentMail"},
+            cfg,
+            {},
+        )
+        self.assertEqual(c4a["session_id"], "conv-amail")
+        self.assertEqual(c4a["reason"], "project_match")
+
+        # 4b) Unique keywords match
+        c4b = gate.choose_agy_session(
+            {"id": "M4B", "thread_id": "T4B", "to": ["agy"], "subject": "Fix wavedrom diagram"},
+            cfg,
+            {},
+        )
+        self.assertEqual(c4b["session_id"], "conv-dte")
+        self.assertEqual(c4b["reason"], "keyword_match")
+
+        # 5a) Ambiguous keywords match -> falls back to router
+        c5a = gate.choose_agy_session(
+            {"id": "M5A", "thread_id": "T5A", "to": ["agy"], "subject": "amail and dte overlap"},
+            cfg,
+            {},
+        )
+        self.assertEqual(c5a["session_id"], "conv-router")
+        self.assertEqual(c5a["role"], "router")
+        self.assertEqual(c5a["reason"], "ambiguous-or-unmatched")
+
+        # 5b) Unmatched -> falls back to router
+        c5b = gate.choose_agy_session(
+            {"id": "M5B", "thread_id": "T5B", "to": ["agy"], "subject": "random topic"},
+            cfg,
+            {},
+        )
+        self.assertEqual(c5b["session_id"], "conv-router")
+        self.assertEqual(c5b["role"], "router")
+
+        # 6) No router and no match -> returns None (legacy spawn fallback)
+        no_router_cfg = gate.load_sessions_config(self._write_sessions_json(router_id=""))
+        self.assertIsNone(
+            gate.choose_agy_session(
+                {"id": "M6", "thread_id": "T6", "to": ["agy"], "subject": "unmatched"},
+                no_router_cfg,
+                {},
+            )
+        )
+
+    def test_get_conversation_state_preflight_variants(self) -> None:
+        # Unset env -> unconfigured without crashing
+        with patch.dict(os.environ, {}, clear=True):
+            res = gate.get_conversation_state("conv-1")
+            self.assertEqual(res["status"], "unconfigured")
+
+        class _FakeResp:
+            def __init__(self, body: dict):
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # Idle
+        with patch.object(
+            gate.urllib.request,
+            "urlopen",
+            return_value=_FakeResp({"annotations": {"archived": False}, "state": {"runState": "RUN_STATE_IDLE"}}),
+        ) as mock_open:
+            res_idle = gate.get_conversation_state("conv-1", ls_address="127.0.0.1:9999", csrf_token="tok")
+            self.assertEqual(res_idle["status"], "idle")
+            req = mock_open.call_args.args[0]
+            self.assertEqual(req.full_url, "http://127.0.0.1:9999/product.v1.ConversationService/GetConversation")
+            self.assertEqual(req.get_header("Connect-protocol-version"), "1")
+            self.assertEqual(req.get_header("X-antigravity-csrf-token"), "tok")
+
+        # Busy (running / cancelling)
+        for rs in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+            with patch.object(
+                gate.urllib.request,
+                "urlopen",
+                return_value=_FakeResp({"annotations": {"archived": False}, "state": {"runState": rs}}),
+            ):
+                self.assertEqual(
+                    gate.get_conversation_state("conv-1", ls_address="127.0.0.1:9999", csrf_token="tok")["status"],
+                    "busy",
+                )
+
+        # Archived
+        with patch.object(
+            gate.urllib.request,
+            "urlopen",
+            return_value=_FakeResp({"annotations": {"archived": True}, "state": {"runState": "RUN_STATE_IDLE"}}),
+        ):
+            self.assertEqual(
+                gate.get_conversation_state("conv-1", ls_address="127.0.0.1:9999", csrf_token="tok")["status"],
+                "archived",
+            )
+
+        # HTTP 404 -> not_found
+        err_404 = gate.urllib.error.HTTPError(
+            "http://127.0.0.1:9999/product.v1.ConversationService/GetConversation",
+            404,
+            "Not Found",
+            hdrs=None,
+            fp=None,
+        )
+        with patch.object(gate.urllib.request, "urlopen", side_effect=err_404):
+            self.assertEqual(
+                gate.get_conversation_state("conv-404", ls_address="127.0.0.1:9999", csrf_token="tok")["status"],
+                "not_found",
+            )
+
+    def test_session_inject_autobind_dedup_and_direct_non_reply_mail(self) -> None:
+        self._write_sessions_json()
+        ok_bin, ok_log = self._make_fake_agentapi("send_msg_ok", exit_code=0)
+
+        # 1) Direct question matching AgentMail project -> idle worker -> send-message --as-user + auto-bind
+        m1 = self.store.send_message(
+            "codex", "agy", "AgentMail upgrade", "Please check", msg_type="question", repo="AgentMail"
+        )
+        res1 = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            now_ts=1_700_000_000.0,
+            model="pro",
+            agentapi_bin=str(ok_bin),
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+            launcher=lambda *a, **kw: self.fail("should not spawn new-conversation"),
+        )
+        self.assertEqual(res1["action"], "dispatch")
+        self.assertEqual(len(res1["session_dispatches"]), 1)
+        self.assertEqual(res1["session_dispatches"][0]["conv_id"], "conv-amail")
+        self.assertEqual(res1["session_dispatches"][0]["role"], "worker")
+
+        # Verify exact send-message argv (--title omitted when --as-user is set)
+        calls = json.loads(ok_log.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "send-message")
+        self.assertFalse(any(arg.startswith("--title=") for arg in calls[0]))
+        self.assertEqual(calls[0][1], "--as-user")
+        self.assertEqual(calls[0][2], "--model=pro")
+        self.assertEqual(calls[0][3], "conv-amail")
+        self.assertIn(f"read {m1['id']} --as agy", calls[0][4])
+        self.assertIn("纯通知、回执不回复", calls[0][4])
+        self.assertIn("不自动 ACK", calls[0][4])
+        self.assertNotIn("--ack", calls[0][4])
+        self.assertNotIn("AgentMail upgrade", calls[0][4])
+        self.assertNotIn("Please check", calls[0][4])
+
+        # Verify Desktop core auto-persisted the thread binding
+        core = Desktop(self.store, "agy")
+        d_bindings = {b["tid"]: b for b in core.status()["bindings"]}
+        self.assertIn(m1["thread_id"], d_bindings)
+        self.assertEqual(d_bindings[m1["thread_id"]]["sid"], "conv-amail")
+        self.assertEqual(d_bindings[m1["thread_id"]]["source"], "delivery")
+
+        # 2) Same msg_id must NEVER be delivered twice to the worker even past cooldown with allow_redispatch=True
+        res2 = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            now_ts=1_700_005_000.0,
+            agentapi_bin=str(ok_bin),
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(res2["action"], "noop")
+        self.assertEqual(len(json.loads(ok_log.read_text(encoding="utf-8"))), 1)
+
+        # 3) Under Desktop core, non-urgent status/note with expects_reply=False is suppressed,
+        #    while review.result / urgent status on the bound thread IS delivered to the bound worker.
+        self.store.send_message(
+            "codex",
+            "agy",
+            "",
+            "Routine status FYI on bound thread",
+            msg_type="status",
+            reply_to=m1["id"],
+            expects_reply=False,
+        )
+        m2 = self.store.send_message(
+            "codex",
+            "agy",
+            "",
+            "Review result on bound thread",
+            msg_type="review.result",
+            reply_to=m1["id"],
+            expects_reply=False,
+        )
+        # Also send broadcast and CC-only FYI mail on the same thread -> must be skipped!
+        self.store.send_message(
+            "codex", "all", "Broadcast FYI", "ignore", msg_type="note", thread_id=m1["thread_id"]
+        )
+        self.store.send_message(
+            "codex", "cc", "CC-only FYI", "ignore", msg_type="status", cc=["agy#conv-amail"], thread_id=m1["thread_id"]
+        )
+        res3 = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            now_ts=1_700_006_000.0,
+            agentapi_bin=str(ok_bin),
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(res3["action"], "dispatch")
+        self.assertEqual([d["msg_id"] for d in res3["session_dispatches"]], [m2["id"]])
+        self.assertEqual(res3["session_dispatches"][0]["conv_id"], "conv-amail")
+
+    def test_preflight_busy_defers_and_archived_or_404_falls_back_to_router(self) -> None:
+        self._write_sessions_json()
+        m_explicit = self.store.send_message(
+            "codex", "agy#conv-amail", "Explicit worker msg", "body explicit", msg_type="question"
+        )
+        m_bound = self.store.send_message(
+            "codex", "agy", "AgentMail context msg", "body context", msg_type="question", repo="AgentMail"
+        )
+
+        sent_calls = []
+
+        def fake_send(conv_id, prompt, **kwargs):
+            sent_calls.append((conv_id, prompt, kwargs))
+            return {"ok": True, "returncode": 0}
+
+        # 1) Worker is busy -> both messages deferred cleanly, zero sends, no spawn
+        res_busy = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            now_ts=1_700_000_000.0,
+            sender=fake_send,
+            state_checker=lambda cid: {"status": "busy", "conv_id": cid},
+            launcher=lambda *a, **kw: self.fail("must not spawn when busy"),
+        )
+        self.assertEqual(res_busy["action"], "deferred")
+        self.assertEqual(len(res_busy["deferred"]), 2)
+        self.assertEqual(sent_calls, [])
+
+        # 2) Worker is archived/not_found -> unregisters dead worker in Desktop:
+        #    - explicit agy#conv-amail (and previously busy-pinned deliveries) move to review/deferred
+        #    - a fresh non-explicit context mail falls back to idle router with amail session delegate prompt
+        m_fresh = self.store.send_message(
+            "codex", "agy", "Fresh AgentMail context", "body fresh", msg_type="question", repo="AgentMail"
+        )
+
+        def state_archived_worker(cid: str) -> dict:
+            if cid == "conv-amail":
+                return {"status": "archived", "conv_id": cid}
+            if cid == "conv-router":
+                return {"status": "idle", "conv_id": cid}
+            return {"status": "error", "conv_id": cid}
+
+        res_fb = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            now_ts=1_700_000_100.0,
+            sender=fake_send,
+            state_checker=state_archived_worker,
+        )
+        self.assertEqual(res_fb["action"], "dispatch")
+        self.assertEqual(len(sent_calls), 1)
+        self.assertEqual(sent_calls[0][0], "conv-router")
+        router_prompt = sent_calls[0][1]
+        self.assertIn("严禁直接回答业务/技术问题", router_prompt)
+        self.assertIn(f"amail session delegate --as agy --message {m_fresh['id']} --to <session_id>", router_prompt)
+        self.assertIn("conv-dte", router_prompt)
+        # Explicit target was deferred, never silently redirected
+        self.assertTrue(
+            any(d["msg_id"] == m_explicit["id"] and d["reason"] == "worker_archived" for d in res_fb["deferred"])
+        )
+        # Dead worker was tombstoned in Desktop; previously busy-pinned m_bound moved to review/revoked
+        core = Desktop(self.store, "agy")
+        self.assertNotIn("conv-amail", core.sessions())
+        self.assertEqual(core.delivery(m_bound["id"])["state"], "review")
+
+        # 3) Router itself is busy -> deferred cleanly
+        m3 = self.store.send_message(
+            "codex", "agy", "Unmatched topic", "who owns this?", msg_type="question"
+        )
+        res_rbusy = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            now_ts=1_700_000_200.0,
+            sender=fake_send,
+            state_checker=lambda cid: {"status": "busy", "conv_id": cid},
+        )
+        self.assertEqual(res_rbusy["action"], "deferred")
+        self.assertTrue(any(d["msg_id"] == m3["id"] for d in res_rbusy["deferred"]))
+
+    def test_cli_bind_unbind_and_router_status(self) -> None:
+        sessions_path = self._write_sessions_json()
+
+        # --bind-thread + --bind-session
+        p_bind = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(GATE_SCRIPT),
+                "--home",
+                str(self.home),
+                "--state-dir",
+                str(self.state_dir),
+                "--bind-thread",
+                "01THREADABC",
+                "--bind-session",
+                "conv-amail",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_bind.returncode, 0, msg=p_bind.stderr)
+        bind_out = json.loads(p_bind.stdout)
+        self.assertEqual(bind_out["thread_id"], "01THREADABC")
+        self.assertEqual(bind_out["session_id"], "conv-amail")
+        self.assertEqual(bind_out["source"], "manual")
+
+        # --router-status
+        p_status = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(GATE_SCRIPT),
+                "--home",
+                str(self.home),
+                "--state-dir",
+                str(self.state_dir),
+                "--sessions-file",
+                str(sessions_path),
+                "--router-status",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_status.returncode, 0, msg=p_status.stderr)
+        status_out = json.loads(p_status.stdout)
+        self.assertTrue(status_out["sessions_configured"])
+        self.assertEqual(status_out["router"], "conv-router")
+        self.assertIn("01THREADABC", status_out["thread_bindings"])
+
+        # --unbind-thread
+        p_unbind = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(GATE_SCRIPT),
+                "--home",
+                str(self.home),
+                "--state-dir",
+                str(self.state_dir),
+                "--unbind-thread",
+                "01THREADABC",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_unbind.returncode, 0, msg=p_unbind.stderr)
+        unbind_out = json.loads(p_unbind.stdout)
+        self.assertTrue(unbind_out["unbound"])
+        self.assertEqual(gate.load_thread_bindings(self.state_dir / "thread_bindings.json"), {})
+
+    def test_cli_no_as_user_flag_and_default_as_user(self):
+        sessions_path = self.state_dir / "sessions.json"
+        sessions_path.parent.mkdir(parents=True, exist_ok=True)
+        sessions_path.write_text(
+            json.dumps(
+                {
+                    "router": "conv-router",
+                    "sessions": {"conv-router": {"project": "inbox", "keywords": []}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.send_message(
+            "codex", "agy", "Triage check", "Body", msg_type="question", expects_reply=True
+        )
+        fake_bin, log_path = self._make_fake_agentapi("no_as_user")
+        env = dict(os.environ)
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+
+        # Default dry-run uses as_user=True
+        p_dry = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(GATE_SCRIPT),
+                "--home",
+                str(self.home),
+                "--state-dir",
+                str(self.state_dir),
+                "--agentapi-bin",
+                str(fake_bin),
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(p_dry.returncode, 0, msg=p_dry.stderr)
+        dry_out = json.loads(p_dry.stdout)
+        self.assertTrue(dry_out["session_dispatches"][0]["as_user"])
+
+        # --no-as-user omits --as-user from agentapi send-message argv
+        p_live = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(GATE_SCRIPT),
+                "--home",
+                str(self.home),
+                "--state-dir",
+                str(self.state_dir),
+                "--agentapi-bin",
+                str(fake_bin),
+                "--no-as-user",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(p_live.returncode, 0, msg=p_live.stderr)
+        calls = json.loads(log_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "send-message")
+        self.assertNotIn("--as-user", calls[0])
+
+    def test_send_agentapi_message_omits_title_when_as_user(self) -> None:
+        fake_bin, log_path = self._make_fake_agentapi("title_vs_as_user", exit_code=0)
+
+        res_as_user = gate.send_agentapi_message(
+            "conv-1",
+            "hello as user",
+            title="AgentMail: test subject",
+            as_user=True,
+            agentapi_bin=str(fake_bin),
+        )
+        self.assertTrue(res_as_user["ok"])
+
+        res_no_as_user = gate.send_agentapi_message(
+            "conv-2",
+            "hello not as user",
+            title="AgentMail: test subject",
+            as_user=False,
+            agentapi_bin=str(fake_bin),
+        )
+        self.assertTrue(res_no_as_user["ok"])
+
+        calls = json.loads(log_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 2)
+
+        # as_user=True -> --as-user present, NO --title= arg
+        self.assertIn("--as-user", calls[0])
+        self.assertFalse(any(arg.startswith("--title=") for arg in calls[0]))
+        self.assertEqual(calls[0], ["send-message", "--as-user", "conv-1", "hello as user"])
+
+        # as_user=False -> --title=... present, NO --as-user arg
+        self.assertIn("--title=AgentMail: test subject", calls[1])
+        self.assertNotIn("--as-user", calls[1])
+        self.assertEqual(
+            calls[1],
+            ["send-message", "--title=AgentMail: test subject", "conv-2", "hello not as user"],
+        )
+
+    def test_desktop_core_lifecycle_ready_handled_delegation_and_outcomes(self) -> None:
+        ws_router = self.root / "ws_router"
+        ws_worker = self.root / "ws_worker"
+        ws_router.mkdir()
+        ws_worker.mkdir()
+        core = Desktop(self.store, "agy")
+        core.register("conv-hub", ws_router, repo="inbox", role="router")
+        core.register("conv-w1", ws_worker, repo="AgentMail", keywords=["amail"], role="worker")
+
+        # 1) Unmatched mail -> triaged by hub -> delegated to worker -> delivered to worker on next pass
+        m_triage = self.store.send_message(
+            "codex", "agy", "Ambiguous request", "where does this go?", msg_type="question"
+        )
+        sent: list[tuple[str, str]] = []
+
+        def fake_send(conv_id, prompt, **kwargs):
+            sent.append((conv_id, prompt))
+            return {"ok": True, "returncode": 0}
+
+        r1 = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            sender=fake_send,
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(r1["action"], "dispatch")
+        self.assertEqual(sent[-1][0], "conv-hub")
+        self.assertIn(f"amail session delegate --as agy --message {m_triage['id']} --to <session_id>", sent[-1][1])
+        self.assertEqual(core.delivery(m_triage["id"])["state"], "triaged")
+
+        # Hub delegates to worker conv-w1
+        core.delegate(m_triage["id"], "conv-w1", "conv-hub")
+        self.assertEqual(core.delivery(m_triage["id"])["state"], "delegated")
+
+        r2 = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            sender=fake_send,
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(r2["action"], "dispatch")
+        self.assertEqual(sent[-1][0], "conv-w1")
+        self.assertEqual(core.delivery(m_triage["id"])["state"], "delivered")
+
+        # 2) Pre-send definite failure (rc=127) -> state='busy' (retryable); uncertain failure (rc=124) -> state='review'
+        m_retry = self.store.send_message(
+            "codex", "agy", "amail retry test", "body", msg_type="question"
+        )
+        r_busy = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            sender=lambda *a, **kw: {"ok": False, "returncode": 127, "error": "missing binary"},
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(r_busy["action"], "dispatch_failed")
+        self.assertEqual(core.delivery(m_retry["id"])["state"], "busy")
+
+        # Next pass retries the 'busy' delivery and hits timeout (124) -> moves to 'review'
+        r_rev = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            sender=lambda *a, **kw: {"ok": False, "returncode": 124, "error": "timeout"},
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(r_rev["action"], "dispatch_failed")
+        self.assertEqual(core.delivery(m_retry["id"])["state"], "review")
+
+        # 3) ready() returns False (e.g. acked right before injection) -> finish("handled") and skip send
+        m_race = self.store.send_message(
+            "codex", "agy", "amail race test", "body", msg_type="question"
+        )
+        orig_ready = Desktop.ready
+
+        def ack_then_ready(self_core, mid, sid):
+            if mid == m_race["id"]:
+                self.store.mark_messages("agy", [mid], ack=True, force=True, reason="handled")
+            return orig_ready(self_core, mid, sid)
+
+        sent_before = len(sent)
+        with patch.object(Desktop, "ready", ack_then_ready):
+            r_race = gate.run_gate(
+                self.store,
+                "agy",
+                self.state_dir,
+                sender=fake_send,
+                state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+            )
+        self.assertEqual(len(sent), sent_before)
+        self.assertEqual(core.delivery(m_race["id"])["state"], "handled")
+        self.assertEqual(r_race["action"], "noop")
+
+    def test_dry_run_never_creates_or_mutates_desktop_db(self) -> None:
+        self._write_sessions_json()
+        self.store.send_message(
+            "codex", "agy", "AgentMail dry check", "body", msg_type="question", repo="AgentMail"
+        )
+        db_path = self.store.tmp_dir / "desktop" / "desktop.sqlite3"
+        self.assertFalse(db_path.exists())
+
+        res = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            dry_run=True,
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(res["action"], "dispatch")
+        self.assertTrue(res["dry_run"])
+        self.assertFalse(db_path.exists())
+
+        # Now initialize Desktop DB and verify dry_run still creates zero delivery rows
+        ws_w = self.root / "ws_dry"
+        ws_w.mkdir()
+        core = Desktop(self.store, "agy")
+        core.register("conv-amail", ws_w, repo="AgentMail", role="worker")
+        res2 = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            dry_run=True,
+            state_checker=lambda cid: {"status": "idle", "conv_id": cid},
+        )
+        self.assertEqual(res2["action"], "dispatch")
+        self.assertEqual(core.status()["deliveries"], [])
+
+    def test_verify_desktop_fail_closed_and_workspace_checks(self) -> None:
+        ws = self.root / "My Workspace"
+        sub = ws / "nested"
+        other_ws = self.root / "OtherWorkspace"
+        sub.mkdir(parents=True)
+        other_ws.mkdir(parents=True)
+        ws_uri = "file://" + gate.urllib.parse.quote(str(ws.resolve()))
+
+        base_env = {
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-self",
+            "ANTIGRAVITY_LS_ADDRESS": "localhost:54321",
+            "ANTIGRAVITY_CSRF_TOKEN": "tok",
+            "ANTIGRAVITY_PROJECT_ID": "proj-123",
+        }
+        meta_with_ws = {
+            "response": {
+                "conversationMetadata": {
+                    "metadata": {
+                        "workspaces": [{"workspaceFolderAbsoluteUri": ws_uri}],
+                        "projectId": "proj-123",
+                    }
+                }
+            }
+        }
+        meta_no_ws = {
+            "response": {
+                "conversationMetadata": {
+                    "metadata": {
+                        "workspaces": [],
+                        "projectId": "proj-123",
+                    }
+                }
+            }
+        }
+
+        # Exact workspace match + idle/busy -> True
+        for st in ("idle", "busy"):
+            self.assertTrue(
+                gate.verify_desktop(
+                    "conv-self",
+                    str(ws),
+                    env=base_env,
+                    state_checker=lambda cid, s=st: {"status": s},
+                    metadata_loader=lambda cid: meta_with_ws,
+                )
+            )
+
+        # Subdirectory inside workspace -> True
+        self.assertTrue(
+            gate.verify_desktop(
+                "conv-self",
+                str(sub),
+                env=base_env,
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_with_ws,
+            )
+        )
+
+        # Parent directory of workspace -> False (must not broaden ownership)
+        self.assertFalse(
+            gate.verify_desktop(
+                "conv-self",
+                str(self.root),
+                env=base_env,
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_with_ws,
+            )
+        )
+
+        # Mismatched workspace -> False (even if projectId matches!)
+        self.assertFalse(
+            gate.verify_desktop(
+                "conv-self",
+                str(other_ws),
+                env=base_env,
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_with_ws,
+            )
+        )
+
+        # Mismatched or missing ANTIGRAVITY_CONVERSATION_ID -> False
+        self.assertFalse(
+            gate.verify_desktop(
+                "conv-other",
+                str(ws),
+                env=base_env,
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_with_ws,
+            )
+        )
+        self.assertFalse(
+            gate.verify_desktop(
+                "conv-self",
+                str(ws),
+                env={},
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_with_ws,
+            )
+        )
+
+        # Non-active conversation states -> False
+        for bad_st in ("archived", "not_found", "unconfigured", "error"):
+            self.assertFalse(
+                gate.verify_desktop(
+                    "conv-self",
+                    str(ws),
+                    env=base_env,
+                    state_checker=lambda cid, s=bad_st: {"status": s},
+                    metadata_loader=lambda cid: meta_with_ws,
+                )
+            )
+
+        # Empty workspaces -> falls back to ANTIGRAVITY_PROJECT_ID == metadata.projectId
+        self.assertTrue(
+            gate.verify_desktop(
+                "conv-self",
+                str(other_ws),
+                env=base_env,
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_no_ws,
+            )
+        )
+        self.assertFalse(
+            gate.verify_desktop(
+                "conv-self",
+                str(other_ws),
+                env={**base_env, "ANTIGRAVITY_PROJECT_ID": "proj-wrong"},
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: meta_no_ws,
+            )
+        )
+
+        # Missing metadata -> False
+        self.assertFalse(
+            gate.verify_desktop(
+                "conv-self",
+                str(ws),
+                env=base_env,
+                state_checker=lambda cid: {"status": "idle"},
+                metadata_loader=lambda cid: None,
+            )
+        )
+
+    def test_desktop_busy_preserves_target_and_revoked_or_open_error_never_spawns_legacy(self) -> None:
+        ws_w = self.root / "ws_pin"
+        ws_w.mkdir()
+        core = Desktop(self.store, "agy")
+        core.register("conv-w1", ws_w, repo="AgentMail", keywords=["amail"], role="worker")
+
+        # 1) Busy preflight pins delivery state='busy' in Desktop (non-dry-run), preserving target
+        m_busy = self.store.send_message(
+            "codex", "agy", "amail busy pin", "body", msg_type="question"
+        )
+        res_busy_dry = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            dry_run=True,
+            state_checker=lambda cid: {"status": "busy", "conv_id": cid},
+            launcher=lambda *a, **kw: self.fail("must not spawn"),
+        )
+        self.assertEqual(res_busy_dry["action"], "deferred")
+        self.assertIsNone(core.delivery(m_busy["id"]))
+
+        res_busy = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            dry_run=False,
+            state_checker=lambda cid: {"status": "busy", "conv_id": cid},
+            launcher=lambda *a, **kw: self.fail("must not spawn"),
+        )
+        self.assertEqual(res_busy["action"], "deferred")
+        rec = core.delivery(m_busy["id"])
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["state"], "busy")
+        self.assertEqual(rec["sid"], "conv-w1")
+
+        # 2) Revoke all sessions -> desktop.sqlite3 still exists -> MUST NOT fall back to legacy spawn
+        core.unregister("conv-w1")
+        self.assertEqual(core.sessions(), {})
+        self.store.send_message(
+            "codex", "agy", "After all revoked", "body", msg_type="question"
+        )
+        res_revoked = gate.run_gate(
+            self.store,
+            "agy",
+            self.state_dir,
+            launcher=lambda *a, **kw: self.fail("must not fall back to legacy spawn when all sessions revoked"),
+        )
+        self.assertEqual(res_revoked["action"], "noop")
+        self.assertEqual(res_revoked["exit_code"], 0)
+
+        # 3) Desktop open failure when desktop is configured -> fail closed with desktop_error, never spawn
+        with patch.object(gate, "_try_open_desktop", return_value=None):
+            res_err = gate.run_gate(
+                self.store,
+                "agy",
+                self.state_dir,
+                launcher=lambda *a, **kw: self.fail("must not fall back to legacy spawn on desktop open error"),
+            )
+        self.assertEqual(res_err["action"], "desktop_error")
+        self.assertEqual(res_err["exit_code"], 1)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -21,34 +22,52 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+class VisibilityRateLimit(ValidationError):
+    def __init__(self, until):
+        self.until = until
+        super().__init__(f"GitHub visibility check rate limited until {until}. Sync the original ID later.")
+
+
+def _token(box):
+    return os.environ.get("AMAIL_TOKEN_" + box["alias"].upper().replace("-", "_"))
+
+
 def private(box):
-    # Check both the pinned ID and name. SSH-only hosts also have to prove
-    # access to the exact, pinned mailbox history on the authenticated fetch.
-    token = os.environ.get("AMAIL_TOKEN_" + box["alias"].upper().replace("-", "_"))
-    for suffix in (
-        "repos/" + box["repository"],
-        "repositories/" + box["repository_id"],
-    ):
-        req = urllib.request.Request(
-            "https://api.github.com/" + suffix,
-            headers={"Cache-Control": "no-cache", "User-Agent": "agent-mail"},
-        )
-        if token:
-            req.add_unredirected_header("Authorization", "Bearer " + token)
-        try:
-            with urllib.request.urlopen(req, timeout=10) as res:
-                data = json.load(res)
-                require(
-                    token
-                    and data.get("visibility") == "private"
-                    and str(data["id"]) == box["repository_id"]
-                    and data["full_name"] == box["repository"]
-                    and data["default_branch"] == "main",
-                    "Repository not private or binding changed",
-                )
-        except urllib.error.HTTPError as e:
-            if token or e.code != 404:
-                raise ValidationError("GitHub visibility check failed") from None
+    # Query the same name used for SSH. Authenticated metadata also pins the numeric ID.
+    token = _token(box)
+    req = urllib.request.Request(
+        "https://api.github.com/repos/" + box["repository"],
+        headers={"Cache-Control": "no-cache", "User-Agent": "agent-mail"},
+    )
+    if token:
+        req.add_unredirected_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            data = json.load(res)
+            require(
+                token
+                and isinstance(data, dict)
+                and data.get("visibility") == "private"
+                and str(data.get("id")) == box["repository_id"]
+                and data.get("full_name") == box["repository"]
+                and data.get("default_branch") == "main",
+                "Repository not private or binding changed",
+            )
+    except urllib.error.HTTPError as e:
+        headers = e.headers or {}
+        e.close()
+        if e.code == 429 or (e.code == 403 and (
+            headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
+        )):
+            now = int(time.time())
+            reset = headers.get("X-RateLimit-Reset", "")
+            delay = headers.get("Retry-After", "")
+            until = now + int(delay) if delay.isdigit() else (
+                int(reset) if reset.isdigit() else now + 60
+            )
+            raise VisibilityRateLimit(max(now + 15, min(until + 5, now + 3605))) from None
+        if token or e.code != 404:
+            raise ValidationError("GitHub visibility check failed") from None
 
 
 class Exchange:
@@ -58,6 +77,34 @@ class Exchange:
         self.cache = store.tmp_dir / "objects.git"
         self.queue = store.tmp_dir / "outbox.json"
         self.anchor = store.tmp_dir / "verified.json"
+
+    def retry_at(self):
+        # A different credential has its own quota. Never cache a successful privacy check.
+        path = self.cache.parent / "visibility-retry.json"
+        if path.is_file():
+            retry = json.loads(path.read_text())
+            if retry["authenticated"] == bool(_token(self.box)):
+                return retry["until"]
+        return 0
+
+    def _check_backoff(self):
+        until = self.retry_at()
+        if until > time.time():
+            raise VisibilityRateLimit(until)
+        return until
+
+    def _check_private(self):
+        until = self._check_backoff()
+        path = self.cache.parent / "visibility-retry.json"
+        try:
+            private(self.box)
+        except VisibilityRateLimit as exc:
+            self.store._atomic_write_json(
+                path, {"authenticated": bool(_token(self.box)), "until": exc.until}
+            )
+            raise
+        if until:
+            path.unlink(missing_ok=True)
 
     def git(self, *args, data=None, binary=False):
         env = {
@@ -95,9 +142,9 @@ class Exchange:
         )
         return proc.stdout if binary else proc.stdout.decode().strip()
 
-    def head(self):
-        refs = self.git("ls-remote", self.url, "refs/heads/main")
-        if not refs:
+    def head(self, allow_empty=False):
+        # A known mailbox must have main. Fetch it directly; an absent ref fails closed.
+        if allow_empty and not self.git("ls-remote", self.url, "refs/heads/main"):
             require(not self.git("ls-remote", self.url), "Unexpected remote history")
             return ""
         self.git("fetch", "--no-tags", self.url, "refs/heads/main")
@@ -180,7 +227,7 @@ class Exchange:
             "commit-tree", tree, *(["-p", base] if base else []), "-m", "Agent Mail"
         )
         require(get(self.box["alias"]) == self.box, "Mailbox disabled")
-        private(self.box)
+        self._check_private()
         if base:
             self.git("merge-base", "--is-ancestor", base, new)
         # Compare-and-swap, including a missing ref on bootstrap. Never replace a concurrent tip.
@@ -203,17 +250,25 @@ class Exchange:
         return new
 
     def run(self, pull_only=False, bootstrap=False):
-        private(self.box)
+        pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
+        # A writer checks immediately before push in commit(). Read-only syncs
+        # check before fetch. Staged SSH data stays private until checked.
+        deferred = not pull_only and (bootstrap or bool(pending))
+        if deferred:
+            self._check_backoff()
+        else:
+            self._check_private()
         require(not self.cache.is_symlink(), "Invalid git cache")
         self.cache.mkdir(mode=0o700, exist_ok=True)
         if not (self.cache / "HEAD").exists():
             self.git("init", "--bare")
-        head = self.head()
+        head = self.head(allow_empty=bootstrap and not self.anchor.exists())
         prev = json.loads(self.anchor.read_text()) if self.anchor.exists() else {}
         if prev:
             require(head, "Remote history lost")
             self.git("merge-base", "--is-ancestor", prev["head"], head)
-        if not head:
+        created = not head
+        if created:
             require(
                 bootstrap and not pull_only,
                 "Empty repository. Owner must initialize first",
@@ -222,7 +277,6 @@ class Exchange:
         files = self.inspect(head)
         for p, sha in prev.get("files", {}).items():
             require(files.get(p) == sha, "Published data changed or removed")
-        pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
         local, incoming, add, ids = {}, {}, {}, {}
         for path in self.store.messages_dir.glob("*.md"):
             require(not path.is_symlink() and path.is_file(), "Unsafe message path")
@@ -240,11 +294,15 @@ class Exchange:
                 )
             else:
                 incoming[path] = self.git("cat-file", "blob", sha, binary=True)
+        unchanged = set()
         for path, raw in {**local, **incoming}.items():
             require(len(raw) <= 262144, "Oversize message")
             m = self.validate(path, raw)
             require(m.id not in ids, "Duplicate message ID")
             ids[m.id] = m
+            if (prev.get("verified_store") == self.box["store_id"] and path in local
+                    and path in files and prev.get("files", {}).get(path) == files[path]):
+                unchanged.add(m.id)
             if path not in files:
                 require(
                     pending.get(m.id) == digest(raw)
@@ -254,7 +312,7 @@ class Exchange:
                 add[path] = raw
         require(set(pending) <= set(ids), "Missing outbox file")
         keys = (
-            directory.verify_messages(self.box, ids.values(), prev.get("keys", {}))
+            directory.verify_messages(self.box, ids.values(), prev.get("keys", {}), unchanged=unchanged)
             if team(self.box)
             else {}
         )
@@ -275,8 +333,6 @@ class Exchange:
                 "Invalid thread",
             )
         require(get(self.box["alias"]) == self.box, "Mailbox changed")
-        for path, raw in incoming.items():
-            self.store._atomic_write_text(self.store.home / path, raw.decode())
         if add and not pull_only:
             head = self.commit(head, add)
             verified = self.inspect(head)
@@ -289,8 +345,13 @@ class Exchange:
                 "Unverified push",
             )
             files = verified
+        elif deferred and not created:
+            # A prior push may have succeeded despite a lost acknowledgement.
+            self._check_private()
+        for path, raw in incoming.items():
+            self.store._atomic_write_text(self.store.home / path, raw.decode())
         self.store._atomic_write_json(
-            self.anchor, {"head": head, "files": files, "keys": keys}
+            self.anchor, {"head": head, "files": files, "keys": keys, "verified_store": self.box["store_id"]}
         )
         remaining = (
             {p.split("/")[1][:26]: digest(raw) for p, raw in add.items()}

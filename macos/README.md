@@ -19,11 +19,15 @@ open "macos/Agent Mail Float.app"
 
 应用仅连接 `http://127.0.0.1:8765/`，使用独立的临时 WebKit 存储，内部邮箱使用 `human` 身份。团队邮箱可在通讯录中切换本机已挂载的身份，草稿按邮箱和身份隔离。打开邮件沿用网页的已读行为。发送、回复、确认和归档均需手动操作。
 
+## 独立更新
+
+悬浮窗在构建时打包本仓库的界面脚本和样式。更新 `amail` 命令行程序或 Web 服务后，已运行的悬浮窗仍使用启动时的资源。若现有应用放在其他目录，可将 `AGENT_MAIL_FLOAT_DIR` 设为该目录的绝对路径后运行构建脚本。处理完草稿后退出并重新打开该应用，右键信封查看客户端版本。无需重新构建 Glass Island。
+
 ## 使用
 
 - 单击菜单栏信封显示或隐藏窗口。右键可复位位置、重新载入、打开网页版或退出。
-- 独立模式下拖动标题移动窗口，点箭头折叠。按 ⌘W 隐藏。
-- Clawd Float 顶栏可见时，点岛上的信封展开邮箱。支持原位展开的宿主会让出收起条的位置，只显示邮箱面板。点击上箭头、关闭按钮或按 ⌘W 可收起邮箱并恢复小岛。旧版宿主仍将邮箱放在岛下方 6 pt。宿主隐藏或心跳中断超过 6 秒时恢复独立模式。
+- 独立模式下拖动标题移动窗口，点箭头折叠。共享时，Agent Mail Float 1.5.1 可以在 Glass Island 2.4.22 上拖动邮箱标题移动共享岛。按 ⌘W 隐藏。
+- Glass Island 顶栏可见时，点岛上的信封展开邮箱。支持原位展开的宿主会让出收起条的位置，只显示邮箱面板。点击上箭头、关闭按钮或按 ⌘W 可收起邮箱并恢复小岛。旧版宿主仍将邮箱放在岛下方 6 pt。宿主隐藏或心跳中断超过 6 秒时恢复独立模式。
 - 草稿随窗口保留在内存里。隐藏、折叠和切换模式均不重载网页。退出或重新载入前请先处理草稿。构建脚本不会重启正在运行的窗口，更新在下次启动生效。
 
 ## 共享灵动岛协议
@@ -35,6 +39,8 @@ open "macos/Agent Mail Float.app"
 | `local.clawdstudio.island.host.v1` | 宿主 | `frame`、`expanded`、`visible`、可选 `mailReplacesIsland` |
 | `local.clawdstudio.island.command.v1` | 宿主 | `target = mail`、`action = show` 或 `hide`、`frame`、可选 `mailReplacesIsland` |
 | `local.clawdstudio.island.mail.v1` | 悬浮窗 | `unread`、`expanded`、`online` |
+
+当宿主同时声明 `panelDrag` 和 `mailReplacesIsland` 时，标题拖动只在松手时发送 `local.clawdstudio.island.move.v1`，字段为 `source = mail` 和窗口 `frame`。
 
 当宿主声明 `mailReplacesIsland = true` 时，邮箱对齐收起条的顶边和水平中心，并在屏幕边缘避让。宿主让位时仍发送 `visible = true`、`expanded = false` 和原收起条坐标。只有用户隐藏宿主或宿主退出时才发送 `visible = false`。
 

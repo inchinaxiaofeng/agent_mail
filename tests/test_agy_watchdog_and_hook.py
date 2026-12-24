@@ -552,7 +552,12 @@ class HookTests(unittest.TestCase):
         self.assertEqual(set(res.keys()), {"injectSteps"})
         text = res["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn(m2["id"][:12], text)
-        self.assertNotIn(m1["id"][:12], text)
+        # Monotonic IDs created in one millisecond can share all 12 displayed
+        # characters. Check both distinct subjects as well as the new prefix.
+        self.assertIn("Follow-up urgent", text)
+        self.assertNotIn("Initial question", text)
+        if m1["id"][:12] != m2["id"][:12]:
+            self.assertNotIn(m1["id"][:12], text)
 
         # Next invocationNum == 0 without newer mail -> silent again
         self.assertEqual(mail_hook.handle_pre_invocation(turn0, self.store, "agy"), {})
@@ -758,6 +763,232 @@ class HookTests(unittest.TestCase):
         res = mail_hook.handle_stop(stop_payload, self.store, "agy")
         self.assertEqual(res.get("decision"), "continue")
         self.assertIn(m["id"][:12], res.get("reason", ""))
+
+    def test_hook_filters_bound_threads_from_unrelated_sessions(self) -> None:
+        autopilot_dir = self.home / "tmp" / "agy-autopilot"
+        autopilot_dir.mkdir(parents=True, exist_ok=True)
+        (autopilot_dir / "sessions.json").write_text(
+            json.dumps(
+                {
+                    "router": "conv-router",
+                    "sessions": {
+                        "conv-worker-a": {"project": "AgentMail", "keywords": ["amail"]},
+                        "conv-worker-b": {"project": "DTE", "keywords": ["dte"]},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        m_bound = self.store.send_message(
+            "codex", "agy", "Worker A bound thread", "body a", msg_type="question"
+        )
+        m_explicit = self.store.send_message(
+            "codex", "agy#conv-worker-b", "Worker B explicit", "body b", msg_type="question"
+        )
+        m_unbound = self.store.send_message(
+            "codex", "agy", "General unbound mail", "body u", msg_type="question"
+        )
+        (autopilot_dir / "thread_bindings.json").write_text(
+            json.dumps(
+                {
+                    m_bound["thread_id"]: {
+                        "session_id": "conv-worker-a",
+                        "updated_at": "2026-12-24T00:00:00Z",
+                        "source": "auto",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1) Unrelated session: hides m_bound and m_explicit, shows only m_unbound
+        unrelated_art = self.root / "art_unrelated"
+        res_unrelated = mail_hook.handle_session_start(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-unrelated",
+                "artifactDirectoryPath": str(unrelated_art),
+            },
+            self.store,
+            "agy",
+        )
+        text_unrelated = res_unrelated["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("General unbound mail", text_unrelated)
+        self.assertNotIn("Worker A bound thread", text_unrelated)
+        self.assertNotIn("Worker B explicit", text_unrelated)
+
+        # PreInvocation in unrelated session: new mail bound to worker A must NOT spam unrelated session
+        m_bound_reply = self.store.send_message(
+            "codex", "agy", "", "follow-up for worker A", msg_type="question", reply_to=m_bound["id"]
+        )
+        res_pre_unrelated = mail_hook.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "conversationId": "conv-unrelated",
+                "artifactDirectoryPath": str(unrelated_art),
+            },
+            self.store,
+            "agy",
+        )
+        self.assertEqual(res_pre_unrelated, {})
+
+        # 2) Bound owner (conv-worker-a): sees m_bound, m_bound_reply, and m_unbound, but NOT m_explicit (worker-b)
+        owner_art = self.root / "art_worker_a"
+        res_owner = mail_hook.handle_session_start(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-worker-a",
+                "artifactDirectoryPath": str(owner_art),
+            },
+            self.store,
+            "agy",
+        )
+        text_owner = res_owner["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Worker A bound thread", text_owner)
+        self.assertIn(m_bound_reply["id"][:12], text_owner)
+        self.assertIn("General unbound mail", text_owner)
+        self.assertNotIn("Worker B explicit", text_owner)
+
+        # 3) Router session: sees ALL pending messages
+        router_art = self.root / "art_router"
+        res_router = mail_hook.handle_session_start(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-router",
+                "artifactDirectoryPath": str(router_art),
+            },
+            self.store,
+            "agy",
+        )
+        text_router = res_router["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Worker A bound thread", text_router)
+        self.assertIn("Worker B explicit", text_router)
+        self.assertIn("General unbound mail", text_router)
+
+        # 4) Missing conversationId (and env unset) -> fallback to showing all
+        no_cid_art = self.root / "art_no_cid"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            res_no_cid = mail_hook.handle_session_start(
+                {
+                    "hookEventName": "SessionStart",
+                    "artifactDirectoryPath": str(no_cid_art),
+                },
+                self.store,
+                "agy",
+            )
+        text_no_cid = res_no_cid["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Worker A bound thread", text_no_cid)
+        self.assertIn("Worker B explicit", text_no_cid)
+        self.assertIn("General unbound mail", text_no_cid)
+
+        # 5) Fallback to ANTIGRAVITY_CONVERSATION_ID env var works too
+        env_art = self.root / "art_env_cid"
+        with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-unrelated"}):
+            res_env = mail_hook.handle_session_start(
+                {
+                    "hookEventName": "SessionStart",
+                    "artifactDirectoryPath": str(env_art),
+                },
+                self.store,
+                "agy",
+            )
+        text_env = res_env["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("General unbound mail", text_env)
+        self.assertNotIn("Worker A bound thread", text_env)
+        self.assertNotIn("Worker B explicit", text_env)
+
+    def test_hook_uses_desktop_core_owner_and_hub(self) -> None:
+        from agent_mail.desktop import Desktop
+
+        ws_r = self.root / "ws_r"
+        ws_a = self.root / "ws_a"
+        ws_b = self.root / "ws_b"
+        ws_r.mkdir()
+        ws_a.mkdir()
+        ws_b.mkdir()
+
+        core = Desktop(self.store, "agy")
+        core.register("conv-hub", ws_r, repo="inbox", role="router")
+        core.register("conv-worker-a", ws_a, repo="AgentMail", keywords=["amail"], role="worker")
+        core.register("conv-worker-b", ws_b, repo="DTE", keywords=["dte"], role="worker")
+
+        m_bound = self.store.send_message(
+            "codex", "agy", "Desktop Worker A bound", "body a", msg_type="question"
+        )
+        core.bind(m_bound["thread_id"], "conv-worker-a", "codex", source="manual")
+
+        m_delivered = self.store.send_message(
+            "codex", "agy", "Desktop Worker B delivered", "body b", msg_type="question", repo="DTE"
+        )
+        choice_b = core.route(m_delivered)
+        self.assertEqual(choice_b["session_id"], "conv-worker-b")
+        self.assertTrue(core.reserve(m_delivered, choice_b))
+        self.assertTrue(core.finish(m_delivered["id"], "delivered"))
+
+        m_unbound = self.store.send_message(
+            "codex", "agy", "Desktop Unbound mail", "body u", msg_type="question"
+        )
+
+        # 1) Desktop never broadcasts unbound mail to unrelated sessions
+        res_unrelated = mail_hook.handle_session_start(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-unrelated",
+                "artifactDirectoryPath": str(self.root / "art_d_unrelated"),
+            },
+            self.store,
+            "agy",
+        )
+        self.assertEqual(res_unrelated, {})
+
+        # 2) PreInvocation in unrelated conversation suppresses new reply on worker A's bound thread
+        self.store.send_message(
+            "codex", "agy", "", "follow-up for worker A", msg_type="question", reply_to=m_bound["id"]
+        )
+        res_pre = mail_hook.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "conversationId": "conv-unrelated",
+                "artifactDirectoryPath": str(self.root / "art_d_unrelated"),
+            },
+            self.store,
+            "agy",
+        )
+        self.assertEqual(res_pre, {})
+
+        # 3) Worker A sees its own pending thread only
+        res_a = mail_hook.handle_session_start(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-worker-a",
+                "artifactDirectoryPath": str(self.root / "art_d_a"),
+            },
+            self.store,
+            "agy",
+        )
+        text_a = res_a["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Desktop Worker A bound", text_a)
+        self.assertNotIn("Desktop Unbound mail", text_a)
+        self.assertNotIn("Desktop Worker B delivered", text_a)
+
+        # 4) Hub sees unassigned mail only
+        res_hub = mail_hook.handle_session_start(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-hub",
+                "artifactDirectoryPath": str(self.root / "art_d_hub"),
+            },
+            self.store,
+            "agy",
+        )
+        text_hub = res_hub["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("Desktop Worker A bound", text_hub)
+        self.assertNotIn("Desktop Worker B delivered", text_hub)
+        self.assertIn("Desktop Unbound mail", text_hub)
 
 
 if __name__ == "__main__":
