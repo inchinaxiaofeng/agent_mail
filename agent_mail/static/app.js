@@ -163,12 +163,20 @@
     noteFor(id, "同步中…");
     try {
       const r = await mail.request(id, "sync", { pull_only: pullOnly || !!box.observe });
-      noteFor(id, r.pending ? "待发 " + r.pending + " 封 · 点刷新重试" : "");
+      const notes = [];
+      if (r.pending) notes.push("待发 " + r.pending + " 封 · 点刷新重试");
+      if (r.unsigned) notes.push(r.unsigned + " 封缺少签名，已隔离，请发件方核对");
+      noteFor(id, notes.join(" · "));
       if (id !== mail.id) return;
       if (!pullOnly) showToast("同步完成 · 新收 " + r.received + " · 待发 " + r.pending, "success");
       await Promise.all([loadMessages(), loadOverview()]);
     } catch (err) {
-      noteFor(id, "同步未完成 · " + err.message);
+      const reason = err.message === "Unsupported external file"
+        ? "仓库含不支持的文件，请联系维护者检查，暂时不用重复刷新。"
+        : err.message === "Missing team signature"
+          ? "邮件缺少团队签名，请发件方核对签名后再同步。"
+          : err.message;
+      noteFor(id, "同步未完成 · " + reason);
     }
   }
 
@@ -1585,11 +1593,22 @@
     btnRead.classList.toggle("active-state", allRead);
     btnRead.title = allRead ? "All messages in thread are read" : "Mark all messages in thread as read";
 
+    const pendingReply = !external && msgs.some(m => m.needs_reply && !m.is_acked);
     const btnAck = $("btn-thread-ack");
-    btnAck.textContent = allAcked ? "✓ Acked" : "Ack";
+    btnAck.textContent = allAcked ? "✓ Acked" : pendingReply ? "先回复" : "Ack";
     btnAck.disabled = allAcked;
     btnAck.classList.toggle("active-state", allAcked);
     btnAck.title = allAcked ? "All messages in thread are acknowledged" : "Acknowledge all messages in thread";
+
+    if (pendingReply) btnAck.title = "还有待回复的邮件。点击定位，回复后再确认。";
+    if (!external && ctx.guided && parent?.needs_reply) {
+      const note = $("mb-reply-note");
+      note.hidden = false;
+      note.setAttribute("role", "status");
+      const index = msgs.indexOf(parent) + 1;
+      note.textContent = (msgs.length > 1 ? "第 " + index + " 封需回复。" : "这封邮件需要回复。")
+        + "请先回复 " + parent.from_agent + "，发送成功后再点「确认」。";
+    }
 
     const btnArchive = $("btn-thread-archive");
     btnArchive.textContent = allArchived ? "✓ Archived" : "Archive";
@@ -1702,7 +1721,7 @@
               ${
                 m.is_acked
                   ? `<span class="pill pill-acked" title="Acknowledged">&#10003; acked</span>`
-                  : `<button type="button" class="btn btn-subtle btn-xs" data-msg-ack="${escapeHtml(m.id)}" title="Acknowledge this message">Ack</button>`
+                  : `<button type="button" class="btn btn-subtle btn-xs" data-msg-ack="${escapeHtml(m.id)}" title="${m.needs_reply && !replyContext?.peers ? "请先回复这封邮件，再确认" : "Acknowledge this message"}">${m.needs_reply && !replyContext?.peers ? "先回复" : "Ack"}</button>`
               }
             </div>
             <div class="thread-msg-time-row">
@@ -1715,11 +1734,35 @@
       </article>`;
   }
 
+  function guideReply(ctx, message) {
+    if (ctx !== replyContext || $("btn-reply-send").disabled) return;
+    if (ctx.parent !== message.id) {
+      if (["reply-body", "reply-to-input", "reply-cc-input"].some(id => $(id).value)) {
+        showToast("另一封邮件还有草稿。请先处理草稿，再点这封邮件的「先回复」。", "warn", 5500);
+        return;
+      }
+      replyContext = Object.freeze({ ...ctx, parent: message.id, guided: true });
+      populateReplyDefaultsFromThread([message]);
+      state.reply.to = [message.from_agent];
+      state.reply.cc = [];
+    } else {
+      replyContext = Object.freeze({ ...ctx, guided: true });
+    }
+    renderThreadDetail({ preserveScroll: true });
+    const card = $$("#thread-messages [data-card-msg-id]").find(el => el.dataset.cardMsgId === message.id);
+    card?.scrollIntoView({ block: "nearest" });
+    $("reply-body").focus();
+  }
+
   async function updateMessagesState(msgIds, patch, feedbackText) {
     if (!msgIds || !msgIds.length) return;
+    const ctx = replyContext;
     try {
-      const ctx = replyContext;
       if (!ctx || msgIds.some(id => !state.threadMessages.some(m => m.id === id))) return;
+      if (patch.ack && !ctx.peers) {
+        const required = state.threadMessages.find(m => msgIds.includes(m.id) && m.needs_reply && !m.is_acked);
+        if (required) return guideReply(ctx, required);
+      }
       if (ctx.peers) {
         const flag = patch.archive ? "archive" : patch.ack ? "ack" : "read";
         for (const id of msgIds) await mail.request(ctx.id, "mark", { id, flag, identity: ctx.me });
@@ -1735,6 +1778,11 @@
         state.selectedThreadId ? openThread(state.selectedThreadId, state.selectedMsgId, { markRead: false }) : Promise.resolve(),
       ]);
     } catch (err) {
+      if (ctx !== replyContext) return;
+      if (patch.ack && (err.data?.reply_required || err.message.startsWith("Cannot ack unreplied"))) {
+        showToast("尚未确认。请先回复标有「待回复」的邮件，发送成功后再点「确认」。", "warn", 6000);
+        return;
+      }
       showToast(`Action failed: ${err.message}`, "error");
     }
   }
@@ -1867,7 +1915,7 @@
       if (ctx !== replyContext) return;
       $("reply-body").value = "";
       replyContext = null;
-      showToast("Reply sent", "success", 2400);
+      showToast(ctx.guided ? "回复已发送，现在可以确认原邮件。" : "Reply sent", "success", 3200);
       await Promise.all([
         openThread(state.selectedThreadId, state.selectedMsgId, { markRead: true, scrollToBottom: true }),
         loadMessages(),

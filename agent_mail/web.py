@@ -1228,7 +1228,15 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
             )
             self._send_error_json(status_code, str(exc), code="sync_error")
         except (ValidationError, ValueError) as exc:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), code="validation_error")
+            if str(exc).startswith("Cannot ack unreplied message(s)"):
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "尚未确认。请先回复标有「待回复」的邮件，发送成功后再点「确认」。",
+                    code="validation_error",
+                    extra={"reply_required": True},
+                )
+            else:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), code="validation_error")
         except AgentMailError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), code="agent_mail_error")
         except Exception as exc:  # pragma: no cover - defensive fallback
