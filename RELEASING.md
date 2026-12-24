@@ -38,3 +38,7 @@ git push origin --delete "dist/$tag"
 ```
 
 3. 让 dev 包含 main 的正式提交，再进入下一开发版本。修复稳定版时从 main 建修复分支，使用新的补丁版本，完成后同步回 dev。
+
+## 已有标签的发布重试
+
+只有在确认标签仍指向已验收的源代码、GitHub 尚无对应 Release、签名包与标签中的摘要相符时，才使用此流程。先将工作流修复同步至 main，然后执行 `git push origin origin/main:refs/heads/publish/v1.0.0`。流水线先确认发布脚本属于 main，再切回原标签构建并验证。发布成功后移除当前重试分支和安装包暂存分支。不要移动正式标签。
