@@ -25,7 +25,8 @@ def digest(raw):
 class VisibilityRateLimit(ValidationError):
     def __init__(self, until):
         self.until = until
-        super().__init__(f"GitHub visibility check rate limited until {until}. Sync the original ID later.")
+        when = time.strftime("%H:%M:%S", time.localtime(until))
+        super().__init__(f"GitHub 检查次数已达上限，请在 {when} 后刷新，无需重发。")
 
 
 def _token(box):
@@ -157,6 +158,10 @@ class Exchange:
         for row in self.git("ls-tree", "-rl", head).splitlines():
             attrs, path = row.split("\t", 1)
             mode, kind, sha, size = attrs.split()
+            # Repository housekeeping only. Never materialize it, treat it as
+            # mail, or apply its patterns. read-tree preserves it on append.
+            if path == ".gitignore" and mode == "100644" and kind == "blob" and int(size) <= 16384:
+                continue
             require(
                 mode == "100644"
                 and kind == "blob"
@@ -294,10 +299,16 @@ class Exchange:
                 )
             else:
                 incoming[path] = self.git("cat-file", "blob", sha, binary=True)
+        # Keep unsigned remote mail out of the local inbox, roster, reply graph
+        # and verified-file index. Never downgrade an existing or local file.
+        unsigned = {}
         unchanged = set()
         for path, raw in {**local, **incoming}.items():
             require(len(raw) <= 262144, "Oversize message")
             m = self.validate(path, raw)
+            if team(self.box) and path in incoming and not m.refs and path not in prev.get("files", {}):
+                unsigned[path] = files[path]
+                continue
             require(m.id not in ids, "Duplicate message ID")
             ids[m.id] = m
             if (prev.get("verified_store") == self.box["store_id"] and path in local
@@ -348,10 +359,16 @@ class Exchange:
         elif deferred and not created:
             # A prior push may have succeeded despite a lost acknowledgement.
             self._check_private()
+        for path, sha in unsigned.items():
+            # Verified history is still immutable. An unsigned remote may
+            # later acquire a real signature; re-evaluate it on the next pull.
+            require(files.pop(path) == sha, "Unverified remote entry changed")
+            del incoming[path]
         for path, raw in incoming.items():
             self.store._atomic_write_text(self.store.home / path, raw.decode())
         self.store._atomic_write_json(
-            self.anchor, {"head": head, "files": files, "keys": keys, "verified_store": self.box["store_id"]}
+            self.anchor, {"head": head, "files": files, "keys": keys, "verified_store": self.box["store_id"],
+                          "unsigned": unsigned}
         )
         remaining = (
             {p.split("/")[1][:26]: digest(raw) for p, raw in add.items()}
@@ -363,6 +380,7 @@ class Exchange:
             "mailbox": self.box["alias"],
             "head": head,
             "received": len(incoming),
+            "unsigned": len(unsigned),
             "published": 0 if pull_only else len(add),
             "pending": len(remaining),
         }

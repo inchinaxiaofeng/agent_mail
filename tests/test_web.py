@@ -253,6 +253,21 @@ class TestWebAPIEndToEnd(unittest.TestCase, _LiveWebServerMixin):
         self._stop_server(self.server, self.thread)
         self._tmpdir.cleanup()
 
+    def test_blocker_ack_explains_next_step_without_changing_state(self):
+        mid = self.server.store.send_message(
+            "agy", "human", "alert", "offline", msg_type="blocker"
+        )["id"]
+        status, data = self._request_json(
+            self.base_url, "POST", "/api/messages/state", {"agent": "human", "msg_ids": [mid], "ack": True}
+        )
+        self.assertEqual(status, 400)
+        self.assertTrue(data["reply_required"])
+        self.assertIn("先回复", data["error"])
+        self.assertNotIn("--force", data["error"])
+        mail = self.server.store.read_message(mid, agent_id="human")
+        self.assertTrue(mail["needs_reply"])
+        self.assertFalse(mail["is_acked"] or mail["is_read"])
+
     def test_full_rest_workflow_and_response_contracts(self) -> None:
         # 1. GET /api/overview on empty store
         status, ov = self._request_json(self.base_url, "GET", "/api/overview")

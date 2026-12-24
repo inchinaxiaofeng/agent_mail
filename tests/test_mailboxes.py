@@ -354,6 +354,15 @@ class Mailboxes(unittest.TestCase):
             )
         self.assertEqual(mb.open_box(team).list_inbox("human")[0]["type"], "status")
 
+    def test_only_small_regular_root_gitignore_is_ignored(self):
+        ex = Exchange(self.box, self.store)
+        for mode, path, size in [("120000", ".gitignore", 8), ("100644", ".gitignore", 20000),
+                                 ("100644", "notes/.gitignore", 4), ("100644", ".env", 10)]:
+            row = f"{mode} blob fake {size}\t{path}"
+            with self.subTest(row=row), patch.object(ex, "git", return_value=row):
+                with self.assertRaisesRegex(ValidationError, "Unsupported external file"):
+                    ex.inspect("HEAD")
+
     def test_one_visibility_request_per_pull_or_push(self):
         from urllib.error import HTTPError
 

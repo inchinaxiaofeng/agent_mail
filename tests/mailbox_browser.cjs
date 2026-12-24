@@ -65,6 +65,38 @@ const {chromium}=require('playwright');
     await page.locator('#btn-compose').click();
     assert.equal(await page.locator('#compose-body').inputValue(),'internal draft');
     await page.keyboard.press('Escape');
+    // An older blocker must receive the reply even when a newer FYI arrived.
+    const sendInternal = async payload => {
+      const response = await page.request.post(new URL('/api/messages',process.argv[2]).href,{data:payload});
+      assert(response.ok());
+      return (await response.json()).message;
+    };
+    const alert = await sendInternal({from_agent:'agy',to:['human'],subject:'test blocker',body:'blocked',msg_type:'blocker'});
+    await sendInternal({from_agent:'cc',to:['human'],subject:'later FYI',body:'later',msg_type:'note',reply_to:alert.id});
+    await page.reload();
+    await page.locator('[data-nav="mail:all"]').click();
+    await list.getByText('later FYI',{exact:true}).click();
+    const ack = page.locator('#btn-thread-ack');
+    await page.locator('#thread-messages [data-msg-ack]').filter({hasText:'先回复'}).first().waitFor();
+    assert.equal(await ack.innerText(),'先回复');
+    const draft = page.locator('#reply-body');
+    await draft.fill('keep this draft');
+    await ack.click();
+    assert.equal(await draft.inputValue(),'keep this draft');
+    await draft.fill('');
+    await ack.click();
+    await page.locator('#mb-reply-note').getByText(/请先回复 agy/).waitFor();
+    assert(await draft.evaluate(el=>el===document.activeElement));
+    assert.equal(await page.locator('#reply-cc-chips .recipient-chip').count(),0);
+    await draft.fill('reply to original');
+    const sentReply = page.waitForRequest(req=>req.method()==='POST' && req.url().endsWith('/api/messages'));
+    await page.locator('#btn-reply-send').click();
+    const payload = (await sentReply).postDataJSON();
+    assert.equal(payload.reply_to,alert.id);
+    assert.deepEqual(payload.to,['agy']);
+    await page.locator('#thread-messages').getByText('reply to original').waitFor();
+    await page.locator('[data-card-msg-id="'+alert.id+'"] [data-msg-ack]').click();
+    await page.locator('[data-card-msg-id="'+alert.id+'"] .pill-acked').waitFor();
     assert.deepEqual(errors,[]);
     console.log('PASS shared list, aggregate, draft isolation, pinned submit and reply');
     // A phone viewport and a test bridge. Real files still go to the isolated bare repository.

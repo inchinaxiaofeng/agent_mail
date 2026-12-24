@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from . import mailboxes as mb
 from . import team
-from .exchange import Exchange
+from .exchange import Exchange, VisibilityRateLimit
 from .sync import _sync_lock
 
 
@@ -254,6 +254,7 @@ def refresh(alias):
     out = {
         "mailbox": alias,
         "head": verified.get("head"),
+        "unsigned": len(verified.get("unsigned", {})),
         "received": 0,
         "published": 0,
         "pending": 0,
@@ -304,7 +305,26 @@ def _due(box, live, now):
     return not _delay(box, live, now)
 
 
-def _wait_live(selected, live, interval):
+class _SyncBackoff:
+    """Independent daemon retry windows. Manual sync still checks GitHub's own limit."""
+
+    def __init__(self):
+        self.failures = {}
+
+    def remaining(self, alias):
+        return max(0, self.failures.get(alias, (0, 0))[1] - time.monotonic())
+
+    def failed(self, alias):
+        # Invalid remote trees can persist overnight. Never hammer the same tip.
+        delay = min(1800, max(180, self.failures.get(alias, (0, 0))[0] * 2))
+        self.failures[alias] = (delay, time.monotonic() + delay)
+        return delay
+
+    def recovered(self, alias):
+        self.failures.pop(alias, None)
+
+
+def _wait_live(selected, live, interval, backoff):
     # Watch atomic replacements via the parent directory. Subscribe before
     # recomputing deadlines, so a concurrent delivery cannot be missed.
     boxes = [mb.get(a) for a in selected]
@@ -327,6 +347,10 @@ def _wait_live(selected, live, interval):
         now = time.time()
         delays = [max(8, interval)]
         for box in boxes:
+            remaining = backoff.remaining(box["alias"])
+            if remaining:
+                delays.append(remaining)
+                continue
             retry = Exchange(box, mb.open_box(box)).retry_at()
             if retry > now:
                 delays.append(retry - now)
@@ -339,7 +363,11 @@ def _wait_live(selected, live, interval):
 
 
 def run(aliases=(), once=False, interval=180, live=()):
+    backoff = _SyncBackoff()
+
     def one(alias):
+        if backoff.remaining(alias):
+            return None
         try:
             box = mb.get(alias)
             retry = Exchange(box, mb.open_box(box)).retry_at()
@@ -350,13 +378,19 @@ def run(aliases=(), once=False, interval=180, live=()):
             if live and not retry and not _due(box, live, time.time()):
                 return None
             result = refresh(alias)
+            backoff.recovered(alias)
             if alias in live and result.get("route_states", {}).get("replied"):
                 (mb.location(box["store_id"]) / "tmp" / "live-reply").touch()
             return result
+        except VisibilityRateLimit as exc:
+            # Exchange persists this server-specified deadline across restarts.
+            return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": exc.until,
+                    "checked_at": int(time.time())}
         except Exception as exc:  # noqa: BLE001 - isolate a failing workspace from the others
             return {
                 "mailbox": alias,
                 "error": type(exc).__name__,
+                "retry_in": backoff.failed(alias),
                 "checked_at": int(time.time()),
             }
 
@@ -381,10 +415,7 @@ def run(aliases=(), once=False, interval=180, live=()):
         if once:
             return int(any("error" in r for r in results))
         if live:
-            if any("error" in r for r in results):
-                time.sleep(30)
-            else:
-                _wait_live(selected, live, interval)
+            _wait_live(selected, live, interval, backoff)
         else:
             time.sleep(max(8, interval))
 
