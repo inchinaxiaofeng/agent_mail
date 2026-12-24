@@ -133,6 +133,7 @@ def init_git_sync(
     without conflicting `.agent_mail.json` root commits.
     """
     resolved_home = resolve_home(home)
+    MailStore(resolved_home).require_internal_home()
     resolved_home.mkdir(parents=True, exist_ok=True)
 
     git_dir = resolved_home / ".git"
@@ -212,6 +213,7 @@ def sync_store(
 ) -> Dict[str, Any]:
     """Commit local store changes, rebase from remote if present, and push."""
     resolved_home = resolve_home(home)
+    MailStore(resolved_home).require_internal_home()
     if not (resolved_home / ".git").exists():
         raise SyncError(
             f"Store at {resolved_home} is not a git repository. "
@@ -316,6 +318,7 @@ def _sync_store_locked(
                 commit_sha = _run_git(resolved_home, ["rev-parse", "HEAD"]).stdout.strip()
 
         if not pull_only and has_head:
+            store.require_internal_home()
             _run_git(resolved_home, ["push", "-u", remote, target_branch])
             pushed = True
 

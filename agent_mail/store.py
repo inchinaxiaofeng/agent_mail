@@ -399,6 +399,14 @@ class MailStore:
             raise ValidationError(f"Expected JSON object in {path}")
         return data
 
+    def require_internal_home(self) -> None:
+        """A raw Git checkout must never become an unsigned external writer."""
+        if self.meta_path.exists() and self._read_json(self.meta_path).get("external"):
+            raise ValidationError(
+                "这是外部邮箱仓，不能用作普通邮箱目录。请用 amail mailbox list 查别名，"
+                "用 amail --mailbox ALIAS send 发信或 amail --mailbox ALIAS sync 同步。"
+            )
+
     def _ensure_initialized(self) -> None:
         if not self.meta_path.exists():
             self.init()
@@ -409,6 +417,8 @@ class MailStore:
 
     def init(self) -> Dict[str, Any]:
         """Initialize store directory structure, metadata, and .gitignore (idempotent)."""
+        if not isinstance(self, ExternalStore):
+            self.require_internal_home()
         for directory in (
             self.home,
             self.registry_dir,
@@ -1011,6 +1021,8 @@ class MailStore:
         ack_reply_to: bool = False,
     ) -> Dict[str, Any]:
         """Write an immutable append-only message into messages/."""
+        if not self.mailbox:
+            self.require_internal_home()
         self._ensure_initialized()
         clean_from = self._validate_agent_id(from_agent, field_name="from_agent")
         to_list = _normalize_list_arg(to)

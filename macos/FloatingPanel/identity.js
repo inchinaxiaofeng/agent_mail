@@ -8,7 +8,7 @@
     if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) throw Error('仅支持本机 Agent Mail');
     const method = (opts.method || 'GET').toUpperCase();
     if (window.amFixture) {
-      const localRead = url.pathname==='/api/mailboxes' && ['list','thread'].includes(JSON.parse(opts.body||'{}').action);
+      const localRead = url.pathname==='/api/mailboxes' && ['list','thread','quarantine'].includes(JSON.parse(opts.body||'{}').action);
       if (method !== 'GET' && !localRead) throw Error('Read-only test');
       if (url.searchParams.has('mark_read')) url.searchParams.set('mark_read','false');
     }
@@ -23,7 +23,7 @@
       const owner = box?.team && actor === box.me && actor.startsWith('human@');
       const allowed = url.pathname === '/api/mailboxes' ?
         ((canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
-          (registered && (['list','thread','mark','sync'].includes(payload.action) ||
+          (registered && (['list','thread','quarantine','mark','sync'].includes(payload.action) ||
             (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
             (owner && payload.action === 'autosync') ||
             (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :

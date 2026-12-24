@@ -96,6 +96,26 @@ class Mailboxes(unittest.TestCase):
         self.assertIn(g["id"], [m["id"] for m in store.list_inbox("cc@bob")])
         self.assertNotIn(g["id"], [m["id"] for m in store.list_inbox("agy@alice")])
 
+    def test_raw_external_clone_cannot_send_or_stage_via_ordinary_home(self):
+        from agent_mail.sync import init_git_sync, sync_store
+
+        clone = self.root / "checkout"
+        subprocess.check_call(["git", "clone", "-q", "-b", "main", self.dest, str(clone)])
+        store = MailStore(clone)
+        (clone / "unrelated.txt").write_text("private")
+        for attempt in (
+            store.init,
+            lambda: store.send_message("codex@alice", ["agy@bob"], "Test", "Body"),
+            lambda: sync_store(clone),
+            lambda: init_git_sync(clone),
+        ):
+            with self.assertRaisesRegex(ValidationError, "--mailbox"):
+                attempt()
+        self.assertFalse((clone / ".gitignore").exists())
+        self.assertFalse((clone / "messages").exists())
+        self.assertEqual(subprocess.check_output(["git", "-C", clone, "status", "--porcelain"]),
+                         b"?? unrelated.txt\n")
+
     def test_roundtrip(self):
         a = self.send()
         self.assertEqual(a["delivery"], "verified", a)
