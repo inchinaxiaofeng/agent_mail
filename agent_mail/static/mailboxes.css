@@ -125,3 +125,12 @@
   #team-fields .form-row { gap:3px }
   #team-fields .input { font-size:12px; height:31px }
 }
+
+#mail-list .msg-card.mb-isolated {filter:grayscale(1); color:var(--text-secondary)}
+#mail-list .mb-isolated .msg-subject {color:inherit}
+.mb-isolated .msg-card-top strong {font-size:12px}
+#quarantine-detail {overflow-wrap:anywhere; line-height:1.55}
+#quarantine-detail .thread-header {flex-direction:row;align-items:center}
+.mb-isolated-info {padding:12px 16px;font-size:13px;color:var(--text-secondary);max-height:40%;overflow:auto}
+.mb-isolated-info h3 {margin:10px 0 4px;color:var(--text-primary)}
+#quarantine-body {overflow:auto;white-space:pre-wrap;padding:14px 16px;border-top:1px solid var(--border);user-select:text}

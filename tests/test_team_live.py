@@ -179,6 +179,35 @@ class Live(unittest.TestCase):
         self.assertIn(name, ex.inspect(ex.head()))
         self.assertEqual(mb.sync(self.box, pull_only=True)["unsigned"], 1)
 
+        from types import SimpleNamespace
+        from agent_mail.mailbox_api import request
+        from agent_mail.store import MailStore
+        from agent_mail.web import AgentMailWebAPI
+
+        internal = MailStore(Path.home() / ".agent_mail")
+        internal.init()
+        server = SimpleNamespace(store=internal, api=AgentMailWebAPI(internal, "human"))
+
+        def query(action="list", store_id=self.box["store_id"], **opts):
+            return request(server, dict(store_id=store_id, action=action, **opts), "POST")
+
+        with patch.object(Exchange, "head", side_effect=AssertionError("No remote fetch")):
+            for view in ("inbox", "attention", "sent", "all"):
+                self.assertNotIn("quarantined", query(view=view))
+            for filters in ({"unread": True}, {"type": "note"}, {"q": "absent"}):
+                self.assertNotIn("quarantined", query(view="archived", **filters))
+            result = query(view="archived", q="unsigned")
+            item, = result["quarantined"]
+            self.assertEqual(query(view="archived", store_id="all")["quarantined"], [item])
+            self.assertEqual(item["claimed_from"], PEER)
+            self.assertFalse({"id", "thread_id", "body", "reply_to"}.intersection(item))
+            self.assertEqual(query("quarantine", token=item["token"])["body"].strip(), "unsigned")
+            for invalid in (next(iter(verified["files"].values())), "HEAD", None):
+                with self.assertRaises(ValidationError):
+                    query("quarantine", token=invalid)
+            self.assertFalse(self.store.read_message(mid, agent_id=ME)["is_replied"])
+            self.assertFalse((self.store.home / name).exists())
+
     def test_adaptive(self):
         tmp = self.store.tmp_dir
         (tmp / "last-sync.json").touch()

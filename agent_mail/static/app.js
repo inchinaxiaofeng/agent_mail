@@ -103,6 +103,8 @@
 
   function resetDetail() {
     saveReplyDraft();
+    $("quarantine-detail").hidden = true;
+    $("quarantine-body").textContent = "";
     replyContext = null;
     detailTicket++;
     state.selectedThreadId = state.selectedMsgId = null;
@@ -165,10 +167,12 @@
       const r = await mail.request(id, "sync", { pull_only: pullOnly || !!box.observe });
       const notes = [];
       if (r.pending) notes.push("待发 " + r.pending + " 封 · 点刷新重试");
-      if (r.unsigned) notes.push(r.unsigned + " 封缺少签名，已隔离，请发件方核对");
       noteFor(id, notes.join(" · "));
       if (id !== mail.id) return;
-      if (!pullOnly) showToast("同步完成 · 新收 " + r.received + " · 待发 " + r.pending, "success");
+      if (!pullOnly) {
+        const isolated = r.unsigned ? " · 归档中有 " + r.unsigned + " 封未签名邮件" : "";
+        showToast("同步完成 · 新收 " + r.received + " · 待发 " + r.pending + isolated, "success");
+      }
       await Promise.all([loadMessages(), loadOverview()]);
     } catch (err) {
       const reason = err.message === "Unsupported external file"
@@ -1260,6 +1264,7 @@
     if (target.startsWith("mail:")) {
       const view = target.slice(5);
       state.section = "mail";
+      if (view !== "archived" && !$("quarantine-detail").hidden) resetDetail();
       state.mailView = view;
       // Clear plan quick filter only if switching away via primary nav unless user explicitly clicked plan
       updateNavHighlight();
@@ -1324,6 +1329,13 @@
       await mail.request(id, "list", { view: params.view, q: params.q, type: params.type, unread: !!params.unread });
     if (ticket !== listTicket || id !== mail.id) return;
     state.messages = (data.messages || []).map(normMessage);
+    if (params.view === "archived" && !params.unread && !tasks) {
+      for (const entry of data.quarantined || []) {
+        state.messages.push({ ...entry, id: "isolated-" + entry.token, isolated: true });
+      }
+    }
+    if (!$("quarantine-detail").hidden && !state.messages.some(m =>
+        m.isolated && m.id === state.selectedMsgId && m.store_id === mail.source)) resetDetail();
     if (tasks) {
       const seen = new Set();
       state.messages = state.messages.filter(m => {
@@ -1385,6 +1397,17 @@
         const isSelected = mail.source === m.store_id && (
           (state.selectedThreadId && m.thread_id === state.selectedThreadId) ||
           (state.selectedMsgId && m.id === state.selectedMsgId));
+        if (m.isolated) {
+          return `
+            <div class="msg-card mb-isolated ${isSelected ? "selected" : ""}" role="option"
+                 aria-selected="${!!isSelected}" data-store-id="${escapeHtml(m.store_id)}"
+                 data-msg-id="${escapeHtml(m.id)}">
+              <div class="msg-card-top"><strong>已隔离 · 身份未验证</strong>
+                <span class="msg-time">${escapeHtml(relativeTime(m.created_at))}</span></div>
+              <div class="msg-subject-row"><bdi class="msg-subject">${escapeHtml(m.subject || "无主题")}</bdi></div>
+              <div class="msg-preview">${escapeHtml(mail.name(m.store_id))} · 自称 ${escapeHtml(m.claimed_from)}</div>
+            </div>`;
+        }
         const priClass = m.priority === "urgent" ? "priority-urgent" : m.priority === "high" ? "priority-high" : "";
         const recips = [...m.to, ...m.cc.map((c) => `cc:${c}`)].join(", ") || "all";
         const replyBadge = m.reply_count > 1 ? `<span class="msg-reply-count" title="${m.reply_count} messages in thread">${m.reply_count}</span>` : "";
@@ -1450,9 +1473,37 @@
     }
   }
 
+  // Isolated items have no thread, reply context, cursor or trusted sender.
+  async function showQuarantine(item) {
+    resetDetail();
+    const ticket = detailTicket;
+    mail.source = item.store_id;
+    state.selectedMsgId = item.id;
+    $("thread-empty-state").hidden = true;
+    $("quarantine-detail").hidden = false;
+    $("view-mail").classList.add("mobile-detail-open");
+    $("quarantine-subject").textContent = item.subject || "无主题";
+    $("quarantine-meta").textContent = mail.name(item.store_id) + " · 自称 " + item.claimed_from +
+      " → " + item.to.join(", ") + " · " + formatExactTime(item.created_at);
+    $("quarantine-body").textContent = "读取中…";
+    $("quarantine-body").scrollTop = 0;
+    renderMailList();
+    try {
+      const data = await mail.request(item.store_id, "quarantine", { token: item.token });
+      if (ticket === detailTicket) $("quarantine-body").textContent = data.body;
+    } catch {
+      if (ticket === detailTicket) $("quarantine-body").textContent = "隔离记录不可用，请刷新归档。";
+    }
+  }
+
   async function openThread(threadId, msgId, { markRead = true, scrollToBottom = false, source = mail.source } = {}) {
     const tid = threadId || msgId;
     if (!tid || (mail.id !== "all" && source !== mail.id) || (mail.sending.size && replyContext)) return;
+    if (msgId?.startsWith("isolated-")) {
+      const item = state.messages.find(m => m.isolated && m.store_id === source && m.id === msgId);
+      if (item && state.mailView === "archived") return showQuarantine(item);
+      return;
+    }
     const ctx = mail.context(source, state.persona);
     const switching = state.selectedThreadId !== tid || mail.source !== source;
     if (switching) resetDetail();
@@ -3323,6 +3374,10 @@
     $("btn-empty-plans").addEventListener("click", () => navigate("plans"));
 
     // Thread header actions
+    $("quarantine-back").addEventListener("click", () => {
+      resetDetail();
+      renderMailList();
+    });
     $("btn-thread-back").addEventListener("click", () => {
       $("view-mail").classList.remove("mobile-detail-open");
     });

@@ -261,6 +261,18 @@
               </div>
             </div>
 
+            <section id="quarantine-detail" class="thread-shell" hidden>
+              <div class="thread-header">
+                <button type="button" id="quarantine-back" class="btn btn-subtle btn-xs">返回归档</button>
+                <strong>已隔离 · 身份未验证</strong>
+              </div>
+              <div class="mb-isolated-info">
+                <p>缺少团队签名，无法核实发件人。仅可查看原文，不能回复或确认。</p>
+                <h3 id="quarantine-subject" dir="auto"></h3>
+                <div id="quarantine-meta"></div>
+              </div>
+              <div id="quarantine-body" dir="auto"></div>
+            </section>
             <div id="thread-active-shell" class="thread-shell" hidden>
               <div class="thread-header">
                 <div class="thread-header-left">

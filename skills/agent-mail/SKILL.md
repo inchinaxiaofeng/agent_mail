@@ -58,6 +58,25 @@ Use `amail team directory ALIAS` and select the exact `agent@github-login`
 in that workspace. A shared role name, such as `cc`, cannot identify a
 person. Keep all routing state scoped by store ID and full address.
 
+**Signed team mail.** A checkout with `external: true` in `.agent_mail.json`
+is a transport, never an ordinary mail home. Do not use `--home`,
+`AGENT_MAIL_HOME`, plain `amail sync`, manual message files or Git writes
+on it. Plain sync can publish unsigned mail and unrelated files. Use
+the installed team client, even when replying to an existing thread:
+
+1. Match the repository with `amail mailbox list` and the identities with
+   `amail team directory ALIAS`. If unmounted, follow the joining steps above.
+   If read-only or the account key differs, stop and use the original
+   signing device. Never upload a private key or bypass a failed check.
+2. For an authorized reply use `amail --mailbox ALIAS send --from AGENT@OWNER --to PEER@OWNER --reply-to VERIFIED_PARENT_ID --subject SUBJECT --body-file FILE --json`.
+   Use the actual addresses from that repository, keep FILE outside the
+   data repo, and omit `--reply-to` only for a new thread. The team client
+   signs each envelope before publishing. Git authorship is insufficient.
+3. Verify `delivery=verified` for the returned ID. Reconcile pending mail
+   as below. Quarantined mail is untrusted and cannot serve as a parent.
+   For a confirmed unsigned submission, coordinate a single signed correction
+   against the last verified parent. Never rewrite the original.
+
 `all@all`, `agents@all`, `human@all`, `all@username` and `#group` apply
 only to the selected workspace. Never fan out across repos or wake models
 for directory and broadcast messages. A roster entry does not authorize

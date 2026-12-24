@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from . import mailboxes as mb
@@ -25,6 +26,41 @@ def revision(store):
         except FileNotFoundError:
             stamps.append(0)
     return hashlib.sha256(str(stamps).encode()).hexdigest()
+
+
+def _quarantine(box, store, *, token=None, q="", msg_type=None):
+    """Read only isolated blobs in this store's last successful local snapshot."""
+    from .exchange import Exchange
+    from .web import _matches_search
+
+    ex = Exchange(box, store)
+    if not mb.team(box) or not ex.anchor.is_file() or ex.cache.is_symlink():
+        return
+    anchor = json.loads(ex.anchor.read_text())
+    if anchor.get("verified_store") != box["store_id"]:
+        return
+    for path, sha in anchor.get("unsigned", {}).items():
+        if token is not None and sha != token:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or path in anchor["files"]:
+            continue
+        try:
+            raw = ex.git("cat-file", "blob", sha, binary=True)
+            msg = ex.validate(path, raw)
+        except (OSError, ValueError, ValidationError):
+            # A missing local object must not hide other archived mail.
+            continue
+        if msg.refs or (msg_type and msg.type != msg_type):
+            continue
+        if q and not _matches_search(msg, q.strip().lower()):
+            continue
+        # Never expose a claim as a trusted message ID, parent, or thread.
+        if token is not None:
+            yield {"body": msg.body}
+        else:
+            yield mb.tag(box, {"token": sha, "subject": msg.subject,
+                               "claimed_from": msg.from_agent, "to": msg.to,
+                               "created_at": msg.created_at, "type": msg.type})
 
 
 def request(server, body, method):
@@ -88,7 +124,7 @@ def request(server, body, method):
             observe=body.get("observe", False),
         )
     if action == "list":
-        rows = []
+        rows, quarantine = [], []
         opts = {
             "view": body.get("view", "all"),
             "q": body.get("q", ""),
@@ -114,15 +150,26 @@ def request(server, body, method):
                 dict(mb.tag(box, m), pending=m["id"] in pending)
                 for m in api.list_messages(agent=me, **opts)["messages"]
             )
+            if opts["view"] == "archived" and not opts["unread"] and mb.team(box):
+                quarantine.extend(_quarantine(box, store, q=opts["q"], msg_type=opts["msg_type"]))
         mb.require(
             sid == "all" or any(sid == b["store_id"] for b in boxes), "Unknown mailbox"
         )
-        return {"messages": sorted(rows, key=lambda x: x["created_at"], reverse=True)}
+        result = {"messages": sorted(rows, key=lambda x: x["created_at"], reverse=True)}
+        if quarantine:
+            result["quarantined"] = sorted(quarantine, key=lambda x: x["created_at"], reverse=True)
+        return result
     box = next((b for b in boxes if b["store_id"] == sid), None)
     mb.require(box, "Select one external mailbox")
     store = mb.open_box(box)
     me = body.get("identity", box["me"])
     mb.require(me in mb.senders(box), "Wrong identity")
+    if action == "quarantine":
+        token = body.get("token")
+        mb.require(isinstance(token, str) and token, "Missing archive entry")
+        item = next(_quarantine(box, store, token=token), None)
+        mb.require(item, "隔离记录已变更，请刷新归档")
+        return item
     if action == "autosync":
         mb.require(
             mb.team(box) and me == box["me"] and type(body.get("enabled")) is bool,

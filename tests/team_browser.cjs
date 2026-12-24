@@ -52,6 +52,13 @@ async function exercise(browser, float) {
     const p = req.postDataJSON();
     posts.push(p);
     const target = boxes.find(b => b.store_id === p.store_id);
+    if (p.action === "list" && p.view === "archived" && p.store_id === "ppt-store")
+      return route.fulfill({ json: { messages: [], quarantined: [{
+        token: "abc", store_id: p.store_id, claimed_from: contact, to: [human],
+        subject: "<img src=x> example", created_at: new Date().toISOString(),
+      }] } });
+    if (p.action === "quarantine")
+      return route.fulfill({ json: { body: "<img src=x> **unverified**" } });
     if (p.action === "discover") {
       return route.fulfill({ json: {
         repository: "owner/agent_mail_data_Demo", repository_id: "1234", store_id: "demo-store", username: "alice"
@@ -99,6 +106,26 @@ async function exercise(browser, float) {
   await close();
 
   await picker.selectOption("ppt-store");
+  const nav = view => $(float ? "#am-" + view : '[data-nav="mail:' + view + '"]').click();
+  await nav("archived");
+  const isolated = $(".mb-isolated");
+  await isolated.waitFor();
+  assert.match(await isolated.innerText(), /身份未验证/);
+  assert.equal(await $(".mb-isolated img").count(), 0);
+  await isolated.click();
+  await page.waitForFunction(() => document.querySelector("#quarantine-body").textContent.includes("unverified"));
+  assert.equal(await $("#quarantine-body").innerText(), "<img src=x> **unverified**");
+  assert.equal(await $("#quarantine-body img").count(), 0);
+  for (const selector of ["#reply-form", "#btn-thread-ack", "#btn-thread-archive"])
+    assert.equal(await $(selector).isVisible(), false);
+  assert.equal(last("quarantine").token, "abc");
+  await $("#quarantine-back").click();
+  await page.keyboard.press("j");
+  await $("#quarantine-detail").waitFor();
+  await $("#quarantine-back").click();
+  assert(!posts.some(p => ["mark", "thread", "send"].includes(p.action)));
+  await nav("all");
+  await isolated.waitFor({ state: "detached" });
   await compose();
   assert.equal(await $("#compose-body").inputValue(), "");
   assert.equal(await recipient.inputValue(), "");
