@@ -98,7 +98,7 @@
   padding:6px 9px; background:var(--warning-soft); border-radius:var(--radius-sm);
   color:var(--text-primary); border-left:3px solid var(--warning);
 }
-.mb-scoped :is(#compose-from-pill,.thread-msg-card .agent-badge,.msg-participants .agent-badge) {
+.mb-scoped :is(#compose-from-pill,.thread-msg-card .agent-badge,.msg-participants:not(.thread-people) .agent-badge) {
   white-space:normal; min-width:0; overflow-wrap:anywhere;
 }
 .mb-scoped .modal-header-left, .mb-scoped .modal-footer .btn { min-width:0; overflow-wrap:anywhere; white-space:normal }

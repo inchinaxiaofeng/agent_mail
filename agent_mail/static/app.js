@@ -1166,6 +1166,7 @@
     setBadge("count-attention", c.attention || 0, true);
     setBadge("count-unread", c.unread || 0, false);
     setBadge("count-total", c.total_messages || 0, false);
+    $("count-total").title = "Total messages across threads";
     setBadge("count-plans", c.active_plans || 0, false);
     setBadge("count-claims", c.active_claims || 0, false);
 
@@ -1311,11 +1312,57 @@
   // --------------------------------------------------------------------------
   // Mail View: List & Filtering
   // --------------------------------------------------------------------------
+  function threadSubject(messages) {
+    const root = messages.find(m => m.id === m.thread_id) || messages[0];
+    return root.subject.replace(/^(?:\s*re\s*[:：]\s*)+/i, "") || root.subject;
+  }
+
+  function threadParticipants(messages) {
+    const authors = messages.map(m => m.from_agent);
+    const recipients = messages.flatMap(m => [...m.to, ...m.cc]).filter(id =>
+      id !== "all" && !id.startsWith("#") && !id.startsWith("all@") && !id.endsWith("@all"));
+    return dedupeList([...authors, ...recipients]);
+  }
+
+  function chronological(a, b) {
+    return Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.id.localeCompare(b.id);
+  }
+
+  // A filter selects conversations, not the message used as their preview.
+  // Never merge identical subjects or thread IDs belonging to different stores.
+  function conversationRows(messages, matches) {
+    const groups = new Map();
+    for (const m of messages) {
+      const key = `${m.store_id}/${m.thread_id}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(m);
+    }
+    const rows = [];
+    for (const group of groups.values()) {
+      if (!group.some(matches)) continue;
+      group.sort(chronological);
+      const latest = group[group.length - 1];
+      const needsReply = group.some(m => m.needs_reply);
+      rows.push({
+        ...latest,
+        subject: threadSubject(group),
+        participants: threadParticipants(group),
+        reply_count: Math.max(group.length, latest.reply_count),
+        is_read: group.every(m => m.is_read),
+        is_acked: group.every(m => m.is_acked),
+        is_replied: !needsReply && group.some(m => m.is_replied && !m.is_acked),
+        needs_reply: needsReply,
+        pending: group.some(m => m.pending),
+      });
+    }
+    return rows.sort((a, b) => chronological(b, a));
+  }
+
   async function loadMessages() {
     const params = {
       agent: state.persona,
       view: state.mailView,
-      limit: 100,
+      limit: state.mailView === "all" ? 0 : 100,
     };
     if (state.filters.unread) params.unread = "true";
     if (state.filters.plan_id) params.plan_id = state.filters.plan_id;
@@ -1325,10 +1372,24 @@
     const ticket = ++listTicket, id = mail.id;
     const tasks = params.type === "tasks";
     if (tasks) delete params.type;
-    const data = id === "internal" ? await apiRequest(`/api/messages${qs(params)}`) :
-      await mail.request(id, "list", { view: params.view, q: params.q, type: params.type, unread: !!params.unread });
+    const threaded = params.view === "all";
+    const list = p => id === "internal" ? apiRequest(`/api/messages${qs(p)}`) :
+      mail.request(id, "list", { view: p.view, q: p.q, type: p.type, unread: !!p.unread });
+    // Only full-text search needs a second request: previews omit most of the body.
+    const [data, search] = await Promise.all([
+      list(threaded ? { agent: params.agent, view: params.view, limit: 0 } : params),
+      threaded && params.q ? list(params) : null,
+    ]);
     if (ticket !== listTicket || id !== mail.id) return;
     state.messages = (data.messages || []).map(normMessage);
+    const isTask = m => ["handoff", "status", "decision"].includes(m.msg_type);
+    if (threaded) {
+      const hits = search && new Set(search.messages.map(m => `${m.store_id || "internal"}/${m.id}`));
+      state.messages = conversationRows(state.messages, m =>
+        (!hits || hits.has(`${m.store_id}/${m.id}`)) && (!params.unread || !m.is_read) &&
+        (!params.plan_id || m.plan_id === params.plan_id) && (!params.type || m.msg_type === params.type) &&
+        (!tasks || isTask(m)));
+    }
     if (params.view === "archived" && !params.unread && !tasks) {
       for (const entry of data.quarantined || []) {
         state.messages.push({ ...entry, id: "isolated-" + entry.token, isolated: true });
@@ -1336,11 +1397,11 @@
     }
     if (!$("quarantine-detail").hidden && !state.messages.some(m =>
         m.isolated && m.id === state.selectedMsgId && m.store_id === mail.source)) resetDetail();
-    if (tasks) {
+    if (tasks && !threaded) {
       const seen = new Set();
       state.messages = state.messages.filter(m => {
         const key = m.store_id + "/" + m.thread_id;
-        if (seen.has(key) || !["handoff", "status", "decision"].includes(m.msg_type)) return false;
+        if (seen.has(key) || !isTask(m)) return false;
         seen.add(key);
         return true;
       });
@@ -1358,7 +1419,10 @@
     $("filter-unread-btn").setAttribute("aria-pressed", state.filters.unread ? "true" : "false");
     $("filter-type").value = state.filters.type;
     $("filter-plan").value = state.filters.plan_id;
-    $("mail-result-count").textContent = `${state.messages.length}`;
+    const count = state.messages.length;
+    $("mail-result-count").textContent = state.mailView === "all"
+      ? `${count} ${count === 1 ? "thread" : "threads"}` : String(count);
+    $("mail-list").setAttribute("aria-label", state.mailView === "all" ? "Conversations" : "Messages");
     renderSidebarActivePlans();
   }
 
@@ -1410,7 +1474,18 @@
         }
         const priClass = m.priority === "urgent" ? "priority-urgent" : m.priority === "high" ? "priority-high" : "";
         const recips = [...m.to, ...m.cc.map((c) => `cc:${c}`)].join(", ") || "all";
-        const replyBadge = m.reply_count > 1 ? `<span class="msg-reply-count" title="${m.reply_count} messages in thread">${m.reply_count}</span>` : "";
+        const replyBadge = m.participants || m.reply_count > 1
+          ? `<span class="msg-reply-count" title="${m.reply_count} messages in thread">${m.reply_count}</span>` : "";
+        const people = m.participants ? `
+          <div class="msg-participants thread-people" title="${escapeHtml(m.participants.join(", "))}">
+            ${m.participants.slice(0, 2).map(p => renderAgentBadge(p, "agent-sm")).join("")}
+            ${m.participants.length > 2 ? `<span class="thread-more">+${m.participants.length - 2}</span>` : ""}
+          </div>` : `
+          <div class="msg-participants">
+            ${renderAgentBadge(m.from_agent, "agent-sm")}
+            <span class="msg-arrow">&rarr;</span>
+            <span class="msg-recipients-text" title="${escapeHtml(recips)}">${escapeHtml(recips)}</span>
+          </div>`;
 
         return `
           <div class="msg-card ${m.is_read ? "" : "unread"} ${isSelected ? "selected" : ""} ${priClass}"
@@ -1421,18 +1496,14 @@
                data-thread-id="${escapeHtml(m.thread_id)}">
             ${m.is_read ? "" : `<span class="msg-card-unread-dot" title="Unread"></span>`}
             <div class="msg-card-top">
-              <div class="msg-participants">
-                ${renderAgentBadge(m.from_agent, "agent-sm")}
-                <span class="msg-arrow">&rarr;</span>
-                <span class="msg-recipients-text" title="${escapeHtml(recips)}">${escapeHtml(recips)}</span>
-              </div>
+              ${people}
               <span class="msg-time" title="${escapeHtml(formatExactTime(m.timestamp))}">${escapeHtml(relativeTime(m.timestamp))}</span>
             </div>
             <div class="msg-subject-row">
               <span class="msg-subject">${escapeHtml(m.subject)}</span>
               ${replyBadge}
             </div>
-            <div class="msg-preview">${escapeHtml(m.body_preview || "")}</div>
+            <div class="msg-preview">${m.participants && m.reply_count > 1 ? `<strong>${escapeHtml(m.from_agent)}: </strong>` : ""}${escapeHtml(m.body_preview || "")}</div>
             <div class="msg-tags">
               ${mail.id === "all" ? `<span class="pill mb-source">${escapeHtml(mail.name(m.store_id))}</span>` : ""}
               ${m.pending ? '<span class="pill pill-expects">待同步</span>' : ""}
@@ -1458,14 +1529,15 @@
   // Mail View: Thread Detail & Inline Reply
   // --------------------------------------------------------------------------
   async function fetchThread(ctx, tid, msgId, markRead) {
+    const ordered = messages => state.mailView === "all" ? messages.sort(chronological) : messages;
     if (ctx.peers) {
       const data = await mail.request(ctx.id, "thread", { thread_id: tid, identity: ctx.me });
-      return data.messages.map(m => normMessage({ ...m, store_id: ctx.id }));
+      return ordered(data.messages.map(m => normMessage({ ...m, store_id: ctx.id })));
     }
     const query = qs({ agent: ctx.me, mark_read: markRead ? "true" : "false" });
     try {
       const data = await apiRequest(`/api/threads/${encodeURIComponent(tid)}${query}`);
-      return data.messages.map(normMessage);
+      return ordered(data.messages.map(normMessage));
     } catch (err) {
       if (!msgId || err.status !== 404) throw err;
       const single = await apiRequest(`/api/messages/${encodeURIComponent(msgId)}${query}`);
@@ -1602,8 +1674,12 @@
     const branch = latest.branch || first.branch || "";
     const repo = latest.repo || first.repo || "";
 
-    $("thread-subject").textContent = first.subject || latest.subject || "(no subject)";
-    $("thread-msg-count").textContent = msgs.length === 1 ? "1 message" : `${msgs.length} messages`;
+    $("thread-subject").textContent = state.mailView === "all" ? threadSubject(msgs) : first.subject || latest.subject || "(no subject)";
+    const people = state.mailView === "all" ? threadParticipants(msgs) : [];
+    const count = msgs.length === 1 ? "1 message" : `${msgs.length} messages`;
+    const participantCount = people.length === 1 ? "1 participant" : `${people.length} participants`;
+    $("thread-msg-count").textContent = people.length ? `${participantCount} · ${count}` : count;
+    $("thread-msg-count").title = people.join(", ");
 
     const ctx = replyContext;
     const external = !!ctx.peers;
@@ -3756,8 +3832,15 @@
       } else {
         await Promise.all([loadOverview(), loadAllPlansCatalog(), loadPeers(), loadMessages()]);
       }
-      // If Needs Attention is empty on first load, stay on Needs Attention
-      // so user sees the clean inbox-zero state.
+      // A read-only entry point to the combined list. Never open or mark a thread on load.
+      if (location.hash === "#all-mail" && state.mailView === "attention" && !state.selectedThreadId) {
+        if (mail.picker.isConnected) {
+          state.mailView = "all";
+          switchMailbox("all");
+        } else {
+          navigate("mail:all");
+        }
+      }
     } catch (err) {
       showToast(`Unable to connect to Agent Mail API: ${err.message}`, "error", 6000);
     }
