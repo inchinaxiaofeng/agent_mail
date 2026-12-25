@@ -1263,6 +1263,37 @@ html:not([data-theme]) #icon-sun { display: none; }
   overflow: hidden;
 }
 
+.thread-people .agent-badge.agent-sm {
+  min-width: 0;
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.thread-people .agent-badge::before {
+  display: inline-block;
+  margin-right: 5px;
+  vertical-align: 1px;
+}
+
+.thread-more {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.msg-preview strong {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.msg-card.unread .msg-reply-count {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
 .msg-arrow {
   color: var(--text-faint);
   font-size: 11px;
