@@ -271,29 +271,60 @@ def refresh(alias):
         if box["me"].split("@")[1] not in users:
             out["introduction"] = team.announce(box)["delivery"]
     if not box.get("observe"):
-        from .team_delivery import drain
-
-        routed = drain(box, store, mb.senders(box))
-        out["routes"] = len(routed)
-        out["route_states"] = dict(Counter(r["state"] for r in routed))
-        if any(r["state"] in ("replied", "pending-sync") for r in routed):
+        out.update(_route_verified(box, store))
+        if set(out["route_states"]) & {"replied", "pending-sync"}:
             # A live reply has its own push, after the original fetch.
             out["head"] = json.loads(transport.anchor.read_text())["head"]
             out["pending"] = len(json.loads(transport.queue.read_text()))
-            out["published"] += sum(r["state"] == "replied" for r in routed)
+            out["published"] += out["route_states"].get("replied", 0)
     out["checked_at"] = int(time.time())
     store._atomic_write_json(store.tmp_dir / "last-sync.json", out)
     return out
 
 
+def _generation(tmp):
+    # Exchange atomically replaces the anchor. This stamp is a scheduling hint
+    # only. VerifiedInbox still checks the actual authenticated bytes.
+    try:
+        st = (tmp / "verified.json").stat()
+    except FileNotFoundError:
+        return None
+    return [st.st_ino, st.st_mtime_ns]
+
+
+def _local_due(box, live):
+    if box["alias"] not in live or box.get("observe"):
+        return False
+    tmp = mb.location(box["store_id"]) / "tmp"
+    stamp = _generation(tmp)
+    if stamp is None:
+        return False
+    try:
+        return json.loads((tmp / "last-route.json").read_text()).get("generation") != stamp
+    except (FileNotFoundError, ValueError, AttributeError):
+        return True
+
+
+def _route_verified(box, store):
+    from .team_delivery import drain
+
+    # Capture BEFORE the scan. A new verified import during a slow adapter
+    # must remain dirty even when last-sync.json is written after its arrival.
+    stamp = _generation(store.tmp_dir)
+    routed = drain(box, store, mb.senders(box))
+    counts = dict(routes=len(routed), route_states=dict(Counter(r["state"] for r in routed)))
+    if stamp is not None:
+        store._atomic_write_json(store.tmp_dir / "last-route.json",
+                                 dict(generation=stamp, checked_at=int(time.time()), **counts))
+    return counts
+
+
 def _delay(box, live, now):
-    """Next remote check; a verified local import makes the inbox immediately due."""
+    """Remote polling only. A local delivery does not reset this clock."""
     tmp = mb.location(box["store_id"]) / "tmp"
     try:
         last = (tmp / "last-sync.json").stat().st_mtime
         if box["alias"] in live:
-            if (tmp / "verified.json").stat().st_mtime > last:
-                return 0
             if (tmp / "live-reply").exists() and now - (tmp / "live-reply").stat().st_mtime < 180:
                 return max(0, last + 15 - now)
     except OSError:
@@ -324,7 +355,7 @@ class _SyncBackoff:
         self.failures.pop(alias, None)
 
 
-def _wait_live(selected, live, interval, backoff):
+def _wait_live(selected, live, interval, backoff, local_backoff):
     # Watch atomic replacements via the parent directory. Subscribe before
     # recomputing deadlines, so a concurrent delivery cannot be missed.
     boxes = [mb.get(a) for a in selected]
@@ -347,6 +378,8 @@ def _wait_live(selected, live, interval, backoff):
         now = time.time()
         delays = [max(8, interval)]
         for box in boxes:
+            if _local_due(box, live):
+                delays.append(local_backoff.remaining(box["alias"]))
             remaining = backoff.remaining(box["alias"])
             if remaining:
                 delays.append(remaining)
@@ -364,21 +397,27 @@ def _wait_live(selected, live, interval, backoff):
 
 def run(aliases=(), once=False, interval=180, live=()):
     backoff = _SyncBackoff()
+    local_backoff = _SyncBackoff()
 
     def one(alias):
-        if backoff.remaining(alias):
-            return None
+        local_only = False
         try:
             box = mb.get(alias)
             retry = Exchange(box, mb.open_box(box)).retry_at()
-            if retry > time.time():
-                if live:
-                    return None  # The first rate-limit event was already reported.
+            now = time.time()
+            # A due remote refresh includes routing. Do not starve the outbox
+            # if local imports keep arriving. Backoff only suppresses polling.
+            if not backoff.remaining(alias) and retry <= now and (not live or _due(box, live, now)):
+                result = refresh(alias)
+                backoff.recovered(alias)
+            elif not local_backoff.remaining(alias) and _local_due(box, live):
+                local_only = True
+                result = dict(mailbox=alias, local_only=True, **_route_verified(box, mb.open_box(box)))
+            elif not live and retry > now:
                 return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": retry}
-            if live and not retry and not _due(box, live, time.time()):
+            else:
                 return None
-            result = refresh(alias)
-            backoff.recovered(alias)
+            local_backoff.recovered(alias)
             if alias in live and result.get("route_states", {}).get("replied"):
                 (mb.location(box["store_id"]) / "tmp" / "live-reply").touch()
             return result
@@ -390,7 +429,7 @@ def run(aliases=(), once=False, interval=180, live=()):
             return {
                 "mailbox": alias,
                 "error": type(exc).__name__,
-                "retry_in": backoff.failed(alias),
+                "retry_in": (local_backoff if local_only else backoff).failed(alias),
                 "checked_at": int(time.time()),
             }
 
@@ -415,7 +454,7 @@ def run(aliases=(), once=False, interval=180, live=()):
         if once:
             return int(any("error" in r for r in results))
         if live:
-            _wait_live(selected, live, interval, backoff)
+            _wait_live(selected, live, interval, backoff, local_backoff)
         else:
             time.sleep(max(8, interval))
 

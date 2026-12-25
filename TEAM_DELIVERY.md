@@ -48,6 +48,22 @@ python3 -m agent_mail.team_delivery de unregister reviewer@alice --session desig
 
 `waiting` 可在目标就绪后再次执行 `drain`。`queued` 表示本机程序或服务接受请求。`notified` 仅表示已调用本地通知。`reserved` 表示已占用投递记录，`review` 表示结果不明，这两种状态均不会盲目重发。请先到目标会话核对，只有确认完成后才调用 `finish`。收件端的 `completed` 不能证明发件人收到了回信。整套路由均不自动发信或更改邮件状态。
 
+### 收件排障
+
+启用自动同步并列入 `--live` 的团队仓，会分别跟踪远端检查和本机投递。只读观察仓始终跳过投递。每个仓的 `tmp/last-sync.json` 记录最近一次成功刷新，`tmp/last-route.json` 记录最近一次本机扫描开始时的已验签快照标记和扫描结果。标记仅用于调度，不能充当验签或投递凭据。扫描时有新快照，下一轮继续处理。标记丢失时重新扫描，SQLite 投递记录继续去重。
+
+远端轮询到期时先走刷新。轮询处于退避、限流或尚未到期时，守护进程仍可处理新导入的已核验快照。远端检查失败后，常驻进程下一轮可走本机路径。尚未拉取的邮件仍需等网络恢复。已授权的 Live 回信仍需经过签名与同步，`pending-sync` 只核对原信和待发队列。
+
+按上面的 `status` 命令查询具体消息。先看 `state`，再看 `reason`。旧记录的原因可能只表示路由依据，例如 `owner` 表示沿用原线程会话。
+
+| 状态和原因 | 下一步 |
+| --- | --- |
+| `waiting`，`offline` 或 `unmatched` | 检查目标登记、心跳和仓绑定。 |
+| `waiting`，`desktop-busy`、`desktop-unavailable` 或 `live-capacity` | 等待桌面空闲、检查本机连接或等待 Live 额度恢复。 |
+| `handled` | 等待中的邮件已不再需要投递。可回原线程核对人工回复、已读、确认或归档状态。 |
+| `review`，`adapter-timeout`、`adapter-exit` 或 `adapter-error` | 核对目标会话是否实际接收，避免重发。 |
+| `review`，`message-changed`、`validation-failed` 或 `adapter-review` | 先核对消息完整性、本机登记和接收器结果，保留原记录。 |
+
 ## 可选的 Codex 线程问答
 
 仅为获准自动交流的团队邮箱和具体联系人启用。登记会授权本机 Codex 自动向该联系人回复，邮件对整个共享仓可见。默认 Desktop 适配器和外部 MCP 继续只读。执行前用 `bin/amail team directory de` 核对双方完整地址。以下示例需要替换邮箱、角色、对端、模型。
