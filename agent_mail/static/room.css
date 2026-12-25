@@ -37,3 +37,12 @@
   #room :where(form,div) {gap:6px}
   #room #room-copy {padding:8px 10px}
 }
+#room #room-signals {border-top:1px solid var(--border);padding-block:10px;max-height:30vh;overflow:auto;overflow-wrap:anywhere}
+#room #room-signals small {color:var(--text-secondary)}
+#room #room-signals article {margin:6px 0;padding:6px 0}
+#room #room-signals p {margin:4px 0;white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+#room #room-signals div {flex-wrap:wrap;gap:4px}
+#room #room-list {display:flex;flex-shrink:0;align-items:center;gap:6px;margin:0 14px 6px;overflow-x:auto;white-space:nowrap}
+#room #room-list small {color:var(--text-secondary)}
+#room #room-list button {background:var(--accent-soft);padding:4px 7px}
+#room:has(#room-feed[hidden]) #room-signals {max-height:55vh}

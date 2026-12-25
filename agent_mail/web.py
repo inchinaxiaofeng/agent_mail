@@ -1184,7 +1184,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if segments == ["api", "room"] and method == "POST":
+            if segments in (["api", "room"], ["api","room","subscription"]) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
@@ -1194,8 +1194,23 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         or self.headers.get("X-Amail") != "room"):
                     raise _HTTPError(403, "Local browser only")
                 body = self._read_json_body()
+                if not isinstance(body, dict):
+                    raise _HTTPError(400, "Invalid room request")
+                if segments[-1] == "subscription":
+                    from .room_live import local
+                    if set(body) != {"url","op"}:
+                        raise _HTTPError(400, "Invalid subscription request")
+                    self._send_json(200, local(body["url"], body["op"]))
+                    return
                 if set(body) != {"url"} or not isinstance(body["url"], str) or len(body["url"]) > 512:
                     raise _HTTPError(400, "仅接受 GitHub Issue 链接。")
+                if not os.getenv("AMAIL_ROOM_TOKEN"):
+                    from .issue_room import LINK
+                    from .mailboxes import entries, team
+                    m = LINK.fullmatch(body["url"])
+                    if m and any(b["enabled"] and team(b) and b["repository"] == m[1]
+                                 for b in entries().values()):
+                        raise _HTTPError(403, "预览私有原帖需要单独配置 AMAIL_ROOM_TOKEN。")
                 self._send_json(200, preview(body["url"]))
             elif segments == ["api","mailboxes"] and method in ("GET","POST"):
                 from .mailbox_api import request

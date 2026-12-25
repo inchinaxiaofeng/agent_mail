@@ -452,8 +452,11 @@ def run(aliases=(), once=False, interval=180, live=()):
 
     # One scan per mailbox. Further imports are coalesced by the generation
     # stamp, so a blocked adapter cannot accumulate work or delay the next fetch.
+    from .room_live import Scheduler
+    rooms = Scheduler()
     routing = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as room_pool, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
         while True:
             selected = {
@@ -461,6 +464,14 @@ def run(aliases=(), once=False, interval=180, live=()):
                 if b["enabled"] and mb.team(b) and b.get("autosync") and (not aliases or a in aliases)
             }
             results = []
+            for alias, box in selected.items():
+                if not once and alias in live and not box.get("observe"):
+                    try:
+                        error = rooms.tick(box, room_pool)
+                        if error:
+                            results.append(error)
+                    except Exception as exc:
+                        results.append({"mailbox":alias, "room_error":type(exc).__name__})
             for alias, future in list(routing.items()):
                 if future.done():
                     results.append(routing.pop(alias).result())
@@ -482,7 +493,7 @@ def run(aliases=(), once=False, interval=180, live=()):
                 else:
                     routing[alias] = workers.submit(route, alias)
             if live:
-                results = [r for r in results if r.get("error") or r.get("received") or r.get("published")
+                results = [r for r in results if r.get("error") or r.get("room_error") or r.get("received") or r.get("published")
                            or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
             if results or not live:
                 print(json.dumps(results), flush=True)
