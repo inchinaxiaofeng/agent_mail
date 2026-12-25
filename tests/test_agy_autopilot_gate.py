@@ -1530,6 +1530,20 @@ class AutopilotGateTests(unittest.TestCase):
         self.assertEqual(res_err["action"], "desktop_error")
         self.assertEqual(res_err["exit_code"], 1)
 
+    def test_build_router_prompt_forbids_forced_misdelegation(self) -> None:
+        prompt = gate.build_router_prompt(
+            {"id": "01MANKWA2GWJHW1ZS0FG7S7710", "thread_id": "01MANKWA2GWJHW1ZS0FG7S7710"},
+            {"router": "conv-router", "sessions": {}},
+            "agy",
+            self.store.home,
+            desktop_sessions={
+                "conv-router": {"role": "router", "project": "inbox", "keywords": []},
+                "conv-w1": {"role": "worker", "project": "auto-chip", "keywords": ["auto-chip"]},
+            },
+        )
+        self.assertIn("严禁强行 `delegate` 给其他无关会话", prompt)
+        self.assertIn("待分拣邮件 ID、主题与缺口并停止", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

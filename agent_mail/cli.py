@@ -140,6 +140,9 @@ def _build_parser() -> argparse.ArgumentParser:
     mb = sub.add_parser("mailbox", parents=[common], help="Manage isolated GitHub mailboxes")
     op = mb.add_subparsers(dest="operation",required=True)
     op.add_parser("list")
+    auth = op.add_parser("auth", help="Verify GITHUB_TOKEN for a single local mailbox")
+    auth.add_argument("alias")
+    auth.add_argument("--keychain", action="store_true", help="Use macOS Keychain for background access")
     listen = op.add_parser("listen")
     listen.add_argument("alias")
     listen.add_argument("--port",type=int,default=8787)
@@ -893,6 +896,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return team_client.dispatch(args)
     if cmd == "mailbox":
         action = args.operation
+        if action == "auth":
+            from .github_auth import configure
+            _emit_json(configure(args.alias, keychain=args.keychain))
+            return 0
         if action == "listen":
             from .mailbox_events import listen
             listen(args.alias,args.port)

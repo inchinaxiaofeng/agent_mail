@@ -11,6 +11,7 @@ import urllib.request
 
 from . import team as directory
 from .frontmatter import parse_frontmatter
+from .github_auth import token as _token
 from .ids import sanitize_token
 from .mailboxes import ID, get, reply_scope, require, senders, team
 from .models import MESSAGE_TYPES, Message
@@ -30,13 +31,9 @@ class VisibilityRateLimit(ValidationError):
         super().__init__(f"GitHub 检查次数已达上限，请在 {when} 后刷新，无需重发。")
 
 
-def _token(box):
-    return os.environ.get("AMAIL_TOKEN_" + box["alias"].upper().replace("-", "_"))
-
-
-def private(box):
+def private(box, *, credential=None):
     # Query the same name used for SSH. Authenticated metadata also pins the numeric ID.
-    token = _token(box)
+    token = _token(box) if credential is None else credential
     req = urllib.request.Request(
         "https://api.github.com/repos/" + box["repository"],
         headers={"Cache-Control": "no-cache", "User-Agent": "agent-mail"},
