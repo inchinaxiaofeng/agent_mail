@@ -58,7 +58,7 @@ function createMailboxes(api, onSelect, onMount) {
         picker.replaceChildren(...choices);
         picker.value = mb.id;
       }
-      if (!picker.isConnected) document.querySelector(".topbar-right").prepend(picker);
+      if (!picker.isConnected) document.getElementById("mailbox-switch").append(picker);
       // The WebKit title bar may be injected before or after DOMContentLoaded.
       const role = document.querySelector("#am-bar .am-role");
       if (role && role.nextElementSibling !== picker) role.after(picker);

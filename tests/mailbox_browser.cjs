@@ -75,7 +75,7 @@ const {chromium}=require('playwright');
     await sendInternal({from_agent:'cc',to:['human'],subject:'later FYI',body:'later',msg_type:'note',reply_to:alert.id});
     await page.reload();
     await page.locator('[data-nav="mail:all"]').click();
-    await page.locator('#mail-list[aria-label="Conversations"]').waitFor();
+    await page.locator('#mail-list[aria-label="对话列表"]').waitFor();
     const conversation = list.locator('.msg-card[data-thread-id="'+alert.thread_id+'"]');
     await conversation.locator('.msg-reply-count').filter({hasText:/^2$/}).waitFor();
     assert.equal(await conversation.count(),1);

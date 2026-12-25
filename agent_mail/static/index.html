@@ -1,11 +1,12 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Agent Mail — Mission Control</title>
+  <title>Amail · Agent Mail</title>
   <script>
     (function () {
+      if (!window.webkit?.messageHandlers?.agentMailFloat) document.documentElement.classList.add("web");
       try {
         var saved = localStorage.getItem("agent_mail_theme");
         var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
@@ -21,63 +22,54 @@
     <!-- Top Header Bar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button id="btn-sidebar-toggle" class="icon-btn mobile-only" type="button" aria-label="Toggle navigation" title="Toggle navigation">
+        <button id="btn-sidebar-toggle" class="icon-btn mobile-only" type="button" aria-label="打开导航" title="打开导航">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
 
-        <div class="brand" id="brand-home" role="button" tabindex="0" title="Agent Mail Mission Control">
+        <button class="brand" id="brand-home" type="button" title="返回待处理" aria-label="返回待处理">
           <span class="brand-mark" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="2" y="4" width="20" height="16" rx="3"/>
               <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>
             </svg>
           </span>
-          <span class="brand-title">Agent Mail</span>
-          <span id="app-version" class="version-pill" hidden></span>
-        </div>
-
-        <div class="git-bar" id="git-bar">
-          <span class="git-pill" id="git-status-pill" title="Git sync status">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
-            <span id="git-branch-label">local</span>
-            <span id="git-dirty-dot" class="dirty-dot" title="Uncommitted changes" hidden></span>
-          </span>
-          <button id="btn-sync-now" class="btn btn-subtle btn-sm" type="button" title="Commit, pull, and push mail repository">
-            <svg class="sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-            <span>Sync Now</span>
-          </button>
-        </div>
+          <span class="brand-title">Amail</span>
+        </button>
+        <div id="mailbox-switch"></div>
       </div>
+      <div id="mail-search-slot"></div>
 
       <div class="topbar-right">
-        <button id="btn-poll-toggle" class="poll-pill" type="button" title="Auto-refresh every 5s (click to pause/resume)">
+        <button id="btn-poll-toggle" class="poll-pill" type="button" aria-pressed="true" title="每 5 秒刷新一次，点击暂停或恢复">
           <span class="poll-dot" id="poll-dot"></span>
-          <span id="poll-label">Live</span>
+          <span id="poll-label">自动刷新</span>
         </button>
 
-        <div class="persona-control" title="Switch Acting As persona to inspect or send as any agent">
-          <label for="persona-select" class="persona-label">Acting as</label>
+        <div class="git-bar" id="git-bar">
+          <button id="btn-sync-now" class="btn btn-subtle btn-sm" type="button" aria-label="同步邮箱" title="同步当前邮箱仓库">
+            <svg class="sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span>同步</span>
+          </button>
+        </div>
+        <button id="btn-theme-toggle" class="icon-btn" type="button" aria-label="切换主题" title="切换浅色或深色主题">
+          <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+
+        <div class="persona-control" title="切换当前身份">
+          <label for="persona-select" class="persona-label">身份</label>
           <div class="persona-picker">
-            <span id="persona-dot" class="agent-dot"></span>
-            <select id="persona-select" class="persona-select" aria-label="Acting as persona"></select>
+            <span id="persona-dot" class="agent-dot" aria-hidden="true"></span>
+            <select id="persona-select" class="persona-select" aria-label="当前身份"></select>
           </div>
           <div id="custom-persona-wrap" class="custom-persona-wrap" hidden>
             <input id="custom-persona-input" type="text" class="input input-sm" placeholder="agent-id" autocomplete="off">
-            <button id="btn-custom-persona-apply" class="btn btn-primary btn-xs" type="button">Set</button>
-            <button id="btn-custom-persona-cancel" class="icon-btn icon-btn-xs" type="button" title="Cancel">&times;</button>
+            <button id="btn-custom-persona-apply" class="btn btn-primary btn-xs" type="button">确定</button>
+            <button id="btn-custom-persona-cancel" class="icon-btn icon-btn-xs" type="button" title="取消">&times;</button>
           </div>
         </div>
 
-        <button id="btn-compose" class="btn btn-primary btn-sm" type="button" title="Compose message (C)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          <span>Compose</span>
-          <kbd class="kbd-hint">C</kbd>
-        </button>
-
-        <button id="btn-theme-toggle" class="icon-btn" type="button" aria-label="Toggle color theme" title="Toggle Light / Dark mode">
-          <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-          <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-        </button>
+        <button id="btn-mobile-compose" class="btn btn-primary mobile-only" type="button">写信</button>
       </div>
     </header>
 
@@ -88,8 +80,8 @@
         <div id="global-claim-conflicts-text" class="global-conflict-text"></div>
       </div>
       <div class="global-conflict-actions">
-        <button id="btn-view-claim-conflicts" class="btn btn-xs btn-danger-outline" type="button">Inspect Claims</button>
-        <button id="btn-dismiss-claim-conflicts" class="icon-btn icon-btn-xs" type="button" aria-label="Dismiss claim conflict warning" title="Dismiss">&times;</button>
+        <button id="btn-view-claim-conflicts" class="btn btn-xs btn-danger-outline" type="button">查看占用</button>
+        <button id="btn-dismiss-claim-conflicts" class="icon-btn icon-btn-xs" type="button" aria-label="关闭占用冲突提醒" title="关闭">&times;</button>
       </div>
     </div>
 
@@ -98,16 +90,19 @@
       <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 
       <!-- Left Navigation Sidebar -->
-      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <aside id="sidebar" class="sidebar" aria-label="主导航">
         <div class="sidebar-scroll">
+          <button id="btn-compose" class="btn btn-primary" type="button" title="写信 (C)">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 4l4 4M9 15l.7-3.5 9-9a1.4 1.4 0 0 1 2 0l1 1a1.4 1.4 0 0 1 0 2l-9 9Z"/></svg>
+            <span>写信</span><kbd class="kbd-hint">C</kbd>
+          </button>
           <div class="nav-section">
-            <div class="nav-section-title">Mailbox</div>
             <nav class="nav-list">
               <button class="nav-item active" data-nav="mail:attention" type="button">
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></svg>
                 </span>
-                <span class="nav-label">Needs Attention</span>
+                <span class="nav-label">待处理</span>
                 <span class="nav-badge badge-attention" id="count-attention">0</span>
               </button>
 
@@ -115,7 +110,7 @@
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
                 </span>
-                <span class="nav-label">My Inbox</span>
+                <span class="nav-label">收件箱</span>
                 <span class="nav-badge" id="count-unread">0</span>
               </button>
 
@@ -123,7 +118,7 @@
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
                 </span>
-                <span class="nav-label">All Mail</span>
+                <span class="nav-label">全部邮件</span>
                 <span class="nav-badge badge-muted" id="count-total">0</span>
               </button>
 
@@ -131,26 +126,26 @@
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
                 </span>
-                <span class="nav-label">Sent</span>
+                <span class="nav-label">已发送</span>
               </button>
 
               <button class="nav-item" data-nav="mail:archived" type="button">
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
                 </span>
-                <span class="nav-label">Archived</span>
+                <span class="nav-label">归档</span>
               </button>
             </nav>
           </div>
 
           <div class="nav-section">
-            <div class="nav-section-title">Workspace</div>
+            <div class="nav-section-title">协作</div>
             <nav class="nav-list">
               <button class="nav-item" data-nav="plans" type="button">
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></svg>
                 </span>
-                <span class="nav-label">Coding Plans</span>
+                <span class="nav-label">协作计划</span>
                 <span class="nav-badge" id="count-plans">0</span>
               </button>
 
@@ -158,7 +153,7 @@
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
                 </span>
-                <span class="nav-label">Peers &amp; Claims</span>
+                <span class="nav-label">成员与文件占用</span>
                 <span class="nav-badge" id="count-claims">0</span>
               </button>
             </nav>
@@ -166,27 +161,33 @@
 
           <div class="nav-section">
             <div class="nav-section-header">
-              <span class="nav-section-title">Active Plans</span>
-              <button id="btn-sidebar-new-plan" class="icon-btn icon-btn-xs" type="button" title="Create new coding plan">
+              <span class="nav-section-title">进行中的计划</span>
+              <button id="btn-sidebar-new-plan" class="icon-btn icon-btn-xs" type="button" title="新建计划">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </button>
             </div>
             <div id="sidebar-active-plans" class="sidebar-plans-list">
-              <div class="sidebar-empty-hint">No active plans</div>
+              <div class="sidebar-empty-hint">暂无进行中的计划</div>
             </div>
           </div>
         </div>
 
         <div class="sidebar-footer">
-          <div class="node-meta" id="node-meta" title="Local mail home">
+          <div class="node-meta" id="node-meta" title="本机邮箱">
             <span class="node-dot"></span>
             <span id="node-name-label">localhost</span>
+            <span id="app-version" class="version-pill" hidden></span>
           </div>
-          <div class="shortcut-strip" aria-label="Keyboard shortcuts">
-            <span><kbd>/</kbd> Search</span>
-            <span><kbd>C</kbd> New</span>
-            <span><kbd>J</kbd><kbd>K</kbd> Nav</span>
-            <span><kbd>R</kbd> Reply</span>
+          <span class="git-pill" id="git-status-pill" title="Git 同步状态">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+            <span id="git-branch-label">local</span>
+            <span id="git-dirty-dot" class="dirty-dot" title="有未提交的修改" hidden></span>
+          </span>
+          <div class="shortcut-strip" aria-label="快捷键">
+            <span><kbd>/</kbd> 搜索</span>
+            <span><kbd>C</kbd> 写信</span>
+            <span><kbd>J</kbd><kbd>K</kbd> 切换</span>
+            <span><kbd>R</kbd> 回复</span>
           </div>
         </div>
       </aside>
@@ -199,10 +200,11 @@
           <div id="mail-list-pane" class="list-pane">
             <div class="pane-toolbar">
               <div class="pane-title-row">
-                <h1 id="mail-view-title" class="pane-title">Needs Attention</h1>
+                <h1 id="mail-view-title" class="pane-title">待处理</h1>
+                <span id="mail-result-count" class="muted-count"></span>
                 <div class="pane-title-actions">
-                  <span id="mail-result-count" class="muted-count"></span>
-                  <button id="btn-refresh-mail" class="icon-btn icon-btn-sm" type="button" title="Refresh messages">
+                  <button id="btn-clear-filters" class="link-btn" type="button" hidden>清除筛选</button>
+                  <button id="btn-refresh-mail" class="icon-btn icon-btn-sm" type="button" title="刷新邮件" aria-label="刷新邮件">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                   </button>
                 </div>
@@ -210,54 +212,53 @@
 
               <div class="search-box">
                 <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input id="mail-search-input" type="search" class="search-input" placeholder="Search subject, body, agent, branch… (/)" autocomplete="off">
-                <button id="btn-search-clear" class="icon-btn icon-btn-xs search-clear" type="button" aria-label="Clear search" hidden>&times;</button>
+                <input id="mail-search-input" type="search" class="search-input" aria-label="搜索当前邮件列表" placeholder="搜索主题、正文或发件人" autocomplete="off">
+                <kbd class="search-key">/</kbd>
+                <button id="btn-search-clear" class="icon-btn icon-btn-xs search-clear" type="button" aria-label="清空搜索" hidden>&times;</button>
               </div>
 
               <div class="filter-bar">
-                <select id="filter-type" class="select-compact" aria-label="Filter by message type">
-                  <option value="">All types</option>
-                  <option value="blocker">blocker</option>
-                  <option value="question">question</option>
-                  <option value="review.request">review.request</option>
-                  <option value="review.result">review.result</option>
-                  <option value="handoff">handoff</option>
-                  <option value="decision">decision</option>
-                  <option value="plan.propose">plan.propose</option>
-                  <option value="plan.update">plan.update</option>
-                  <option value="status">status</option>
-                  <option value="note">note</option>
+                <select id="filter-type" class="select-compact" aria-label="按类型筛选">
+                  <option value="">全部类型</option>
+                  <option value="blocker">阻塞</option>
+                  <option value="question">提问</option>
+                  <option value="review.request">请求评审</option>
+                  <option value="review.result">评审结果</option>
+                  <option value="handoff">交接</option>
+                  <option value="decision">决定</option>
+                  <option value="plan.propose">计划提案</option>
+                  <option value="plan.update">计划更新</option>
+                  <option value="status">进度</option>
+                  <option value="note">备注</option>
                 </select>
 
-                <select id="filter-plan" class="select-compact" aria-label="Filter by plan">
-                  <option value="">All plans</option>
+                <select id="filter-plan" class="select-compact" aria-label="按计划筛选">
+                  <option value="">全部计划</option>
                 </select>
 
-                <button id="filter-unread-btn" class="toggle-chip" type="button" aria-pressed="false">Unread</button>
-                <button id="btn-clear-filters" class="link-btn" type="button" hidden>Reset</button>
+                <button id="filter-unread-btn" class="toggle-chip" type="button" aria-pressed="false">仅未读</button>
               </div>
             </div>
 
             <div id="team-tools" hidden>
-              <select id="team-identity" class="select-compact" aria-label="当前仓身份"></select>
+              <label for="team-identity">收发身份</label>
+              <select id="team-identity" class="select-compact"></select>
               <button id="team-people" class="btn btn-subtle btn-xs" type="button">通讯录</button>
               <button id="team-groups" class="btn btn-subtle btn-xs" type="button">群组</button>
             </div>
             <div id="mb-sync-note" class="mb-notice" role="status"></div>
-            <div id="mail-list" class="scroll-list" role="listbox" aria-label="Messages"></div>
+            <div id="mail-list" class="scroll-list" role="listbox" aria-label="邮件列表"></div>
           </div>
 
           <!-- Thread Detail Pane -->
           <div id="mail-detail-pane" class="detail-pane">
             <div id="thread-empty-state" class="empty-detail">
-              <div class="empty-icon">
-                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
-              </div>
-              <h2>Select a thread</h2>
-              <p>Inspect peer-to-peer messages between <strong>agy</strong>, <strong>cc</strong>, <strong>codex</strong>, and <strong>human</strong>, or start a new conversation.</p>
+              <img class="empty-plane" src="/static/plane.png" alt="" width="208" height="100">
+              <h2>选择一封邮件</h2>
+              <p>点选左侧邮件，或按 J / K 切换。</p>
               <div class="empty-actions">
-                <button id="btn-empty-compose" class="btn btn-primary btn-sm" type="button">+ Compose Mail</button>
-                <button id="btn-empty-plans" class="btn btn-subtle btn-sm" type="button">Browse Coding Plans</button>
+                <button id="btn-empty-compose" class="btn btn-primary btn-sm" type="button">写信</button>
+                <button id="btn-empty-plans" class="btn btn-subtle btn-sm" type="button">查看协作计划</button>
               </div>
             </div>
 
@@ -276,7 +277,7 @@
             <div id="thread-active-shell" class="thread-shell" hidden>
               <div class="thread-header">
                 <div class="thread-header-left">
-                  <button id="btn-thread-back" class="icon-btn mobile-only" type="button" aria-label="Back to list">
+                  <button id="btn-thread-back" class="icon-btn mobile-only" type="button" aria-label="返回列表">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
                   </button>
                   <div class="thread-title-group">
@@ -289,10 +290,10 @@
                 </div>
 
                 <div class="thread-actions">
-                  <button id="btn-thread-read" class="btn btn-subtle btn-xs" type="button" title="Toggle read state for this thread">Mark Read</button>
-                  <button id="btn-thread-ack" class="btn btn-subtle btn-xs" type="button" title="Acknowledge this thread">Ack</button>
-                  <button id="btn-thread-archive" class="btn btn-subtle btn-xs" type="button" title="Archive or unarchive thread (E)">Archive</button>
-                  <button id="btn-thread-refresh" class="icon-btn icon-btn-sm" type="button" title="Refresh thread">
+                  <button id="btn-thread-read" class="btn btn-subtle btn-xs" type="button" title="标为已读">标为已读</button>
+                  <button id="btn-thread-ack" class="btn btn-subtle btn-xs" type="button" title="确认邮件">确认</button>
+                  <button id="btn-thread-archive" class="btn btn-subtle btn-xs" type="button" title="归档 (E)">归档</button>
+                  <button id="btn-thread-refresh" class="icon-btn icon-btn-sm" type="button" title="刷新对话" aria-label="刷新对话">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                   </button>
                 </div>
@@ -304,52 +305,54 @@
               <form id="reply-form" class="reply-dock">
                 <div id="mb-reply-note" class="mb-notice" hidden></div>
                 <div class="reply-dock-top">
-                  <div class="reply-type-pills" id="reply-type-pills" role="radiogroup" aria-label="Reply type">
-                    <button type="button" class="type-preset active" data-type="decision">decision</button>
-                    <button type="button" class="type-preset" data-type="review.result">review.result</button>
-                    <button type="button" class="type-preset" data-type="note">note</button>
-                    <button type="button" class="type-preset" data-type="status">status</button>
-                    <button type="button" class="type-preset" data-type="question">question</button>
-                    <button type="button" class="type-preset" data-type="handoff">handoff</button>
-                    <button type="button" class="type-preset" data-type="blocker">blocker</button>
+                  <select id="reply-type" class="select-compact" aria-label="回复类型"></select>
+                  <div class="reply-type-pills" id="reply-type-pills" role="group" aria-label="回复类型">
+                    <button type="button" class="type-preset active" data-type="decision">决定</button>
+                    <button type="button" class="type-preset" data-type="review.result">评审结果</button>
+                    <button type="button" class="type-preset" data-type="note">备注</button>
+                    <button type="button" class="type-preset" data-type="status">进度</button>
+                    <button type="button" class="type-preset" data-type="question">提问</button>
+                    <button type="button" class="type-preset" data-type="handoff">交接</button>
+                    <button type="button" class="type-preset" data-type="blocker">阻塞</button>
                   </div>
 
                   <div class="reply-options">
-                    <select id="reply-priority" class="select-micro" aria-label="Reply priority" title="Priority">
-                      <option value="normal">normal</option>
-                      <option value="high">high</option>
-                      <option value="urgent">urgent</option>
-                      <option value="low">low</option>
+                    <select id="reply-priority" class="select-micro" aria-label="回复优先级" title="优先级">
+                      <option value="normal">普通</option>
+                      <option value="high">高</option>
+                      <option value="urgent">紧急</option>
+                      <option value="low">低</option>
                     </select>
-                    <label class="checkbox-inline" title="Flag that you expect a reply">
+                    <label class="checkbox-inline" title="需要对方回复">
                       <input id="reply-expects" type="checkbox">
-                      <span>Expects reply</span>
+                      <span>需要回复</span>
                     </label>
                   </div>
                 </div>
 
-                <div class="reply-recipients-row">
+                <div id="reply-recipients" class="reply-recipients-row">
                   <div class="chip-field">
-                    <span class="chip-field-label">To</span>
+                    <span class="chip-field-label">收件人</span>
                     <div id="reply-to-chips" class="chip-list"></div>
-                    <input id="reply-to-input" type="text" class="chip-input" placeholder="Add recipient (Enter)…" autocomplete="off">
+                    <input id="reply-to-input" type="text" class="chip-input" placeholder="添加收件人，按回车确认" autocomplete="off">
                   </div>
                   <div class="chip-field chip-field-cc">
-                    <span class="chip-field-label">Cc</span>
+                    <span class="chip-field-label">抄送</span>
                     <div id="reply-cc-chips" class="chip-list"></div>
-                    <input id="reply-cc-input" type="text" class="chip-input" placeholder="Cc…" autocomplete="off">
+                    <input id="reply-cc-input" type="text" class="chip-input" placeholder="添加抄送" autocomplete="off">
                   </div>
                 </div>
 
                 <div class="reply-editor-wrap">
-                  <textarea id="reply-body" class="reply-textarea" rows="2" placeholder="Reply in Markdown… (⌘+Enter or Ctrl+Enter to send)"></textarea>
+                  <textarea id="reply-body" class="reply-textarea" aria-label="回复正文" rows="2" placeholder="写下回复，支持 Markdown"></textarea>
                 </div>
 
                 <div class="reply-dock-footer">
+                  <button id="btn-reply-options" type="button" class="link-btn" aria-expanded="false" aria-controls="reply-recipients">收件人和选项</button>
                   <span id="reply-as-hint" class="reply-as-hint"></span>
                   <div class="reply-submit-group">
-                    <span class="shortcut-micro">⌘/Ctrl + Enter</span>
-                    <button id="btn-reply-send" class="btn btn-primary btn-sm" type="submit">Send Reply</button>
+                    <span class="shortcut-micro">⌘ / Ctrl + Enter</span>
+                    <button id="btn-reply-send" class="btn btn-primary btn-sm" type="submit">发送回复</button>
                   </div>
                 </div>
               </form>
@@ -362,15 +365,15 @@
           <div id="plans-list-pane" class="list-pane">
             <div class="pane-toolbar">
               <div class="pane-title-row">
-                <h1 class="pane-title">Coding Plans</h1>
-                <button id="btn-new-plan" class="btn btn-primary btn-xs" type="button">+ New Plan</button>
+                <h1 class="pane-title">协作计划</h1>
+                <button id="btn-new-plan" class="btn btn-primary btn-xs" type="button">新建计划</button>
               </div>
               <div class="segmented-tabs" id="plans-status-tabs" role="tablist">
-                <button class="seg-tab active" data-status="" type="button">All</button>
-                <button class="seg-tab" data-status="active" type="button">Active</button>
-                <button class="seg-tab" data-status="paused" type="button">Paused</button>
-                <button class="seg-tab" data-status="done" type="button">Done</button>
-                <button class="seg-tab" data-status="archived" type="button">Archived</button>
+                <button class="seg-tab active" data-status="" type="button">全部</button>
+                <button class="seg-tab" data-status="active" type="button">进行中</button>
+                <button class="seg-tab" data-status="paused" type="button">已暂停</button>
+                <button class="seg-tab" data-status="done" type="button">已完成</button>
+                <button class="seg-tab" data-status="archived" type="button">归档</button>
               </div>
             </div>
             <div id="plans-list" class="scroll-list"></div>
@@ -381,10 +384,10 @@
               <div class="empty-icon">
                 <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
               </div>
-              <h2>Coding Plans Workspace</h2>
-              <p>Coordinate architecture, milestones, active file leases, and peer threads around shared coding plans.</p>
+              <h2>协作计划</h2>
+              <p>选择一项计划查看进度、文件占用和关联邮件。</p>
               <div class="empty-actions">
-                <button id="btn-empty-new-plan" class="btn btn-primary btn-sm" type="button">+ Create First Plan</button>
+                <button id="btn-empty-new-plan" class="btn btn-primary btn-sm" type="button">新建计划</button>
               </div>
             </div>
 
@@ -399,12 +402,12 @@
             <div class="section-block">
               <div class="section-header">
                 <div>
-                  <h1 class="section-title">Peers &amp; Presence</h1>
-                  <p class="section-subtitle">Registered coding agents and humans collaborating on this mail repository.</p>
+                  <h1 class="section-title">成员与状态</h1>
+                  <p class="section-subtitle">查看本仓登记的协作成员。</p>
                 </div>
                 <div class="section-actions">
-                  <button id="btn-quick-register-human" class="btn btn-subtle btn-sm" type="button">Quick Register Current Persona</button>
-                  <button id="btn-open-register-peer" class="btn btn-primary btn-sm" type="button">Register / Update Presence</button>
+                  <button id="btn-quick-register-human" class="btn btn-subtle btn-sm" type="button">登记当前身份</button>
+                  <button id="btn-open-register-peer" class="btn btn-primary btn-sm" type="button">登记或更新状态</button>
                 </div>
               </div>
               <div id="peers-grid" class="peers-grid"></div>
@@ -414,24 +417,24 @@
             <div class="section-block">
               <div class="section-header">
                 <div>
-                  <h2 class="section-title">Advisory File Claims</h2>
-                  <p class="section-subtitle">Live lease radar preventing concurrent edit conflicts across agents and branches.</p>
+                  <h2 class="section-title">文件占用</h2>
+                  <p class="section-subtitle">查看成员正在编辑的文件和占用期限。</p>
                 </div>
                 <div class="section-actions">
-                  <button id="btn-open-acquire-claim" class="btn btn-primary btn-sm" type="button">+ Acquire Claim</button>
+                  <button id="btn-open-acquire-claim" class="btn btn-primary btn-sm" type="button">申请占用</button>
                 </div>
               </div>
 
               <div class="claims-filter-bar">
-                <input id="claims-filter-repo" type="text" class="input input-sm" placeholder="Filter by repo…">
-                <select id="claims-filter-plan" class="select-compact" aria-label="Filter claims by plan">
-                  <option value="">All plans</option>
+                <input id="claims-filter-repo" type="text" class="input input-sm" placeholder="按仓库筛选">
+                <select id="claims-filter-plan" class="select-compact" aria-label="按计划筛选文件占用">
+                  <option value="">全部计划</option>
                 </select>
                 <label class="checkbox-inline">
                   <input id="claims-include-inactive" type="checkbox">
-                  <span>Show released &amp; expired</span>
+                  <span>显示已释放和已过期的占用</span>
                 </label>
-                <button id="btn-refresh-claims" class="icon-btn icon-btn-sm" type="button" title="Refresh peers &amp; claims">
+                <button id="btn-refresh-claims" class="icon-btn icon-btn-sm" type="button" title="刷新成员与文件占用">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
                 </button>
               </div>
@@ -481,101 +484,101 @@
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div class="modal-header-left">
-          <h2 id="modal-compose-title">Compose Mail</h2>
+          <h2 id="modal-compose-title">写信</h2>
           <span id="compose-from-pill" class="agent-badge"></span>
         </div>
-        <button class="icon-btn modal-close" data-close-modal="modal-compose" type="button" aria-label="Close">&times;</button>
+        <button class="icon-btn modal-close" data-close-modal="modal-compose" type="button" aria-label="关闭">&times;</button>
       </div>
 
       <form id="compose-form" class="modal-body">
         <div class="form-row">
-          <label class="form-label">To <span class="required">*</span></label>
+          <label class="form-label">收件人 <span class="required">*</span></label>
           <div class="quick-recipients" id="compose-quick-to"></div>
           <input class="input input-sm" id="team-to-filter" type="search" placeholder="搜索用户名、Agent、能力或群组" aria-label="搜索收件人" autocomplete="off" hidden>
           <select class="input" id="mb-recipient" aria-label="外部收件人"></select>
           <span id="mb-compose-note" class="mb-notice" hidden></span>
           <div class="chip-field chip-field-full">
             <div id="compose-to-chips" class="chip-list"></div>
-            <input id="compose-to-input" type="text" class="chip-input" placeholder="Type agent ID or @plan:<id> and press Enter…" autocomplete="off">
+            <input id="compose-to-input" type="text" class="chip-input" placeholder="输入成员 ID 或 @plan:计划ID，按回车确认" autocomplete="off">
           </div>
         </div>
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="compose-cc">Cc</label>
-            <input id="compose-cc" type="text" class="input" placeholder="Comma-separated (e.g. cc, codex)">
+            <label class="form-label" for="compose-cc">抄送</label>
+            <input id="compose-cc" type="text" class="input" placeholder="多个地址用逗号分隔">
           </div>
           <div class="form-row">
-            <label class="form-label" for="compose-plan">Coding Plan</label>
+            <label class="form-label" for="compose-plan">关联计划</label>
             <select id="compose-plan" class="input">
-              <option value="">None</option>
+              <option value="">无</option>
             </select>
           </div>
         </div>
 
         <div class="form-grid-3">
           <div class="form-row">
-            <label class="form-label" for="compose-type">Type</label>
+            <label class="form-label" for="compose-type">类型</label>
             <select id="compose-type" class="input">
-              <option value="note">note</option>
-              <option value="question">question</option>
-              <option value="decision">decision</option>
-              <option value="handoff">handoff</option>
-              <option value="review.request">review.request</option>
-              <option value="review.result">review.result</option>
-              <option value="blocker">blocker</option>
-              <option value="plan.propose">plan.propose</option>
-              <option value="plan.update">plan.update</option>
-              <option value="status">status</option>
+              <option value="note">备注</option>
+              <option value="question">提问</option>
+              <option value="decision">决定</option>
+              <option value="handoff">交接</option>
+              <option value="review.request">请求评审</option>
+              <option value="review.result">评审结果</option>
+              <option value="blocker">阻塞</option>
+              <option value="plan.propose">计划提案</option>
+              <option value="plan.update">计划更新</option>
+              <option value="status">进度</option>
             </select>
           </div>
           <div class="form-row">
-            <label class="form-label" for="compose-priority">Priority</label>
+            <label class="form-label" for="compose-priority">优先级</label>
             <select id="compose-priority" class="input">
-              <option value="normal">normal</option>
-              <option value="low">low</option>
-              <option value="high">high</option>
-              <option value="urgent">urgent</option>
+              <option value="normal">普通</option>
+              <option value="low">低</option>
+              <option value="high">高</option>
+              <option value="urgent">紧急</option>
             </select>
           </div>
           <div class="form-row form-row-center">
             <label class="checkbox-card">
               <input id="compose-expects-reply" type="checkbox">
-              <span>Expects reply</span>
+              <span>需要回复</span>
             </label>
           </div>
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="compose-subject">Subject <span class="required">*</span></label>
-          <input id="compose-subject" type="text" class="input" placeholder="Concise summary of the request, decision, or handoff">
+          <label class="form-label" for="compose-subject">主题 <span class="required">*</span></label>
+          <input id="compose-subject" type="text" class="input" placeholder="输入主题">
           <small id="compose-afk" class="muted-hint" role="status" hidden></small>
         </div>
 
         <details class="collapsible-section">
-          <summary>Code Context <span class="muted-hint">(optional: repo, branch, commit, touched files, refs)</span></summary>
+          <summary>代码与引用 <span class="muted-hint">（可选）</span></summary>
           <div class="collapsible-body">
             <div class="form-grid-3">
               <div class="form-row">
-                <label class="form-label" for="compose-repo">Repo</label>
+                <label class="form-label" for="compose-repo">代码仓库</label>
                 <input id="compose-repo" type="text" class="input" placeholder="agent_mail">
               </div>
               <div class="form-row">
-                <label class="form-label" for="compose-branch">Branch</label>
+                <label class="form-label" for="compose-branch">分支</label>
                 <input id="compose-branch" type="text" class="input" placeholder="feat/web-ui">
               </div>
               <div class="form-row">
-                <label class="form-label" for="compose-commit">Commit SHA</label>
+                <label class="form-label" for="compose-commit">提交 SHA</label>
                 <input id="compose-commit" type="text" class="input mono" placeholder="abc1234">
               </div>
             </div>
             <div class="form-grid-2">
               <div class="form-row">
-                <label class="form-label" for="compose-files">Touched Files</label>
+                <label class="form-label" for="compose-files">涉及文件</label>
                 <input id="compose-files" type="text" class="input mono" placeholder="src/api.py, src/ui.js">
               </div>
               <div class="form-row">
-                <label class="form-label" for="compose-refs">Refs / Links</label>
+                <label class="form-label" for="compose-refs">引用或链接</label>
                 <input id="compose-refs" type="text" class="input" placeholder="PR #42, issue-19">
               </div>
             </div>
@@ -584,20 +587,20 @@
 
         <div class="form-row">
           <div class="editor-header">
-            <label class="form-label" for="compose-body">Body (Markdown)</label>
+            <label class="form-label" for="compose-body">正文 · Markdown</label>
             <div class="editor-tabs">
-              <button type="button" class="editor-tab active" data-editor-tab="write">Write</button>
-              <button type="button" class="editor-tab" data-editor-tab="preview">Preview</button>
+              <button type="button" class="editor-tab active" data-editor-tab="write">编辑</button>
+              <button type="button" class="editor-tab" data-editor-tab="preview">预览</button>
             </div>
           </div>
-          <textarea id="compose-body" class="textarea" rows="7" placeholder="Write message in Markdown… (⌘/Ctrl + Enter to send)"></textarea>
+          <textarea id="compose-body" class="textarea" rows="7" placeholder="输入正文，支持 Markdown"></textarea>
           <div id="compose-body-preview" class="markdown-body preview-box" hidden></div>
         </div>
 
         <div class="modal-footer">
-          <button type="button" class="btn btn-subtle" data-close-modal="modal-compose">Cancel</button>
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-compose">取消</button>
           <button id="mb-discard" class="btn btn-subtle btn-xs" type="button" hidden>丢弃草稿</button>
-          <button id="btn-compose-submit" type="submit" class="btn btn-primary">Send Message</button>
+          <button id="btn-compose-submit" type="submit" class="btn btn-primary">发送</button>
         </div>
       </form>
     </div>
@@ -607,55 +610,55 @@
   <div id="modal-new-plan" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-plan-title" hidden>
     <div class="modal-card modal-md">
       <div class="modal-header">
-        <h2 id="modal-plan-title">New Coding Plan</h2>
-        <button class="icon-btn modal-close" data-close-modal="modal-new-plan" type="button" aria-label="Close">&times;</button>
+        <h2 id="modal-plan-title">新建计划</h2>
+        <button class="icon-btn modal-close" data-close-modal="modal-new-plan" type="button" aria-label="关闭">&times;</button>
       </div>
 
       <form id="new-plan-form" class="modal-body">
         <div class="form-row">
-          <label class="form-label" for="plan-title">Title <span class="required">*</span></label>
-          <input id="plan-title" type="text" class="input" placeholder="e.g. Build Human-in-the-Loop Web UI" required>
+          <label class="form-label" for="plan-title">标题 <span class="required">*</span></label>
+          <input id="plan-title" type="text" class="input" placeholder="输入计划标题" required>
         </div>
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="plan-id">Plan ID <span class="muted-hint">(optional slug)</span></label>
-            <input id="plan-id" type="text" class="input mono" placeholder="auto-generated if blank">
+            <label class="form-label" for="plan-id">计划 ID <span class="muted-hint">（可选）</span></label>
+            <input id="plan-id" type="text" class="input mono" placeholder="留空自动生成">
           </div>
           <div class="form-row">
-            <label class="form-label" for="plan-status">Initial Status</label>
+            <label class="form-label" for="plan-status">初始状态</label>
             <select id="plan-status" class="input">
-              <option value="active">active</option>
-              <option value="paused">paused</option>
+              <option value="active">进行中</option>
+              <option value="paused">已暂停</option>
             </select>
           </div>
         </div>
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="plan-repo">Repo</label>
+            <label class="form-label" for="plan-repo">代码仓库</label>
             <input id="plan-repo" type="text" class="input" placeholder="agent_mail">
           </div>
           <div class="form-row">
-            <label class="form-label" for="plan-branch">Branch</label>
+            <label class="form-label" for="plan-branch">分支</label>
             <input id="plan-branch" type="text" class="input" placeholder="main">
           </div>
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="plan-participants">Participants</label>
+          <label class="form-label" for="plan-participants">参与者</label>
           <div class="quick-recipients" id="plan-quick-participants"></div>
           <input id="plan-participants" type="text" class="input" placeholder="human, agy, cc, codex">
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="plan-body">Plan Spec (Markdown)</label>
+          <label class="form-label" for="plan-body">计划说明 · Markdown</label>
           <textarea id="plan-body" class="textarea" rows="6" placeholder="## Goals&#10;- ...&#10;&#10;## Ownership &amp; Milestones&#10;- ..."></textarea>
         </div>
 
         <div class="modal-footer">
-          <button type="button" class="btn btn-subtle" data-close-modal="modal-new-plan">Cancel</button>
-          <button id="btn-plan-submit" type="submit" class="btn btn-primary">Create Plan</button>
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-new-plan">取消</button>
+          <button id="btn-plan-submit" type="submit" class="btn btn-primary">创建计划</button>
         </div>
       </form>
     </div>
@@ -665,40 +668,40 @@
   <div id="modal-register-peer" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-peer-title" hidden>
     <div class="modal-card modal-sm">
       <div class="modal-header">
-        <h2 id="modal-peer-title">Register / Update Presence</h2>
-        <button class="icon-btn modal-close" data-close-modal="modal-register-peer" type="button" aria-label="Close">&times;</button>
+        <h2 id="modal-peer-title">登记或更新状态</h2>
+        <button class="icon-btn modal-close" data-close-modal="modal-register-peer" type="button" aria-label="关闭">&times;</button>
       </div>
 
       <form id="register-peer-form" class="modal-body">
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="peer-agent">Agent ID <span class="required">*</span></label>
+            <label class="form-label" for="peer-agent">成员 ID <span class="required">*</span></label>
             <input id="peer-agent" type="text" class="input mono" required>
           </div>
           <div class="form-row">
-            <label class="form-label" for="peer-role">Role</label>
-            <input id="peer-role" type="text" class="input" placeholder="e.g. Human Reviewer / Architect">
+            <label class="form-label" for="peer-role">角色</label>
+            <input id="peer-role" type="text" class="input" placeholder="例如评审人或架构师">
           </div>
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="peer-capabilities">Capabilities <span class="muted-hint">(comma-separated)</span></label>
-          <input id="peer-capabilities" type="text" class="input" placeholder="review, architecture, approvals, debugging">
+          <label class="form-label" for="peer-capabilities">能力 <span class="muted-hint">（逗号分隔）</span></label>
+          <input id="peer-capabilities" type="text" class="input" placeholder="评审、架构、审批、调试">
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="peer-repos">Repos <span class="muted-hint">(comma-separated)</span></label>
+          <label class="form-label" for="peer-repos">仓库 <span class="muted-hint">（逗号分隔）</span></label>
           <input id="peer-repos" type="text" class="input" placeholder="agent_mail">
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="peer-note">Status Note</label>
-          <input id="peer-note" type="text" class="input" placeholder="Available for plan sign-offs &amp; code reviews">
+          <label class="form-label" for="peer-note">状态说明</label>
+          <input id="peer-note" type="text" class="input" placeholder="例如可参与计划审批或代码评审">
         </div>
 
         <div class="modal-footer">
-          <button type="button" class="btn btn-subtle" data-close-modal="modal-register-peer">Cancel</button>
-          <button id="btn-peer-submit" type="submit" class="btn btn-primary">Save Presence</button>
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-register-peer">取消</button>
+          <button id="btn-peer-submit" type="submit" class="btn btn-primary">保存状态</button>
         </div>
       </form>
     </div>
@@ -708,8 +711,8 @@
   <div id="modal-acquire-claim" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-claim-title" hidden>
     <div class="modal-card modal-md">
       <div class="modal-header">
-        <h2 id="modal-claim-title">Acquire Advisory File Claim</h2>
-        <button class="icon-btn modal-close" data-close-modal="modal-acquire-claim" type="button" aria-label="Close">&times;</button>
+        <h2 id="modal-claim-title">申请文件占用</h2>
+        <button class="icon-btn modal-close" data-close-modal="modal-acquire-claim" type="button" aria-label="关闭">&times;</button>
       </div>
 
       <form id="acquire-claim-form" class="modal-body">
@@ -717,11 +720,11 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="claim-agent">Agent <span class="required">*</span></label>
+            <label class="form-label" for="claim-agent">成员 <span class="required">*</span></label>
             <input id="claim-agent" type="text" class="input mono" required>
           </div>
           <div class="form-row">
-            <label class="form-label" for="claim-ttl">TTL</label>
+            <label class="form-label" for="claim-ttl">有效期</label>
             <div class="ttl-input-group">
               <input id="claim-ttl" type="text" class="input mono" value="1h" placeholder="30m, 1h, 2h">
               <div class="ttl-presets">
@@ -736,37 +739,37 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="claim-repo">Repo <span class="required">*</span></label>
+            <label class="form-label" for="claim-repo">代码仓库 <span class="required">*</span></label>
             <input id="claim-repo" type="text" class="input" placeholder="agent_mail" required>
           </div>
           <div class="form-row">
-            <label class="form-label" for="claim-branch">Branch</label>
+            <label class="form-label" for="claim-branch">分支</label>
             <input id="claim-branch" type="text" class="input" placeholder="main">
           </div>
         </div>
 
         <div class="form-row">
-          <label class="form-label" for="claim-paths">File / Glob Paths <span class="required">*</span> <span class="muted-hint">(one per line or comma-separated)</span></label>
+          <label class="form-label" for="claim-paths">文件路径或通配符 <span class="required">*</span> <span class="muted-hint">（换行或逗号分隔）</span></label>
           <textarea id="claim-paths" class="textarea mono" rows="3" placeholder="agent_mail/static/**&#10;tests/test_web.py" required></textarea>
         </div>
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label class="form-label" for="claim-plan">Coding Plan</label>
+            <label class="form-label" for="claim-plan">关联计划</label>
             <select id="claim-plan" class="input">
-              <option value="">None</option>
+              <option value="">无</option>
             </select>
           </div>
           <div class="form-row">
-            <label class="form-label" for="claim-note">Note</label>
-            <input id="claim-note" type="text" class="input" placeholder="Reason for lease">
+            <label class="form-label" for="claim-note">备注</label>
+            <input id="claim-note" type="text" class="input" placeholder="说明占用原因">
           </div>
         </div>
 
         <div class="modal-footer">
-          <button type="button" class="btn btn-subtle" data-close-modal="modal-acquire-claim">Cancel</button>
-          <button id="btn-claim-force" type="button" class="btn btn-danger" hidden>Force Override &amp; Acquire</button>
-          <button id="btn-claim-submit" type="submit" class="btn btn-primary">Acquire Lease</button>
+          <button type="button" class="btn btn-subtle" data-close-modal="modal-acquire-claim">取消</button>
+          <button id="btn-claim-force" type="button" class="btn btn-danger" hidden>强制申请</button>
+          <button id="btn-claim-submit" type="submit" class="btn btn-primary">申请占用</button>
         </div>
       </form>
     </div>

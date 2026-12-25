@@ -52,6 +52,12 @@ async function exercise(browser, float) {
     const p = req.postDataJSON();
     posts.push(p);
     const target = boxes.find(b => b.store_id === p.store_id);
+    if (p.store_id === "de-store" && p.identity === agent && ["list", "thread"].includes(p.action)) {
+      return route.fulfill({ json: { messages: [{
+        id: "review", thread_id: "review", store_id: p.store_id, from: contact, to: [agent],
+        subject: "评审请求", body: "请核对", type: "question", created_at: new Date().toISOString(),
+      }] } });
+    }
     if (p.action === "list" && p.view === "archived" && p.store_id === "ppt-store")
       return route.fulfill({ json: { messages: [], quarantined: [{
         token: "abc", store_id: p.store_id, claimed_from: contact, to: [human],
@@ -89,6 +95,8 @@ async function exercise(browser, float) {
   };
   await picker.selectOption("de-store");
   await act.waitFor();
+  assert.equal(await act.locator("option:checked").textContent(), "human · 2 未读");
+  assert.match(await act.getAttribute("title"), /human@alice/);
   await $("#team-people").click();
   await $("#team-sync").check();
   await page.waitForFunction(() => !document.querySelector("#team-browser").inert);
@@ -134,6 +142,18 @@ async function exercise(browser, float) {
   await act.selectOption(agent);
   await page.waitForFunction(() => document.querySelector("#count-unread").textContent === "5");
   assert.equal(last("list").identity, agent);
+  assert.equal(await act.locator("option:checked").textContent(), "cc · 5 未读");
+  await $("#mail-list [data-msg-id=review]").click();
+  await $("#reply-form").waitFor();
+  assert.match(await $("#mb-reply-note").innerText(), /cc@alice → cc@bob/);
+  assert(await $("#reply-expects").isVisible());
+  assert(await $("#reply-cc-input").isHidden());
+  if (float) {
+    assert(await $("#reply-type").isVisible());
+    await $("#reply-type").selectOption("note");
+    assert(await $("#reply-type-pills [data-type=note]").evaluate(el => el.classList.contains("active")));
+    await $("#btn-thread-back").click();
+  }
   await $("#team-people").click();
   assert(await $("#team-new").isHidden());
   assert(await $("#team-sync").isHidden());

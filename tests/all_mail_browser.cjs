@@ -19,7 +19,8 @@ const rows = [
   message('f', 'f', 90, 'agy', 'cc', '搜索体验', '验证了完整正文检索。', { cc: ['human'] }),
   message('h', 'h', 120, 'agy', 'human', '强制确认', '仍待回复', { type: 'question', is_acked: true, needs_reply: true }),
 ];
-const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '最新进展已经整理好了。', { store_id: 'team' });
+const other = message('a', 'a', 10, 'cc@long-team-address-example', 'human@long-team-address-example',
+  '团队交接', '最新进展已经整理好了。', { store_id: 'team' });
 
 (async () => {
   const browser = await chromium.launch({ channel: process.env.AMAIL_BROWSER_CHANNEL || undefined });
@@ -36,7 +37,7 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
       if (/^\/static\/(?:vendor\/)?[\w.-]+$/.test(pathname)) return route.fulfill({ path: join(assets, pathname.slice(8)) });
       const payload = req.postDataJSON() || {};
       if (pathname === '/api/mailboxes' && req.method() === 'GET') return reply({ boxes: [
-        { store_id: 'team', alias: 'team', me: 'human@team', peers: ['cc@team'], total_messages: 1 },
+        { store_id: 'team', alias: 'team', me: other.to[0], peers: [other.from], total_messages: 1 },
       ] });
       if (pathname === '/api/messages' && req.method() === 'POST') {
         sent.push(payload);
@@ -63,7 +64,7 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
     await nav('all');
     await topic.locator('.msg-reply-count').waitFor();
     assert.equal(await cards.count(), 5);
-    assert.equal(await $('#mail-list [data-thread-id="h"] .pill-expects').innerText(), 'needs reply');
+    assert.equal(await $('#mail-list [data-thread-id="h"] .pill-expects').innerText(), '待回复');
     assert.equal(await cards.first().getAttribute('data-msg-id'), 'd');
     assert.equal(await topic.locator('.msg-subject').innerText(), rows[0].subject);
     assert.equal(await topic.locator('.msg-reply-count').innerText(), '3');
@@ -71,19 +72,20 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
     assert.equal(await topic.locator('.pill-expects').count(), 1);
     assert.equal(await $('#mail-list [data-thread-id="f"] .thread-more').innerText(), '+1');
     await topic.click();
+    await page.waitForFunction(() => document.getElementById('thread-msg-count').textContent === '2 人 · 3 封');
     await $('#thread-messages .thread-msg-card').first().waitFor();
     assert.deepEqual(await $('.thread-msg-card').evaluateAll(els => els.map(el => el.dataset.cardMsgId)), ['a', 'c', 'd']);
     if (process.env.AMAIL_UI_SNAP) await page.screenshot({ path: join(process.env.AMAIL_UI_SNAP, 'all-mail.png') });
     await $('#mail-search-input').fill('时间字段');
-    await expectCount('1 thread');
+    await expectCount('1 个对话');
     assert.match(await topic.locator('.msg-preview').innerText(), /本地时区/);
     await $('#btn-clear-filters').click();
-    await expectCount('5 threads');
+    await expectCount('5 个对话');
     await $('#filter-unread-btn').click();
-    await expectCount('2 threads');
+    await expectCount('2 个对话');
     assert.equal(await topic.locator('.msg-reply-count').innerText(), '3');
     await $('#btn-clear-filters').click();
-    await expectCount('5 threads');
+    await expectCount('5 个对话');
     await $('#filter-type').selectOption('tasks');
     await $('#mail-list [data-thread-id="e"]').waitFor({ state: 'detached' });
     assert.equal(await cards.count(), 2);
@@ -99,16 +101,30 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
     assert.equal(sent[0].thread_id, 'b');
     assert.equal(await cards.count(), 5);
     assert.equal(await cards.first().getAttribute('data-thread-id'), 'b');
+    assert.equal(await cards.first().getAttribute('aria-selected'), 'true');
     await nav('inbox');
-    await expectCount('8');
+    await expectCount('8 封');
     assert.equal(await topic.count(), 3);
+    const initialThreads = [];
+    page.on('request', req => {
+      if (req.url().includes('/api/threads/') || req.postDataJSON()?.action === 'thread') initialThreads.push(req.url());
+    });
     await page.goto('http://agent-mail.test/?combined#all-mail');
-    await expectCount('6 threads');
+    await expectCount('6 个对话');
+    assert.deepEqual(initialThreads, []);
+    assert.equal(await $('#thread-active-shell').isHidden(), true);
+    assert.equal(await $('#mail-list').getAttribute('aria-label'), '对话列表');
     assert.equal(await $('#mail-list [data-thread-id="a"]').count(), 2);
     await page.setViewportSize({ width: 390, height: 760 });
+    const badges = $('#mail-list [data-store-id="team"] .thread-people .agent-badge');
+    assert.equal(await badges.count(), 2);
+    assert(await badges.evaluateAll(els => els.every(el =>
+      getComputedStyle(el).whiteSpace === 'nowrap' && el.scrollWidth > el.clientWidth)));
     await $('#mail-list [data-store-id="team"]').click();
     await $('#thread-subject').getByText('团队交接').waitFor();
     assert.equal(await $('.thread-msg-card').count(), 1);
+    assert.equal(await $('#mail-list [aria-selected="true"]').count(), 1);
+    assert.equal(await $('#mail-list [aria-selected="true"]').getAttribute('data-store-id'), 'team');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(errors, []);
     console.log('PASS All Mail: grouping, chronology, filters, reply, inbox, mailbox isolation, narrow layout');
