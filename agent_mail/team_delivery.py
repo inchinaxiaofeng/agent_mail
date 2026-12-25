@@ -421,6 +421,9 @@ class VerifiedInbox(ExternalStore):
         if not anchor.is_file() or anchor.is_symlink():
             return
         verified = json.loads(anchor.read_text())
+        # Older anchors have no store stamp. Never accept a different store's snapshot.
+        mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
+                   "Verified mailbox binding mismatch")
         self.files = verified["files"]
         keys = verified.get("keys", {})
         for path in sorted(self.messages_dir.glob("*.md")):
@@ -491,7 +494,7 @@ def drain(box, store, identities):
             if identity not in snapshot.local:
                 continue
             pending = snapshot.list_inbox(identity, unread_only=True, unacked_only=True, limit=0)
-            pending_ids = {msg["id"] for msg in pending}
+            pending_ids = {msg["id"] for msg in pending if not msg.get("is_replied")}
             with db:
                 for row in db.execute(
                     "SELECT message_id FROM deliveries WHERE store=? AND identity=? AND state='pending-sync'",
@@ -548,18 +551,33 @@ def drain(box, store, identities):
                         ):
                             state = "handled"
                         elif not snapshot.unchanged(mid) or current["to"] != [identity]:
-                            state = "review"
+                            state, reason = "review", "message-changed"
                         else:
                             state = _dispatch(box, cfg, event)
-                    except Exception:
-                        state = (
-                            "review"  # A crash, timeout or partial response never permits a blind retry.
-                        )
+                            if state == "waiting":
+                                reason = "live-capacity" if cfg["adapter"] in LIVE_ADAPTERS else {
+                                    "codex-desktop": "desktop-busy",
+                                    "agy-desktop": "desktop-unavailable",
+                                }.get(cfg["adapter"], "adapter-waiting")
+                            elif state == "review":
+                                reason = "adapter-review"
+                    except Exception as exc:
+                        # Never persist stderr, URLs, command arguments or message content.
+                        # Any uncertain execution remains non-retryable.
+                        state = "review"
+                        if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                            reason = "adapter-timeout"
+                        elif isinstance(exc, subprocess.CalledProcessError):
+                            reason = "adapter-exit"
+                        elif isinstance(exc, ValidationError):
+                            reason = "validation-failed"
+                        else:
+                            reason = "adapter-error"
                     with db:
                         db.execute(
-                            "UPDATE deliveries SET state=?,updated=? WHERE store=? AND "
+                            "UPDATE deliveries SET state=?,reason=?,updated=? WHERE store=? AND "
                             "identity=? AND message_id=? AND state='reserved'",
-                            (state, time.time(), *scope, mid),
+                            (state, reason, time.time(), *scope, mid),
                         )
                 results.append(dict(event, state=state, reason=reason))
     return results

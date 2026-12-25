@@ -1,6 +1,7 @@
 """Append-only Git transport. Never check out a peer tree or stage a home directory."""
 
 import hashlib
+import http.client
 import json
 import os
 import subprocess
@@ -69,6 +70,12 @@ def private(box):
             raise VisibilityRateLimit(max(now + 15, min(until + 5, now + 3605))) from None
         if token or e.code != 404:
             raise ValidationError("GitHub visibility check failed") from None
+    except (OSError, http.client.HTTPException):
+        # Includes urllib URLError, TLS EOF and interrupted response bodies.
+        # A failed check must never be interpreted as an anonymous 404.
+        raise ValidationError(
+            "暂时无法连接 GitHub 核对邮箱权限，请检查网络后刷新。待发邮件无需重发。"
+        ) from None
 
 
 class Exchange:
