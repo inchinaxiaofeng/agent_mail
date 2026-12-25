@@ -16,6 +16,7 @@
   </script>
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/mailboxes.css">
+  <link rel="stylesheet" href="/static/delivery.css">
   <link rel="stylesheet" href="/static/room.css">
 </head>
 <body>
@@ -105,6 +106,21 @@
                 </span>
                 <span class="nav-label">待处理</span>
                 <span class="nav-badge badge-attention" id="count-attention">0</span>
+              </button>
+
+              <button class="nav-item" id="btn-reviews" type="button" aria-haspopup="dialog" hidden>
+                <span class="nav-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M9 3h6v4H9zM8 14l3 3 5-6"/></svg>
+                </span>
+                <span class="nav-label">人工审查</span>
+                <span id="count-reviews" class="nav-badge" aria-live="polite"></span>
+              </button>
+              <button class="nav-item" id="btn-live-settings" type="button" aria-haspopup="dialog" hidden>
+                <span class="nav-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 1-2ZM7 9h10M7 13h6"/></svg>
+                </span>
+                <span class="nav-label">自动问答</span>
+                <span id="live-state" class="nav-badge"></span>
               </button>
 
               <button class="nav-item" data-nav="mail:inbox" type="button">
@@ -250,6 +266,10 @@
               <select id="team-identity" class="select-compact"></select>
               <button id="team-people" class="btn btn-subtle btn-xs" type="button">通讯录</button>
               <button id="team-groups" class="btn btn-subtle btn-xs" type="button">群组</button>
+              <div id="team-delivery" hidden>
+                <button id="team-reviews" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">人工审查</button>
+                <button id="team-live" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">自动问答</button>
+              </div>
             </div>
             <div id="mb-sync-note" class="mb-notice" role="status"></div>
             <div id="mail-list" class="scroll-list" role="listbox" aria-label="邮件列表"></div>
@@ -451,6 +471,43 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <div id="modal-live" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="live-title" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h2 id="live-title">自动问答</h2>
+        <button class="icon-btn modal-close" type="button" data-close-modal="modal-live" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="delivery-hint">仅处理新收到的单人直投，发件人须在白名单内并勾选「需要回复」。关闭后保留白名单。</p>
+        <div id="live-list"></div>
+        <div id="live-error" role="alert" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-reviews" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="review-title" hidden>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2 id="review-title">人工审查</h2>
+        <button class="icon-btn modal-close" type="button" data-close-modal="modal-reviews" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="review-list"></div>
+        <div id="review-detail" hidden>
+          <button class="link-btn" id="review-back" type="button">返回待审列表</button>
+          <div id="review-meta"></div>
+          <pre id="review-body" tabindex="0" aria-label="原信正文"></pre>
+          <p class="delivery-hint">标记已审仅移出本机待审列表。</p>
+          <div class="modal-footer">
+            <button class="btn btn-subtle" id="review-thread" type="button">打开对话</button>
+            <button class="btn btn-primary" id="review-done" type="button">标记已审</button>
+          </div>
+        </div>
+        <div id="review-error" role="alert" hidden></div>
+      </div>
     </div>
   </div>
 
@@ -788,6 +845,7 @@
   <script src="/static/vendor/mermaid.min.js" defer></script>
   <script src="/static/mailboxes.js" defer></script>
   <script src="/static/team.js" defer></script>
+  <script src="/static/delivery.js" defer></script>
   <dialog id="room" aria-labelledby="room-title">
     <header><h2 id="room-title">GitHub 讨论室</h2><span>不自动发帖</span>
       <button type="button" id="room-close" aria-label="关闭讨论室">×</button>

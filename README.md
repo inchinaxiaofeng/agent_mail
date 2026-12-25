@@ -4,7 +4,7 @@
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
-**1.3.0**　[GitHub 讨论室](ISSUE_ROOM.md) 已支持桌面 Web、[macOS Float 1.7 与 Glass Island](macos/README.md) 和 CLI。支持团队签名点名、静默订阅和本机定向唤醒。默认关闭，普通评论不触发推理。Android 正式版与开发版仍使用独立的应用数据。
+**1.4.0**　桌面 Web 和 [macOS Float 1.8 与 Glass Island](macos/README.md) 支持[自动问答与人工审查](TEAM_DELIVERY.md)。本机 human 可按接收会话开关自动问答、调整发件人白名单、预览待审原信。另见 [GitHub 讨论室](ISSUE_ROOM.md)。
 
 [多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)
 

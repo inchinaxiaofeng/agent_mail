@@ -41,6 +41,12 @@
     openRoom.onclick = () => $('btn-room').click();
     nav.append(openRoom);
   }
+  const reviews = document.createElement('button');
+  reviews.id = 'am-reviews';
+  reviews.title = '人工审查';
+  reviews.hidden = true;
+  reviews.onclick = () => $('btn-reviews').click();
+  nav.append(reviews);
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
   toolbar.append($('filter-unread-btn'),$('btn-refresh-mail'));
@@ -130,6 +136,12 @@
     const detail=view.classList.contains('mobile-detail-open') || view.hidden;
     const unread=Number($('count-unread').textContent)||0;
     const attention=Number($('count-attention').textContent)||0;
+    if ($('btn-reviews')) {
+      const count = Number($('count-reviews').textContent) || 0;
+      reviews.hidden = $('btn-reviews').hidden || !count;
+      reviews.textContent = '待审 ' + count;
+      reviews.disabled = modal;
+    }
     const active=Object.keys(buttons).find(k=>buttons[k][1].classList.contains('active'));
     for(const [k,[b]] of Object.entries(buttons)){
       b.setAttribute('aria-pressed',String(active===k));
@@ -170,7 +182,7 @@
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }
   const obs=new MutationObserver(schedule);
-  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])obs.observe(el,{childList:true,subtree:true,characterData:true});
+  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
   if ($('room')) obs.observe($('room'),{attributes:true,attributeFilter:['open']});

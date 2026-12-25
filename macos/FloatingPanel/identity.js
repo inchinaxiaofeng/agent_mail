@@ -9,7 +9,7 @@
     const method = (opts.method || 'GET').toUpperCase();
     if (window.amFixture) {
       const localRead = url.pathname==='/api/room' ||
-        (url.pathname==='/api/room/subscription' && ['signals','list'].includes(JSON.parse(opts.body||'{}').op)) || url.pathname==='/api/mailboxes' && ['list','thread','quarantine'].includes(JSON.parse(opts.body||'{}').action);
+        (url.pathname==='/api/room/subscription' && ['signals','list'].includes(JSON.parse(opts.body||'{}').op)) || url.pathname==='/api/mailboxes' && ['list','thread','quarantine','review-preview'].includes(JSON.parse(opts.body||'{}').action);
       if (method !== 'GET' && !localRead) throw Error('Read-only test');
       if (url.searchParams.has('mark_read')) url.searchParams.set('mark_read','false');
     }
@@ -22,13 +22,18 @@
       const actor = payload.identity || box?.me;
       const registered = box && (actor === box.me || (box.team && box.identities.includes(actor)));
       const owner = box?.team && actor === box.me && actor.startsWith('human@');
+      const review = ['review-preview','review-done'].includes(payload.action);
+      const controls = payload.store_id === 'internal'
+        ? review && actor === 'human' && ['codex','agy'].includes(payload.receiver)
+        : owner && !box.observe && payload.identity === box.me && box.identities.includes(payload.receiver)
+          && (review || payload.action === 'live-settings');
       const allowed = url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :
         url.pathname === '/api/room/subscription' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 2 &&
           ['list','signals','subscribe','unsubscribe'].includes(payload.op)) :
         url.pathname === '/api/mailboxes' ?
-        ((canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
+        (controls || (canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
           (registered && (['list','thread','quarantine','mark','sync'].includes(payload.action) ||
             (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
             (owner && payload.action === 'autosync') ||

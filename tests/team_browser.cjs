@@ -8,19 +8,31 @@ const assert = require("node:assert/strict");
 const staticDir = join(__dirname, "../agent_mail/static");
 const panelDir = join(__dirname, "../macos/FloatingPanel");
 const human = "human@alice", agent = "cc@alice", contact = "cc@bob";
+const receiver = "codex@alice";
+const review = {
+  store_id: "de-store", identity: receiver, id: "01AAAAAAAAAAAAAAAAAAAAAAAA",
+  thread_id: "01BBBBBBBBBBBBBBBBBBBBBBBB", session: "live", version: "review-1",
+  reason: "待核查", subject: "<b>追问</b>", from: contact, created_at: new Date().toISOString(),
+};
 function box(alias) {
-  const all = [human, agent, contact, "all@all", "agents@all", "human@all", "all@bob", "#rtl"];
-  const identities = [human, agent];
+  const all = [human, agent, receiver, contact, "all@all", "agents@all", "human@all", "all@bob", "#rtl"];
+  const identities = [human, agent, receiver];
   return {
     store_id: alias + "-store", alias, repository: "owner/" + alias, team: true,
     me: human, identities, peers: all.filter(a => a !== human),
     identity_peers: Object.fromEntries(identities.map(id => [id, all.filter(a => a !== id)])),
-    unread: 2, counts_by_identity: { [human]: { unread: 2 }, [agent]: { unread: 5 } },
+    unread: 2, counts_by_identity: { [human]: { unread: 2 }, [agent]: { unread: 5 }, [receiver]: { unread: 1 } },
+    reviews: alias === "de" ? [review] : [],
+    live_receivers: alias === "de" ? [{
+      identity: receiver, session: "live", adapter: "codex-live", model: "test-model",
+      enabled: true, expired: false, peers: [contact], available: [human, agent, contact], version: "v1",
+    }] : [],
     groups: [{ name: "rtl", owner: "bob", members: [human, contact] }],
     members: [
       { username: "alice", agents: [
         { name: "human", address: human, type: "human" },
-        { name: "cc", address: agent, type: "claude-code", capabilities: ["test"] }
+        { name: "cc", address: agent, type: "claude-code", capabilities: ["test"] },
+        { name: "codex", address: receiver, type: "codex-desktop" }
       ] },
       { username: "bob", agents: [
         { name: "cc", address: contact, type: "mcp", capabilities: ["review", "<b>dev</b>"], status: "online" }
@@ -29,9 +41,12 @@ function box(alias) {
   };
 }
 
-async function exercise(browser, float) {
-  const page = await browser.newPage({ viewport: float ? { width: 390, height: 690 } : { width: 1280, height: 860 } });
+async function exercise(browser, float, narrow = false) {
+  const page = await browser.newPage({ viewport: float || narrow ? { width: 390, height: 690 } : { width: 1280, height: 860 } });
   const errors = [], posts = [], boxes = [box("de"), box("ppt")];
+  const internal = { ...review, store_id: "internal", identity: "codex", from: "agy",
+    id: "01CCCCCCCCCCCCCCCCCCCCCCCC", version: "review-2" };
+  let internal_reviews = [internal];
   page.setDefaultTimeout(5000);
   page.on("pageerror", e => errors.push(e.message));
   if (float) {
@@ -48,10 +63,28 @@ async function exercise(browser, float) {
       return route.fulfill({ path: join(staticDir, path.slice(8)) });
     if (path !== "/api/mailboxes")
       return route.fulfill({ json: { counts: { unread: 0 }, default_agent: "human" } });
-    if (req.method() === "GET") return route.fulfill({ json: { boxes, can_mount: true } });
+    if (req.method() === "GET") return route.fulfill({ json: { boxes, internal_reviews, can_mount: true } });
     const p = req.postDataJSON();
     posts.push(p);
     const target = boxes.find(b => b.store_id === p.store_id);
+    if (p.action === "live-settings") {
+      const config = target.live_receivers[0];
+      assert.equal(p.version, config.version);
+      Object.assign(config, { enabled: p.enabled, peers: p.peers, version: config.version + "a" });
+      return route.fulfill({ json: config });
+    }
+    if (p.action === "review-preview")
+      return route.fulfill({ json: { body: "<img src=x> 原信内容" } });
+    if (p.action === "review-done") {
+      if (p.store_id === "internal") internal_reviews = [];
+      else target.reviews = [];
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (p.store_id === review.store_id && p.identity === receiver && ["list", "thread"].includes(p.action)) {
+      return route.fulfill({ json: { messages: [{
+        ...review, to: [receiver], body: "原信内容", type: "question", is_read: false,
+      }] } });
+    }
     if (p.store_id === "de-store" && p.identity === agent && ["list", "thread"].includes(p.action)) {
       return route.fulfill({ json: { messages: [{
         id: "review", thread_id: "review", store_id: p.store_id, from: contact, to: [agent],
@@ -93,10 +126,71 @@ async function exercise(browser, float) {
     if (process.env.AMAIL_UI_SNAP)
       await page.screenshot({ path: join(process.env.AMAIL_UI_SNAP, (float ? "float-" : "web-") + name + ".png") });
   };
+  await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "2");
+  if (narrow) await $("#btn-sidebar-toggle").click();
+  await $(float ? "#am-reviews" : "#btn-reviews").click();
+  await $('.review-item[data-id="' + internal.id + '"] .review-open').click();
+  await page.waitForFunction(() => !document.querySelector("#review-done").disabled);
+  assert.deepEqual(last("review-preview"), {
+    action: "review-preview", store_id: "internal", identity: "human", receiver: "codex",
+    id: internal.id, version: internal.version,
+  });
+  if (float) assert(await $("#review-thread").isHidden());
+  await $("#review-done").click();
+  await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "1");
+  await close();
   await picker.selectOption("de-store");
   await act.waitFor();
   assert.equal(await act.locator("option:checked").textContent(), "human · 2 未读");
   assert.match(await act.getAttribute("title"), /human@alice/);
+  const settingsButton = $(float || narrow ? "#team-live" : "#btn-live-settings");
+  const reviewButton = $(float || narrow ? "#team-reviews" : "#btn-reviews");
+  const liveCard = $('.live-receiver[data-receiver="codex@alice"][data-session="live"]');
+  const toggle = liveCard.locator(".live-enabled");
+  assert.equal(await $("#count-reviews").textContent(), "1");
+  await settingsButton.click();
+  assert(await toggle.isChecked());
+  await toggle.uncheck();
+  await page.waitForFunction(() => document.querySelector("#live-state").textContent === "已关");
+  assert.deepEqual(last("live-settings"), {
+    action: "live-settings", store_id: "de-store", identity: human, receiver,
+    session: "live", version: "v1", enabled: false, peers: [contact],
+  });
+  await liveCard.locator(".live-edit").click();
+  assert(await $('.live-scope[value="selected"]').isChecked());
+  await $('.live-peer[value="cc@bob"]').uncheck();
+  await $(".live-save").click();
+  assert(await $("#live-error").isVisible());
+  assert.equal(posts.filter(p => p.action === "live-settings").length, 1);
+  await $('.live-peer[value="human@alice"]').check();
+  await $(".live-save").click();
+  await page.waitForFunction(() => document.querySelector(".live-summary").textContent === "human@alice");
+  assert.deepEqual(last("live-settings").peers, [human]);
+  assert.equal(last("live-settings").enabled, false);
+  await toggle.check();
+  await page.waitForFunction(() => document.querySelector("#live-state").textContent.includes("已开"));
+  assert.deepEqual(last("live-settings").peers, [human]);
+  assert.equal(last("live-settings").enabled, true);
+  await close();
+  const preview = async () => {
+    await reviewButton.click();
+    await $(".review-open").click();
+    await page.waitForFunction(() => !document.querySelector("#review-thread").disabled);
+    assert.equal(await $("#review-body").innerText(), "<img src=x> 原信内容");
+    assert.equal(await $("#modal-reviews b, #modal-reviews img").count(), 0);
+    assert.deepEqual(last("review-preview"), {
+      action: "review-preview", store_id: review.store_id, identity: human, receiver,
+      id: review.id, version: review.version,
+    });
+  };
+  await preview();
+  await close();
+  if (narrow) {
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log("PASS narrow Web live controls and reviews");
+    return;
+  }
   await $("#team-people").click();
   await $("#team-sync").check();
   await page.waitForFunction(() => !document.querySelector("#team-browser").inert);
@@ -114,6 +208,9 @@ async function exercise(browser, float) {
   await close();
 
   await picker.selectOption("ppt-store");
+  assert(await $("#team-live").isHidden());
+  assert.equal(await $("#team-reviews").innerText(), "人工审查");
+  assert.equal(await $("#count-reviews").textContent(), "1");
   const nav = view => $(float ? "#am-" + view : '[data-nav="mail:' + view + '"]').click();
   await nav("archived");
   const isolated = $(".mb-isolated");
@@ -141,6 +238,8 @@ async function exercise(browser, float) {
   await picker.selectOption("de-store");
   await act.selectOption(agent);
   await page.waitForFunction(() => document.querySelector("#count-unread").textContent === "5");
+  assert(await settingsButton.isHidden());
+  assert(await reviewButton.isHidden());
   assert.equal(last("list").identity, agent);
   assert.equal(await act.locator("option:checked").textContent(), "cc · 5 未读");
   await $("#mail-list [data-msg-id=review]").click();
@@ -183,6 +282,24 @@ async function exercise(browser, float) {
   assert.equal(await recipient.inputValue(), contact);
   await close();
 
+  const start = posts.length;
+  await preview();
+  await $("#review-thread").click();
+  await $('[data-card-msg-id="' + review.id + '"]').waitFor();
+  assert.equal(await act.inputValue(), receiver);
+  assert.equal(last("thread").thread_id, review.thread_id);
+  assert.equal(last("thread").store_id, review.store_id);
+  assert.equal(last("thread").identity, receiver);
+  assert.match(await $("#thread-msg-count").textContent(), /预览/);
+  assert.match(await $("#mb-reply-note").innerText(), /codex@alice → cc@bob/);
+  if (float) await $("#btn-thread-back").click();
+  await act.selectOption(human);
+  await preview();
+  await $("#review-done").click();
+  await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "0");
+  assert.deepEqual(last("review-done"), { ...last("review-preview"), action: "review-done" });
+  assert(!posts.slice(start).some(p => ["mark", "send"].includes(p.action)));
+  await close();
   await $("#team-people").click();
   await $("#team-new").click();
   await $('input[name="name"]').fill("review-bot");
@@ -247,7 +364,7 @@ async function exercise(browser, float) {
   assert.deepEqual(last("mount"), { ...manual, observe: false, action: "mount" });
   assert.deepEqual(errors, []);
   await page.close();
-  console.log("PASS", float ? "Float" : "Web", "team identities, directory, drafts, broadcasts, groups, discovery, observe, autosync, manual mount");
+  console.log("PASS", float ? "Float" : "Web", "team identities, directory, drafts, broadcasts, groups, discovery, observe, autosync, manual mount, live controls and reviews");
 }
 
 (async () => {
@@ -255,6 +372,7 @@ async function exercise(browser, float) {
   try {
     await exercise(browser, false);
     await exercise(browser, true);
+    await exercise(browser, false, true);
   } finally {
     await browser.close();
   }

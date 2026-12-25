@@ -10,15 +10,20 @@ from . import team, team_client
 from .store import ValidationError
 
 
+CONTROL_ACTIONS = ("live-settings", "review-preview", "review-done")
+
+
 def revision(store):
     """Cheap change detector for append-only mail and atomically replaced cursor files."""
     paths = [store.home / x for x in ("messages", "cursors", "plans", "registry", "claims", "tmp/afk.json")]
     if store.home == (Path.home() / ".agent_mail").resolve():
-        paths.append(mb.config())
+        paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3",
+                      store.home / "tmp/web-reviewed", store.home / "tmp/desktop/desktop.sqlite3"))
         for box in mb.entries().values():
             if box["enabled"]:
                 paths.extend(mb.location(box["store_id"]) / x for x in
-                             ("messages", "cursors", "tmp/outbox.json", "tmp/verified.json"))
+                             ("messages", "cursors", "tmp/outbox.json", "tmp/verified.json",
+                              "tmp/web-reviewed"))
     stamps = []
     for path in paths:
         try:
@@ -65,6 +70,7 @@ def _quarantine(box, store, *, token=None, q="", msg_type=None):
 
 def request(server, body, method):
     from .web import AgentMailWebAPI, _build_reply_lookup, _mail_counts
+    from .web_reviews import review_action, reviews
 
     internal = server.store
     enabled = internal.home == (Path.home() / ".agent_mail").resolve()
@@ -83,7 +89,7 @@ def request(server, body, method):
             counts = {identity: _mail_counts(store, identity, messages, replies) for identity in ids}
             row.update(counts[b["me"]])
             if mb.team(b):
-                from .team_delivery import presence
+                from .team_delivery import VerifiedInbox, live_receivers, presence
 
                 status = presence(b)
                 row.update(team.view(b, store, roster))
@@ -97,10 +103,17 @@ def request(server, body, method):
                     autosync=b.get("autosync", False),
                     identity_peers={i: [a for a in contacts if a != i] for i in ids},
                 )
+                if not b.get("observe") and b["me"].startswith("human@"):
+                    snapshot = VerifiedInbox(store)
+                    row.update(live_receivers=live_receivers(snapshot), reviews=reviews(snapshot))
             data.append(row)
-        return {"boxes": data, "can_mount": enabled}
+        return {"boxes": data, "can_mount": enabled,
+                "internal_reviews": reviews(internal) if enabled else []}
     action = body.get("action")
     sid = body.get("store_id")
+    if action in ("review-preview", "review-done") and sid == "internal":
+        mb.require(enabled and body.get("identity") == "human", "请选择本机 human 身份")
+        return review_action(internal, body)
     if action == "discover":
         mb.require(enabled, "Only available in the default owner workspace")
         return team_client.discover(body.get("repository"))
@@ -164,6 +177,17 @@ def request(server, body, method):
     store = mb.open_box(box)
     me = body.get("identity", box["me"])
     mb.require(me in mb.senders(box), "Wrong identity")
+    if action in CONTROL_ACTIONS:
+        mb.require(
+            mb.team(box) and body.get("identity") == box["me"] and me.startswith("human@")
+            and not box.get("observe"),
+            "请选择本机邮箱所有者",
+        )
+        if action == "live-settings":
+            from .team_delivery import update_live_receiver
+
+            return update_live_receiver(store, body)
+        return review_action(store, body)
     if action == "quarantine":
         token = body.get("token")
         mb.require(isinstance(token, str) and token, "Missing archive entry")

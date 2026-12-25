@@ -94,6 +94,8 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 #am-nav button[aria-pressed=true] {background:var(--accent-soft);color:var(--accent-text);font-weight:650}
 #am-nav small {font-size:11px;font-weight:650;color:inherit}
 #am-nav small:empty {display:none}
+#am-nav #am-reviews {color:var(--type-question-fg);background:var(--warning-soft);font-weight:650}
+#am-nav:has(#am-reviews:not([hidden])) button {padding:0 2px;gap:2px}
 #mail-list-pane .pane-toolbar {display:flex;flex-direction:row;align-items:center;padding:9px 14px;gap:8px;border:none}
 .search-box {flex:1;min-width:0}
 .search-input {height:28px;padding-left:30px;border:1px solid var(--border-subtle);background:var(--bg-subtle);font-size:12px;border-radius:10px}

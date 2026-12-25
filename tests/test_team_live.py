@@ -7,20 +7,24 @@ import subprocess
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from agent_mail import mailbox_api
 from agent_mail import mailboxes as mb
 from agent_mail import team_client
 from agent_mail import team_delivery as td
 from agent_mail import team_live as live
 from agent_mail.exchange import Exchange
-from agent_mail.store import ValidationError
+from agent_mail.store import MailStore, ValidationError
+from tests.test_web import _LiveWebServerMixin
 
 ME, PEER = "codex@alice", "human@alice"
 
 
-class Live(unittest.TestCase):
+class Live(unittest.TestCase, _LiveWebServerMixin):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -74,6 +78,167 @@ class Live(unittest.TestCase):
 
     def drain(self):
         return [r["state"] for r in td.drain(self.box, self.store, [ME])]
+
+    def web(self, action=None, **options):
+        server = SimpleNamespace(store=MailStore(Path.home() / ".agent_mail"))
+        if not action:
+            return mailbox_api.request(server, {}, "GET")
+        body = {"action": action, "store_id": self.box["store_id"], "identity": PEER, **options}
+        return mailbox_api.request(server, body, "POST")
+
+    def live_config(self):
+        config, = self.web()["boxes"][0]["live_receivers"]
+        return config
+
+    def set_live(self, config, **changes):
+        data = dict(receiver=ME, session=config["session"], version=config["version"],
+                    enabled=config["enabled"], peers=config["peers"])
+        return self.web("live-settings", **{**data, **changes})
+
+    def test_web_live_settings_apply_to_new_mail_only(self):
+        config = self.live_config()
+        self.assertEqual((config["identity"], config["adapter"], config["model"]),
+                         (ME, "codex-live", "test-model"))
+        self.assertEqual(config["peers"], [PEER])
+        self.assertCountEqual(config["available"], [PEER, "helper@alice"])
+        self.assertTrue(config["enabled"])
+        self.assertFalse(config["expired"])
+        paused = self.set_live(config, enabled=False)
+        self.assertFalse(paused["enabled"])
+        self.assertEqual(paused["peers"], [PEER])
+        with patch.object(live, "_model", return_value="Verified answer") as model:
+            self.ask("While paused?")
+            self.drain()
+            model.assert_not_called()
+            self.ask("Before resuming?", author="helper@alice")
+            active = self.set_live(paused, enabled=True, peers=["helper@alice"])
+            self.assertEqual(self.live_config(), active)
+            self.ask("Formerly allowed?")
+            new = self.ask("Now allowed?", author="helper@alice")
+            self.drain()
+            model.assert_called_once()
+            replies = [m for m in self.store._iter_messages() if m.from_agent == ME]
+            self.assertEqual([(m.reply_to, m.to) for m in replies], [(new, ["helper@alice"])])
+
+    def test_web_live_settings_reject_unauthorized_changes_and_stale_writes(self):
+        config = self.live_config()
+        for changes in (
+            {"identity": ME}, {"receiver": "helper@alice"}, {"session": "unknown"},
+            {"store_id": "all"}, {"store_id": "internal"}, {"enabled": "false"},
+            {"peers": []}, {"peers": [ME]}, {"peers": ["all@all"]},
+            {"peers": ["#team"]}, {"peers": ["ghost@bob"]}, {"peers": ["*", PEER]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                self.set_live(config, **changes)
+        self.assertEqual(self.live_config(), config)
+        with ThreadPoolExecutor(2) as pool:
+            updates = [pool.submit(self.set_live, config, peers=peers)
+                       for peers in (["*"], ["helper@alice"])]
+        self.assertEqual(sum(f.exception() is None for f in updates), 1)
+        accepted = next(f.result() for f in updates if f.exception() is None)
+        self.assertEqual(self.live_config(), accepted)
+        with self.assertRaises(ValidationError):
+            self.set_live(config, enabled=False)
+
+    def test_web_disabling_during_model_call_cancels_publication(self):
+        config = self.live_config()
+        self.ask("One question?")
+
+        def pause(*_):
+            self.set_live(config, enabled=False)
+            return "Too late"
+
+        with patch.object(live, "_model", side_effect=pause):
+            self.assertEqual(self.drain(), ["review"])
+        self.assertFalse(any(m.from_agent == ME for m in self.store._iter_messages()))
+
+    def test_web_controls_require_same_origin(self):
+        server, thread, url = self._start_server(Path.home() / ".agent_mail")
+        self.addCleanup(self._stop_server, server, thread)
+        config = self.live_config()
+        payload = json.dumps(dict(
+            action="live-settings", store_id=self.box["store_id"], identity=PEER, receiver=ME,
+            session=config["session"], version=config["version"], enabled=False, peers=[PEER],
+        )).encode()
+        headers = {"X-Amail": "mailboxes", "Content-Type": "application/json"}
+        for extra in ({}, {"Origin": "https://example.invalid"}, {"Origin": url, "X-Amail": ""}):
+            status, _, _ = self._request_raw(url, "POST", "/api/mailboxes", payload, {**headers, **extra})
+            self.assertEqual(status, 403)
+        self.assertEqual(self.live_config(), config)
+        status, _, _ = self._request_raw(url, "POST", "/api/mailboxes", payload, {**headers, "Origin": url})
+        self.assertEqual(status, 200)
+        self.assertFalse(self.live_config()["enabled"])
+
+    def test_web_review_is_scoped_and_independent_of_mail_state(self):
+        blocked = self.ask("Check /Users/private/docs?")
+        quiet = self.ask("Did you see it?", expects=False)
+        self.ask("Received", kind="note", expects=False)
+        with patch.object(live, "_model") as model:
+            self.assertCountEqual(self.drain(), ["review", "quiet", "quiet"])
+            model.assert_not_called()
+        reviews = self.web()["boxes"][0]["reviews"]
+        self.assertCountEqual([r["id"] for r in reviews], [blocked, quiet])
+        item = next(r for r in reviews if r["id"] == blocked)
+        self.assertEqual((item["identity"], item["from"], item["thread_id"]), (ME, PEER, blocked))
+        self.assertNotIn("body", item)
+        options = dict(receiver=ME, id=blocked, version=item["version"])
+        before = self.store.read_message(blocked, agent_id=ME)
+        with patch.object(Exchange, "head", side_effect=AssertionError("No remote call")):
+            for changes in ({"receiver": "helper@alice"}, {"identity": ME},
+                            {"store_id": "internal"}, {"version": "stale"}, {"id": quiet}):
+                with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                    self.web("review-preview", **{**options, **changes})
+            self.assertEqual(self.web("review-preview", **options)["body"].strip(),
+                             "Check /Users/private/docs?")
+            self.assertEqual(self.web("review-done", **options), {"ok": True})
+        self.assertEqual(self.store.read_message(blocked, agent_id=ME), before)
+        self.assertEqual([r["id"] for r in self.web()["boxes"][0]["reviews"]], [quiet])
+        self.assertEqual(self.drain(), [])
+        self.store.send_message(ME, [PEER], "Answer", "Done", reply_to=quiet)
+        self.assertEqual(self.web()["boxes"][0]["reviews"], [])
+
+    def test_web_review_rejects_unverified_replacement(self):
+        mid = self.ask("Check this?", expects=False)
+        self.assertEqual(self.drain(), ["quiet"])
+        item, = self.web()["boxes"][0]["reviews"]
+        _, path = self.store._resolve_message(mid)
+        path.write_text(path.read_text().replace("Check this?", "Changed text"))
+        self.assertEqual(self.web()["boxes"][0]["reviews"], [])
+        for action in ("review-preview", "review-done"):
+            with self.assertRaises(ValidationError):
+                self.web(action, receiver=ME, id=mid, version=item["version"])
+
+    def test_web_internal_triage_preview_and_resolution(self):
+        from agent_mail.desktop import Desktop
+
+        store = MailStore(Path.home() / ".agent_mail")
+        store.init()
+        core = Desktop(store, "codex")
+        core.seed({"router": "hub", "sessions": {"hub": {"project": "inbox"}}})
+        msg = store.send_message("agy", ["codex"], "Question", "Please check?", msg_type="question")
+        self.assertTrue(core.reserve(msg, core.route(msg)))
+        self.assertTrue(core.finish(msg["id"], "delivered"))
+        item, = self.web()["internal_reviews"]
+        self.assertEqual(item["id"], msg["id"])
+        data = dict(store_id="internal", identity="human", receiver="codex",
+                    id=msg["id"], version=item["version"])
+        self.assertEqual(self.web("review-preview", **data)["body"].strip(), "Please check?")
+        self.assertEqual(self.web("review-done", **data), {"ok": True})
+        self.assertEqual(self.web()["internal_reviews"], [])
+        self.assertEqual(core.delivery(msg["id"])["state"], "triaged")
+        self.assertFalse(store.read_message(msg["id"], agent_id="codex")["is_read"])
+
+    def test_web_quiet_answers_after_receipt_are_visible(self):
+        original = self.ask("Which version?", author=ME, to=PEER)
+        self.ask("收到！", kind="note", expects=False, parent=original)
+        later = self.ask("Which product?", kind="note", expects=False, parent=original)
+        answer = self.ask("Version 2", kind="status", expects=False, parent=original)
+        with patch.object(live, "_model") as model:
+            self.assertEqual(self.drain(), ["quiet"] * 3)
+            model.assert_not_called()
+        self.assertCountEqual([r["id"] for r in self.web()["boxes"][0]["reviews"]], [later, answer])
+        self.store.mark_messages(ME, [later], read=True)
+        self.assertEqual([r["id"] for r in self.web()["boxes"][0]["reviews"]], [answer])
 
     def test_roundtrip_and_no_echo(self):
         with patch.object(live, "_model", side_effect=["12 seconds", "24 seconds"]) as model:
@@ -180,9 +345,6 @@ class Live(unittest.TestCase):
         self.assertIn(name, ex.inspect(ex.head()))
         self.assertEqual(mb.sync(self.box, pull_only=True)["unsigned"], 1)
 
-        from types import SimpleNamespace
-        from agent_mail.mailbox_api import request
-        from agent_mail.store import MailStore
         from agent_mail.web import AgentMailWebAPI
 
         internal = MailStore(Path.home() / ".agent_mail")
@@ -190,7 +352,7 @@ class Live(unittest.TestCase):
         server = SimpleNamespace(store=internal, api=AgentMailWebAPI(internal, "human"))
 
         def query(action="list", store_id=self.box["store_id"], **opts):
-            return request(server, dict(store_id=store_id, action=action, **opts), "POST")
+            return mailbox_api.request(server, dict(store_id=store_id, action=action, **opts), "POST")
 
         with patch.object(Exchange, "head", side_effect=AssertionError("No remote fetch")):
             for view in ("inbox", "attention", "sent", "all"):
@@ -331,9 +493,6 @@ class Live(unittest.TestCase):
             model.assert_called_once()
 
     def test_single_scan_and_resolved_counts(self):
-        from types import SimpleNamespace
-
-        from agent_mail import mailbox_api
         server = SimpleNamespace(store=SimpleNamespace(home=(Path.home() / ".agent_mail").resolve()))
         q = self.ask("2+4?")
         before = mailbox_api.request(server, {}, "GET")["boxes"][0]["counts_by_identity"][ME]

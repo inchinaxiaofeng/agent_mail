@@ -124,6 +124,18 @@ class Rooms(unittest.TestCase):
             self.assertEqual(live.consume(self.box, self.event(5), 5), "silent")
             self.assertEqual(model.call_count, 3)
 
+    def test_disabled_live_receiver_stops_room_wake(self):
+        self.sub()
+        config, = fixture.td.live_receivers(fixture.td.VerifiedInbox(self.store))
+        fixture.td.update_live_receiver(self.store, dict(
+            receiver=TARGET, session="live", version=config["version"], enabled=False, peers=config["peers"],
+        ))
+        with patch.object(team_live, "_model") as model:
+            self.assertEqual(live.consume(self.box, self.event(), 1), "silent")
+            with self.assertRaises(ValidationError):
+                self.sub()
+            model.assert_not_called()
+
     def test_web_cannot_enable_wake(self):
         for op in ("ping", "wake", "check", "install"):
             with self.assertRaises(ValidationError):

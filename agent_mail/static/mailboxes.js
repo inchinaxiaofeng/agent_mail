@@ -3,7 +3,7 @@ function createMailboxes(api, onSelect, onMount) {
   const picker = document.createElement("select");
   picker.className = "mb-pick";
   picker.setAttribute("aria-label", "选择邮箱");
-  let boxes = [], epoch = 0;
+  let boxes = [], internalReviews = null, epoch = 0;
   const active = new Map();
   const labels = { internal: "内部", all: "所有邮箱" };
   const mb = {
@@ -30,6 +30,23 @@ function createMailboxes(api, onSelect, onMount) {
       if (!ctx.team || !ctx.identities.includes(identity)) throw Error("请选择已挂载的身份");
       active.set(id, identity);
     },
+    deliveryScopes(persona) {
+      if (mb.id === "internal" && persona !== "human") return [];
+      if (mb.id !== "internal" && mb.id !== "all") {
+        const current = mb.context(mb.id);
+        if (current.me !== current.owner || current.observe) return [];
+      }
+      const scopes = [];
+      if (internalReviews) {
+        scopes.push({ id: "internal", owner: "human", reviews: internalReviews, receivers: [] });
+      }
+      for (const box of boxes) {
+        if (!box.team || box.observe || !box.me.startsWith("human@")) continue;
+        if (!box.live_receivers && !box.reviews) continue;
+        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], receivers: box.live_receivers || [] });
+      }
+      return scopes;
+    },
     async refresh() {
       const ticket = ++epoch;
       const data = await api("/api/mailboxes");
@@ -37,6 +54,7 @@ function createMailboxes(api, onSelect, onMount) {
       const previous = boxes.find(b => b.store_id === mb.id);
       const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
+      internalReviews = data.internal_reviews;
       const current = boxes.find(b => b.store_id === mb.id);
       if (previous && current && (previousMe !== mb.context(mb.id).me || !!current.observe !== !!previous.observe)) {
         onSelect(mb.id, mb.context(mb.id).me);

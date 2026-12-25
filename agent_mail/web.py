@@ -1213,7 +1213,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         raise _HTTPError(403, "预览私有原帖需要单独配置 AMAIL_ROOM_TOKEN。")
                 self._send_json(200, preview(body["url"]))
             elif segments == ["api","mailboxes"] and method in ("GET","POST"):
-                from .mailbox_api import request
+                from .mailbox_api import CONTROL_ACTIONS, request
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
                 host = self.headers.get("Host","")
                 if (self.client_address[0] not in allowed or host.split(":")[0] not in allowed or
@@ -1221,6 +1221,8 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     (method=="POST" and self.headers.get("X-Amail")!="mailboxes")):
                     raise _HTTPError(403, "Local browser only")
                 body = self._read_json_body() if method=="POST" else {}
+                if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:
+                    raise _HTTPError(403, "Local browser only")
                 self._send_json(200,request(self.web_server,body,method))
             elif method in ("GET", "HEAD"):
                 status, payload = self._dispatch_api_get(segments, qs)

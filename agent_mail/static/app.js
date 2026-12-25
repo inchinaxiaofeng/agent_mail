@@ -88,6 +88,10 @@
 
   const mail = createMailboxes(apiRequest, switchMailbox, () => team.mount());
   const team = teamControls(mail, { switchMailbox, openModal, closeModal, openComposeModal, showToast });
+  const delivery = deliveryControls(mail, {
+    apiRequest, openModal, closeModal, closeMobileSidebar, showToast, openReviewThread,
+    persona: () => state.persona, formatExactTime,
+  });
   const externalKinds = new Set(["note", "status", "question", "decision", "handoff"]);
   let listTicket = 0, detailTicket = 0, overviewTicket = 0;
   let replyContext = null, composeContext = null;
@@ -138,6 +142,7 @@
     if (identity) mail.selectIdentity(id, identity);
     mail.id = mail.source = id;
     team.refresh();
+    delivery.refresh();
     if (mail.picker.value !== id) mail.picker.value = id;
     clearTimeout(searchDebounce);
     const all = id === "all", external = !all && id !== "internal";
@@ -1114,6 +1119,7 @@
     if (mail.id !== "internal" || hasOpenModal() || mail.sending.size) return;
     resetDetail();
     state.persona = clean;
+    delivery.refresh();
     state.hasSavedPersona = true;
     savePersona(clean);
     renderPersonaSelect();
@@ -1135,6 +1141,7 @@
     const ticket = ++overviewTicket;
     await mail.refresh().catch(() => {});
     team.refresh();
+    delivery.refresh();
     const agent = mail.id === "internal" ? state.persona : "human";
     const data = await apiRequest(`/api/overview${qs({ agent })}`);
     if (ticket !== overviewTicket) return;
@@ -2497,6 +2504,26 @@
     loadPlans().then(() => openPlanDetail(planId));
   }
 
+  async function openReviewThread(row) {
+    const { store_id: source, identity, thread_id: tid, id } = row;
+    if (mail.sending.size) return;
+    if (source === "internal") {
+      if (mail.id !== source) switchMailbox(source);
+      if (identity !== state.persona) setPersona(identity);
+    } else {
+      switchMailbox(source, identity);
+    }
+    navigate("mail:all");
+    await openThread(tid, id, { source, markRead: false, preview: true });
+    const ctx = replyContext;
+    if (ctx?.me !== identity || ctx.id !== source || ctx.tid !== tid || state.selectedMsgId !== id) return;
+    const original = state.threadMessages.find(m => m.id === id);
+    if (!original) return showToast("原信已变更，请刷新审查列表", "warn");
+    const card = $$("#thread-messages [data-card-msg-id]").find(el => el.dataset.cardMsgId === id);
+    card?.scrollIntoView({ block: "nearest" });
+    if (!original.is_replied && !original.is_archived && !original.is_acked) guideReply(ctx, original);
+  }
+
   function jumpToThread(threadId, msgId) {
     state.section = "mail";
     state.mailView = "all";
@@ -2753,6 +2780,7 @@
   function closeModal(id, sent = false) {
     const el = $(id);
     if (!el) return;
+    if (["modal-live", "modal-reviews"].includes(id) && !delivery.close(id)) return;
     if (id === "modal-team") {
       if (team.busy()) return;
       $("team-fields").replaceChildren();
@@ -3897,6 +3925,7 @@
           state.persona = ov.default_agent;
           renderPersonaSelect();
         }
+        delivery.refresh();
         renderOverview();
         await Promise.all([loadAllPlansCatalog(), loadPeers(), loadMessages()]);
       } else {

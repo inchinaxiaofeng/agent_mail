@@ -21,7 +21,7 @@ from . import mailbox_events, mailboxes as mb
 from .frontmatter import parse_frontmatter
 from .models import Message
 from .store import ExternalStore, ValidationError
-from .sync import _file_lock, fcntl
+from .sync import _file_lock, _sync_lock, fcntl
 from .team import address, directory, includes, DIRECTORY
 from .team_signing import PUBLIC, SIGNATURE
 
@@ -120,6 +120,102 @@ def _workspace(box, identity):
     return mailbox_events.project(box) / identity
 
 
+def active_addresses(snapshot):
+    users, _ = directory(snapshot._iter_messages())
+    return {
+        agent["name"] + "@" + user
+        for user, profile in users.items()
+        for agent in profile["agents"] if agent["enabled"]
+    }
+
+
+def _live_window(snapshot, identity):
+    """Never activate mail already present, including mail in the same millisecond."""
+    from datetime import datetime
+
+    since = time.time()
+    cutoff = int(since * 1000) / 1000
+    initial = [
+        m.id for m, _ in snapshot.messages.values()
+        if m.to == [identity]
+        and datetime.fromisoformat(m.created_at.replace("Z", "+00:00")).timestamp() >= cutoff
+    ]
+    return dict(since=since, initial_ids=initial)
+
+
+def _live_receiver(row, cfg, active):
+    identity = row["identity"]
+    available = sorted(active - {identity})
+    # Include the verified directory in the edit token, especially for wildcard grants.
+    version = hashlib.sha256(json.dumps(
+        [row["store"], identity, row["session"], row["expires"], cfg, available],
+        sort_keys=True,
+    ).encode()).hexdigest()
+    return dict(
+        identity=identity, session=row["session"], adapter=cfg["adapter"],
+        model=cfg["live_model"], enabled=cfg.get("live_enabled", True) is True,
+        expired=bool(row["expires"] and row["expires"] <= time.time()),
+        peers=cfg.get("live_peer", ["*"]), available=available, version=version,
+    )
+
+
+def live_receivers(snapshot):
+    box = snapshot.mailbox
+    if box.get("observe") or not (mb.config().parent / "receivers.sqlite3").is_file():
+        return []
+    with _database() as db:
+        rows = db.execute(
+            "SELECT * FROM receivers WHERE store=? ORDER BY identity,session", (box["store_id"],)
+        ).fetchall()
+    receivers = [(row, json.loads(row["config"])) for row in rows
+                 if row["identity"] in mb.senders(box)]
+    live = [(row, cfg) for row, cfg in receivers if cfg["adapter"] in LIVE_ADAPTERS]
+    if not live:
+        return []
+    active = active_addresses(snapshot)
+    return [_live_receiver(row, cfg, active) for row, cfg in live if row["identity"] in snapshot.local]
+
+
+def update_live_receiver(store, body):
+    """Edit only a local grant. Serialize with publication, including a turn already in flight."""
+    box = store.mailbox
+    identity, session = body.get("receiver"), body.get("session")
+    enabled, peers = body.get("enabled"), body.get("peers")
+    mb.require(
+        isinstance(session, str) and SESSION.fullmatch(session)
+        and type(enabled) is bool and isinstance(peers, list) and peers
+        and (peers == ["*"] or all(address(peer) for peer in peers)),
+        "请明确选择自动问答开关和发件人名单",
+    )
+    scope = _scope(box, identity)
+    with _sync_lock(store.home), _database() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT * FROM receivers WHERE store=? AND identity=? AND session=?", (*scope, session)
+        ).fetchone()
+        cfg = json.loads(row["config"]) if row else {}
+        mb.require(cfg.get("adapter") in LIVE_ADAPTERS, "未找到本机自动问答接收器")
+        snapshot = VerifiedInbox(store)
+        active = active_addresses(snapshot)
+        current = _live_receiver(row, cfg, active)
+        mb.require(current["version"] == body.get("version"), "设置已变更，请刷新后再操作")
+        mb.require(not current["expired"] and identity in snapshot.local and identity in active,
+                   "接收器已过期或身份已停用")
+        peers = sorted(set(peers))
+        if enabled or peers != current["peers"]:
+            mb.require(peers == ["*"] or set(peers) <= set(current["available"]),
+                       "仅允许本仓通讯录中有效的单人地址")
+        if enabled == current["enabled"] and peers == current["peers"]:
+            return current
+        # A changed grant can never authorize an old question or a previous model result.
+        cfg.update(live_enabled=enabled, live_peer=peers, **_live_window(snapshot, identity))
+        db.execute(
+            "UPDATE receivers SET config=? WHERE store=? AND identity=? AND session=?",
+            (json.dumps(cfg), *scope, session),
+        )
+        return _live_receiver(row, cfg, active)
+
+
 def register(
     box,
     identity,
@@ -162,9 +258,7 @@ def register(
             mb.require(SESSION.fullmatch(tool), "Provide the local MCP tool name")
     if adapter in LIVE_ADAPTERS:
         snapshot = VerifiedInbox(mb.open_box(box))
-        users, _ = directory(snapshot._iter_messages())
-        active = {a["name"] + "@" + user for user, profile in users.items()
-                  for a in profile["agents"] if a["enabled"]}
+        active = active_addresses(snapshot)
         peers = list(live_peer) if live_peer else ["*"]
         mb.require(
             identity.startswith(LIVE_ADAPTERS[adapter]) and identity in active and not new
@@ -197,18 +291,10 @@ def register(
         project=project,
     )
     if adapter in LIVE_ADAPTERS:
-        # Mail timestamps have millisecond precision. Remember only existing same-tick
-        # or future-dated mail, so activation never consumes the existing backlog.
-        from datetime import datetime
-        since = time.time()
-        cutoff = int(since * 1000) / 1000
-        initial = [m.id for m, _ in snapshot.messages.values() if m.to == [identity]
-                   and datetime.fromisoformat(m.created_at.replace("Z", "+00:00")).timestamp() >= cutoff]
         cfg.update(
             live_peer=["*"] if "*" in peers else sorted(set(peers)),
             live_model=live_model,
-            since=since,
-            initial_ids=initial,
+            **_live_window(snapshot, identity),
         )
     root = _workspace(box, identity)
     mb.require(root.resolve() == root, "Unsafe receiver workspace")

@@ -48,6 +48,7 @@ def receiver(db, box, target, session, peer):
     peers = cfg.get("live_peer") or []
     mb.require(
         cfg["adapter"] == "codex-live"
+        and cfg.get("live_enabled", True) is True
         and (peer in peers or "*" in peers)
         and not any(cfg.get(k) for k in ("thread", "repo", "message", "new"))
         and team.address(peer)
