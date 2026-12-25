@@ -12,6 +12,14 @@ const path = require("node:path");
       const errors=[], requests=[];
       page.on("pageerror", e=>errors.push(e.message));
       page.on("request", r=>{if(r.url().endsWith("/api/room")) requests.push(r.postDataJSON())});
+      let mode="off";
+      await page.route("**/api/room/subscription",async route=>{
+        const {url,op}=route.request().postDataJSON();
+        if(op==="subscribe") mode="silent";
+        if(op==="unsubscribe") mode="off";
+        await route.fulfill({json:{mode:url.includes("other/")?"unavailable":mode,
+          signals:[{sender:"human@alice",state:"draft",question:"<img onerror=alert(1)>",answer:"600 秒",url:url+"#issuecomment-88"}]}});
+      });
       await page.goto(process.argv[2]);
       const $ = selector=>page.locator(selector);
       if (!await $("#btn-room").isVisible() || width===390) await $("#btn-sidebar-toggle").click();
@@ -21,6 +29,12 @@ const path = require("node:path");
       await $("#room-url").press("Enter");
       await $("#room-feed article").first().waitFor();
       assert.equal(await $("#room-feed img").count(),0);
+      await $("#room-signals").getByRole("button",{name:"静默订阅"}).click();
+      await $("#room-signals").getByRole("button",{name:"退订"}).click();
+      await $("#room-signals").getByText("未订阅").waitFor();
+      assert.equal(await $("#room-signals img").count(),0);
+      await $("#room-signals article button").click();
+      assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),"[回复原文]("+base+"#issuecomment-88)\n\n600 秒");
       await $("#room-body").fill("根草稿");
       if (process.env.ROOM_SCREENSHOTS) await page.screenshot({path:path.join(process.env.ROOM_SCREENSHOTS,"web-"+width+".png")});
       await $("#room-feed article button").first().click();

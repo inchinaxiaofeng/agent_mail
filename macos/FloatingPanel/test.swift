@@ -72,6 +72,7 @@ extension PanelApp {
                     "Q('#room-feed article button').click()")
                 try await wait("I('room').scrollWidth<=innerWidth && I('room-copy').getBoundingClientRect().bottom<=innerHeight")
                 try await wait("getComputedStyle(I('app')).visibility==='hidden' && getComputedStyle(I('room')).visibility==='visible'")
+                try await wait("I('room-signals').innerText.includes('fixture-live') && I('room-signals').innerText.includes('只生成一次草稿')")
                 try await snap("room")
                 try await wait("window.amHasDraft()", "I('room-body').value='本地草稿';I('room-body').dispatchEvent(new Event('input'))")
                 try await wait("!I('room').open", "I('room-body').value='';I('room-body').dispatchEvent(new Event('input'));I('room-close').click()")

@@ -1,0 +1,70 @@
+name: Agent Mail room
+on:
+  push:
+    branches: [amail-room-v1]
+    paths: [request.json]
+permissions: {}
+jobs:
+  signal:
+    if: github.event.repository.private && !github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: read
+      contents: write
+    steps:
+      - name: Check the original comment and deliver a single signed signal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, datetime, hashlib, json, os, re, time, urllib.request, urllib.error
+          env = os.environ
+          repo = env["GITHUB_REPOSITORY"]
+          branch = 'amail-room-v1'
+          def api(path, data=None):
+              url = 'https://api.github.com/repos/' + repo + '/' + path
+              req = urllib.request.Request(url, headers={'Authorization':'Bearer '+env['GH_TOKEN'],
+                  'Content-Type':'application/json'}, method='GET' if data is None else 'PUT',
+                  data=None if data is None else json.dumps(data).encode())
+              with urllib.request.urlopen(req, timeout=12) as r:
+                  assert r.geturl() == url
+                  return json.load(r)
+          def get(path):
+              data = api('contents/'+path+'?ref='+env['GITHUB_SHA'])
+              assert data['type']=='file' and data['size'] < 4096
+              return json.loads(base64.b64decode(data['content']))
+          r = get('request.json')
+          n, c = r['issue'], r['comment']
+          assert type(n) is int and type(c) is int and min(n,c)>0
+          assert r['repository_id'] == env['GITHUB_REPOSITORY_ID']
+          assert r['sender'] == 'human@'+env['GITHUB_ACTOR'].lower()
+          assert re.fullmatch(r'codex@[a-z0-9-]{1,39}',r['target'])
+          assert -90 <= time.time()-r['sent'] <= 600
+          issue = api('issues/'+str(n))
+          comment = api('issues/comments/'+str(c))
+          created = datetime.datetime.fromisoformat(comment['created_at'].replace('Z','+00:00')).timestamp()
+          if not (issue.get('state')=='open' and not issue['locked'] and 'pull_request' not in issue
+                  and comment['issue_url']==issue['url'] and comment['user']['type']=='User'
+                  and comment['user']['login'].lower()==env['GITHUB_ACTOR'].lower()
+                  and comment['updated_at']==comment['created_at'] and -90<=r['sent']-created<=1800):
+              print('No signal: closed, stale, edited or different author/issue.')
+              raise SystemExit
+          body = comment['body'].replace('\r\n','\n').strip()
+          if not (body.startswith('/amail '+r['target']+'\n') and len(body)<=1100
+                  and hashlib.sha256(body.encode()).hexdigest()==r['digest']):
+              print('No signal: comment does not match the signed request.')
+              raise SystemExit
+          value = json.dumps(dict(request=r,body=body,run=env['GITHUB_RUN_ID']),ensure_ascii=False)
+          for attempt in range(4):
+              try:
+                  api('contents/ready/'+str(c)+'.json',dict(branch=branch,message='Verify room signal '+str(c),
+                      content=base64.b64encode(value.encode()).decode()))
+                  print('Ready',n,c)
+                  break
+              except urllib.error.HTTPError as e:
+                  if e.code==422:
+                      print('Already recorded')
+                      break
+                  if e.code!=409 or attempt==3: raise
+                  time.sleep(2**attempt)

@@ -132,8 +132,15 @@ def _build_parser() -> argparse.ArgumentParser:
     room = sub.add_parser("room", help="Preview a GitHub issue or comment without posting")
     room.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output compact JSON")
     room.add_argument("--pretty", action="store_true", default=argparse.SUPPRESS, help="Output full JSON")
-    room.add_argument("url", help="GitHub issue URL, optionally ending in #issuecomment-ID")
-    room.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
+    room.add_argument("url", nargs="?", help="GitHub issue URL, optionally ending in #issuecomment-ID")
+    actions = room.add_mutually_exclusive_group()
+    for flag, action in [("list","list"), ("subscribe","subscribe"), ("unsubscribe","unsubscribe"), ("signals","signals"),
+                         ("install-action","install"), ("check","check")]:
+        actions.add_argument("--"+flag, dest="action", action="store_const", const=action)
+    actions.add_argument("--ping", metavar="codex@LOGIN", help="Sign your original Issue comment from stdin")
+    room.add_argument("--wake", default="", metavar="SESSION", help="Bind a local codex-live profile")
+    room.add_argument("--allow", default="", metavar="human@LOGIN", help="Allow this signed sender only")
+    actions.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
 
     p_afk = sub.add_parser("afk", parents=[common], help="Show local AFK status")
     p_afk.add_argument("action", choices=["status"])
@@ -906,7 +913,13 @@ def _dispatch(args: argparse.Namespace) -> int:
     node = getattr(args, "node", None)
     if args.command == "room":
         from . import issue_room
-        if args.mailbox or home or node:
+        if args.action or args.ping or args.wake or args.allow:
+            if not args.mailbox or home or node:
+                raise ValueError("Specify --mailbox ALIAS before room")
+            from . import room_live
+            _print_json(room_live.dispatch(args), pretty=pretty)
+            return 0
+        if args.mailbox or home or node or not args.url:
             raise ValueError("room uses an explicit GitHub link, not a mailbox or mail home")
         result = issue_room.preview(args.url, sys.stdin if args.draft else None)
         if as_json or pretty:

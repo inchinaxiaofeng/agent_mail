@@ -65,11 +65,97 @@
     reply.hidden = data.locked;
     if (data.locked) status.textContent += " · 讨论已锁定";
   }
+  const signals = element("section","");
+  signals.id = "room-signals";
+  signals.hidden = true;
+  status.after(signals);
+  const list=element("nav","");
+  list.id="room-list";
+  list.setAttribute("aria-label","本机订阅");
+  list.hidden=true;
+  $("room-open").after(list);
+  let listSeq=0;
+  async function subscriptions() {
+    const seq=++listSeq;
+    try {
+      const res=await fetch("/api/room/subscription",{
+        method:"POST", headers:{"Content-Type":"application/json","X-Amail":"room"},
+        body:JSON.stringify({url:"",op:"list"})
+      });
+      const data=await res.json();
+      if (seq!==listSeq || !res.ok || !Array.isArray(data.rooms)) return;
+      list.replaceChildren(element("small","本机订阅"));
+      for (const r of data.rooms) {
+        const label=r.alias+" #"+r.issue+(r.mode==="wake"?" · 唤醒":" · 静默");
+        list.append(button(label,()=>load(r.url)));
+      }
+      list.hidden=!data.rooms.length;
+    } catch { if(seq===listSeq) list.hidden=true; }
+  }
+  let localURL = "", localSeq = 0;
+  async function subscription(url, op="signals") {
+    const seq = ++localSeq;
+    const endpoint = url.split("#")[0];
+    if (op==="signals") {
+      signals.hidden = true;
+      localURL = "";
+    }
+    try {
+      const res = await fetch("/api/room/subscription", {
+        method:"POST", headers:{"Content-Type":"application/json","X-Amail":"room"},
+        body:JSON.stringify({url:endpoint,op})
+      });
+      const data = await res.json();
+      if (seq !== localSeq || input.value.split("#")[0] !== endpoint) return;
+      if (!res.ok) throw Error(data.error || "订阅操作失败");
+      if (!["off","silent","wake"].includes(data.mode)) return;
+      localURL = endpoint;
+      if (op!=="signals") subscriptions();
+      const enabled = data.mode!=="off", bar=element("div","");
+      const mode = data.mode==="wake" ? "定向唤醒 · "+data.session :
+                   enabled ? "静默订阅" : "未订阅";
+      const toggle = button(enabled?"退订":"静默订阅", () => {
+        toggle.disabled = true;
+        subscription(endpoint,enabled?"unsubscribe":"subscribe");
+      });
+      bar.append(element("strong",mode), original(endpoint), toggle);
+      signals.replaceChildren(bar);
+      signals.append(element("small", data.mode==="wake" ? "仅接收 "+data.peer+" 的签名点名，草稿仅本机可见。" :
+        "仅接收签名点名，普通评论不唤醒。开启推理需本机 CLI 授权。"));
+      for (const item of data.signals || []) {
+        const row=element("article","");
+        const state={draft:"本地草稿",review:"需核对",silent:"静默",limited:"已限频",reserved:"已登记",quiet:"无须回答"};
+        const head=element("div","");
+        head.append(element("strong",item.sender+" · "+(state[item.state]||"待查")),original(item.url));
+        row.append(head,element("p",item.question));
+        if(item.answer) {
+          const copyDraft=button("复制带引用的草稿",async()=>{
+            try {
+              await navigator.clipboard.writeText("[回复原文]("+item.url+")\n\n"+item.answer);
+              copyDraft.textContent="已复制，尚未发布";
+            } catch {copyDraft.textContent="请手动复制";}
+          });
+          row.append(element("p",item.answer),copyDraft);
+        }
+        signals.append(row);
+      }
+      signals.hidden=false;
+      if (status.dataset.failed===url) status.textContent="以下为本机记录，完整讨论请点 GitHub。";
+    } catch (err) {
+      if (seq===localSeq && op!=="signals") {
+        signals.hidden=false;
+        signals.replaceChildren(element("small",err.message+"，请重新查看。"));
+      }
+    }
+  }
+  input.addEventListener("input",()=>{++localSeq; signals.hidden=true; localURL="";});
   async function load(url) {
     if (!url) return;
     request?.abort();
     const active = request = new AbortController();
     input.value = url;
+    status.dataset.failed="";
+    subscription(url);
     feed.hidden = reply.hidden = true;
     status.textContent = "正在读取 GitHub…";
     try {
@@ -83,6 +169,11 @@
       display(data, url.includes("#issuecomment-"));
     } catch (err) {
       if (request !== active) return;
+      status.dataset.failed=url;
+      if (localURL && localURL===url.split("#")[0]) {
+        status.textContent="以下为本机记录，完整讨论请点 GitHub。";
+        return;
+      }
       status.textContent = err instanceof TypeError || err instanceof SyntaxError ?
         "无法连接 amail，请检查本机服务。" : err.message;
     } finally {
@@ -109,6 +200,8 @@
   $("room-open").onsubmit = e => { e.preventDefault(); load(input.value.trim()); };
   $("btn-room").onclick = () => {
     if (!room.open) bridge ? room.show() : room.showModal();
+    subscriptions();
+    if (localURL) subscription(input.value);
     input.focus();
     input.select();
   };
