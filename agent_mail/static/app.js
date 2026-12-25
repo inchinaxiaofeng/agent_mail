@@ -3790,6 +3790,7 @@
 
     // Global Keyboard Shortcuts
     document.addEventListener("keydown", (e) => {
+      if ($("room")?.open) return;
       if (e.key === "Escape") {
         if (hasOpenModal()) {
           $$(".modal-overlay:not([hidden])").forEach(m => closeModal(m.id));

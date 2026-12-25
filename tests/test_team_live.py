@@ -1,5 +1,6 @@
 """No real account or model. Exchange still signs, pushes, fetches and verifies."""
 
+import io
 import json
 import os
 import subprocess
@@ -384,7 +385,7 @@ class PrivacyBackoff(unittest.TestCase):
                 403,
                 "limited",
                 {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1100"},
-                None,
+                io.BytesIO(),
             )
             with (
                 patch("time.time", return_value=1000),

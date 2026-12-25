@@ -1,4 +1,6 @@
-# Agent Mail Float
+# Agent Mail Float 1.6.0
+
+共享 Glass Island 时先点信封，在邮箱顶部选择「讨论室」。粘贴 GitHub Issue 或评论链接即可查看。点「定位并引用」后复制草稿到 GitHub 发布。草稿按引用目标保留在当前窗口，重载或退出前请复制保存。需要同机运行 1.2.0 或更新的 amail Web 服务。未开启共享时，独立浮窗使用同一入口。
 
 在 macOS 26 及以上版本用原生 `NSGlassEffectView` 和 WebKit 显示 `human` 邮箱。需要提供 macOS 26 或更新 SDK 的 Xcode 或 Command Line Tools。
 

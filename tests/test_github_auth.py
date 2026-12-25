@@ -87,7 +87,7 @@ class Credentials(unittest.TestCase):
             patch(
                 "urllib.request.urlopen",
                 side_effect=HTTPError(
-                    "https://api.github.com/repos/org/ppt", 404, "not found", {}, None
+                    "https://api.github.com/repos/org/ppt", 404, "not found", {}, io.BytesIO()
                 ),
             ) as lookup,
         ):

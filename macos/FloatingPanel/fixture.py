@@ -21,6 +21,20 @@ for sender, typ, title, text in [
     ('agy','question','本周协作计划确认','建议把第一轮评审安排在周三。\n\n- 核对里程碑\n- 确认参与人\n\n**请确认时间是否合适。**')]:
     store.send_message(sender,'human',title,text,msg_type=typ,expects_reply=typ=='question')
 store.send_message('agy','codex','PRIVATE_FIXTURE','unrelated')
+from agent_mail import issue_room
+def sample(path):
+    base = "https://github.com/example/project/issues/42"
+    row = dict(id=88, html_url=base+"#issuecomment-88", user={"login":"researcher"},
+               body="并发请求已合并，离线恢复后只投递一次。附测试结果。")
+    if path == "example/project/issues/42":
+        return dict(number=42, html_url=base, state="open", title="检查离线恢复后的投递",
+                    comments=1, locked=False, body="请复核两台设备同时收到回信时的表现。")
+    if path == "example/project/issues/comments/88":
+        return row
+    if path.startswith("example/project/issues/42/comments?"):
+        return [row]
+    raise ValueError("Unexpected test URL")
+issue_room._get = sample
 server=create_server(home=store.home, host='127.0.0.1', port=0, default_agent='codex',quiet=True)
 (temp/'url').write_text('http://127.0.0.1:%s/' % server.server_port)
 server.serve_forever()

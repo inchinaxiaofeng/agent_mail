@@ -113,7 +113,7 @@ def preview(url, draft=None):
                 "markdown": f"[回复原文]({parent})\n\n{body.strip()}"}
     out = {"mode": "read-only", "url": base, "state": issue["state"],
            "title": _text(issue.get("title"), 180), "topic": _text(issue.get("body"), 480),
-           "total": count}
+           "total": count, "locked": issue.get("locked") is not False}
     if focus:
         out["comments"] = [comment]
     else:

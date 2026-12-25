@@ -16,6 +16,7 @@
   </script>
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/mailboxes.css">
+  <link rel="stylesheet" href="/static/room.css">
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -141,6 +142,10 @@
           <div class="nav-section">
             <div class="nav-section-title">协作</div>
             <nav class="nav-list">
+              <button class="nav-item" id="btn-room" type="button" aria-haspopup="dialog" title="GitHub 讨论室">
+                <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 4h16v12H9l-5 4zM8 8h8m-8 4h5"/></svg></span>
+                <span class="nav-label">讨论室</span>
+              </button>
               <button class="nav-item" data-nav="plans" type="button">
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></svg>
@@ -783,6 +788,25 @@
   <script src="/static/vendor/mermaid.min.js" defer></script>
   <script src="/static/mailboxes.js" defer></script>
   <script src="/static/team.js" defer></script>
+  <dialog id="room" aria-labelledby="room-title">
+    <header><h2 id="room-title">GitHub 讨论室</h2><span>只读</span>
+      <button type="button" id="room-close" aria-label="关闭讨论室">×</button>
+    </header>
+    <form id="room-open">
+      <input type="url" id="room-url" required maxlength="512" autocomplete="off" spellcheck="false"
+             placeholder="粘贴 GitHub Issue 或评论链接" aria-label="GitHub Issue 或评论链接">
+      <button type="submit">查看</button>
+    </form>
+    <p role="status" id="room-status">打开一个议题查看最近 5 条评论，或用评论链接直接定位原文。</p>
+    <section id="room-feed" tabindex="0" aria-label="讨论内容" hidden></section>
+    <footer id="room-reply" hidden>
+      <div><strong id="room-target"></strong><button type="button" id="room-back" hidden>返回议题</button></div>
+      <textarea id="room-body" maxlength="16000" rows="3" placeholder="写回复草稿，仅保留在当前窗口" aria-label="本地回复草稿"></textarea>
+      <div><small id="room-copy-note" role="status">复制后到 GitHub 粘贴并发布</small>
+        <button type="button" id="room-copy">复制带引用的草稿</button></div>
+    </footer>
+  </dialog>
   <script src="/static/app.js" defer></script>
+  <script src="/static/room.js" defer></script>
 </body>
 </html>

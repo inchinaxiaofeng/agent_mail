@@ -112,3 +112,60 @@ class IssueRoom(unittest.TestCase):
             request=opener.return_value.open.call_args.args[0]
             self.assertEqual(request.get_method(),"GET")
             self.assertFalse(request.has_header("Authorization"))
+
+
+class RoomWeb(unittest.TestCase):
+    def setUp(self):
+        import threading
+        import tempfile
+        from agent_mail.web import create_server
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        server = create_server(home=home.name, port=0, quiet=True, default_agent="human")
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def test_local_preview_only(self):
+        def request(body, origin=self.base, marker="room"):
+            return urllib.request.urlopen(urllib.request.Request(
+                self.base + "/api/room", data=json.dumps(body).encode(),
+                headers={"Origin":origin, "X-Amail":marker, "Content-Type":"application/json"}
+            ), timeout=4)
+
+        with patch.object(room, "_get", return_value=issue()) as remote:
+            for payload, origin, marker, code in [
+                ({"url":URL},"https://example.org","room",403),
+                ({"url":URL},self.base,"mailboxes",403),
+                ({"url":URL,"body":"draft"},self.base,"room",400),
+                ({"url":"https://example.org"},self.base,"room",400),
+            ]:
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    request(payload,origin,marker)
+                self.assertEqual(caught.exception.code,code)
+                caught.exception.close()
+            remote.assert_not_called()
+            with request({"url":URL}) as reply:
+                self.assertEqual(reply.headers["Cache-Control"],"no-store")
+                self.assertEqual(json.load(reply)["mode"],"read-only")
+
+    @unittest.skipUnless(os.getenv("AMAIL_BROWSER_TEST"), "optional Playwright")
+    def test_browser(self):
+        import subprocess
+        from pathlib import Path
+
+        def read(path):
+            if path=="team/project/issues/42":
+                return issue(2)
+            if path=="team/project/issues/comments/88":
+                return comment(88, "直接回复原问题，附复核结果。")
+            if path.startswith("team/project/issues/42/comments?"):
+                return [comment(88, "直接回复原问题，附复核结果。"),
+                        comment(89,"<img onerror=alert(1)> 另一条评论")]
+            raise ValidationError("请检查链接和访问权限。")
+
+        with patch.object(room,"_get",side_effect=read):
+            subprocess.run(["node",str(Path(__file__).with_name("room_browser.cjs")),self.base],
+                           env=dict(os.environ, HOME=os.environ["AMAIL_BROWSER_TEST"]),
+                           check=True,timeout=55)
