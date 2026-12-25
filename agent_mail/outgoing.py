@@ -29,15 +29,35 @@ def verify_target(home, dest):
             raise ValueError("unexpected destination")
 
 
+def _published(home):
+    tree = git(home, "ls-tree", "-r", REF, "--", "messages")
+    return {row.split("\t", 1)[1]: row.split()[2] for row in tree.splitlines()}
+
+
+def _hashes(home, paths):
+    # Bound the argument list when checking a large mailbox after a restart.
+    hashes = []
+    for start in range(0, len(paths), 256):
+        batch = paths[start:start + 256]
+        hashes.extend(git(home, "hash-object", "--", *batch).splitlines())
+    if len(hashes) != len(paths):
+        raise SyncError("incomplete message hash list")
+    return hashes
+
+
 def pending(store):
     # The existing watcher may already have committed the mail in pull-only mode.
     # Comparing against HEAD or looking only at untracked files would miss it.
-    published = set(git(store.home, "ls-tree", "-r", "--name-only", REF, "--", "messages").splitlines())
+    published = _published(store.home)
+    matches = []
     result = set()
     for path in store.messages_dir.glob("*.md"):
         match = NAME.fullmatch(path.name)
         rel = "messages/" + path.name
-        if not match or rel in published or path.is_symlink() or not path.is_file():
+        if not match or path.is_symlink() or not path.is_file():
+            continue
+        if rel in published:
+            matches.append(rel)
             continue
         message = store._load_message_file(path)
         # MailStore writes review.request as review-request. Accept older dotted names too.
@@ -45,6 +65,11 @@ def pending(store):
         if ((message.id, message.from_agent, message.node) == (mid, sender, store.node)
                 and kind in (sanitize_token(message.type), message.type)):
             result.add(rel)
+    # A push may have succeeded before the connection failed. A matching ID
+    # only proves delivery if the original contents also match.
+    for rel, sha in zip(matches, _hashes(store.home, matches)):
+        if sha != published[rel]:
+            raise SyncError(f"remote message differs: {Path(rel).name[:26]}")
     return result
 
 
@@ -69,11 +94,10 @@ def sync_once(home: Path, dest: str) -> int:
         if any(p and (not PROTOCOL.fullmatch(p) or (home / p).is_symlink()) for p in changed):
             raise ValueError("unexpected files in outgoing changes")
         paths = sorted(batch)
-        expected = git(home, "hash-object", "--", *paths).splitlines()
+        expected = _hashes(home, paths)
         result = _sync_store_locked(home, "origin", "main", None, False, store.node)
         # A missing or changed file must not be mistaken for a confirmed push.
-        tree = git(home, "ls-tree", "-r", REF, "--", "messages")
-        blobs = {row.split("\t", 1)[1]: row.split()[2] for row in tree.splitlines()}
+        blobs = _published(home)
         if not result["pushed"] or expected != [blobs.get(p) for p in paths]:
             raise SyncError("push not confirmed")
         return len(batch)

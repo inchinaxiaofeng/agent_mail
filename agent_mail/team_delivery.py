@@ -21,6 +21,7 @@ from . import mailbox_events, mailboxes as mb
 from .frontmatter import parse_frontmatter
 from .models import Message
 from .store import ExternalStore, ValidationError
+from .sync import _file_lock, fcntl
 from .team import address, directory, includes, DIRECTORY
 from .team_signing import PUBLIC, SIGNATURE
 
@@ -246,7 +247,8 @@ def _choose(db, scope, msg):
         return None, None, "thread-busy"
     owner = db.execute(
         "SELECT session FROM deliveries WHERE store=? AND identity=? AND thread=? "
-        "AND state IN ('queued','completed','offered','replied','pending-sync') ORDER BY updated DESC LIMIT 1",
+        "AND state IN ('queued','completed','offered','replied','pending-sync','review') "
+        "ORDER BY updated DESC LIMIT 1",
         (*scope, msg["thread_id"]),
     ).fetchone()
     # An explicit or previously bound destination is sticky even if offline.
@@ -416,10 +418,13 @@ class VerifiedInbox(ExternalStore):
         self.mailbox = store.mailbox
         self.files = {}
         self.messages = {}
+        self.generation = None
         self.local = set(mb.senders(self.mailbox))
         anchor = self.tmp_dir / "verified.json"
         if not anchor.is_file() or anchor.is_symlink():
             return
+        stamp = anchor.stat()
+        self.generation = (stamp.st_ino, stamp.st_mtime_ns)
         verified = json.loads(anchor.read_text())
         # Older anchors have no store stamp. Never accept a different store's snapshot.
         mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
@@ -485,9 +490,18 @@ def drain(box, store, identities):
     if box.get("observe"):
         return []
     scopes = {identity: _scope(box, identity) for identity in identities}
+    # A process may stop after contacting the adapter but before saving the
+    # result. Only the holder of this separate lock can recover reservations.
+    # Git sync can proceed while the adapter is running.
+    with _file_lock(store.tmp_dir / "delivery.lock"):
+        return _drain_locked(box, store, scopes)
+
+
+def _drain_locked(box, store, scopes):
     snapshot = VerifiedInbox(store)
     if not snapshot.messages:
         return []
+    latest = snapshot
     results = []
     with _database() as db:
         for identity, scope in scopes.items():
@@ -496,6 +510,12 @@ def drain(box, store, identities):
             pending = snapshot.list_inbox(identity, unread_only=True, unacked_only=True, limit=0)
             pending_ids = {msg["id"] for msg in pending if not msg.get("is_replied")}
             with db:
+                if fcntl is not None:
+                    db.execute(
+                        "UPDATE deliveries SET state='review',reason='adapter-interrupted',updated=? "
+                        "WHERE store=? AND identity=? AND state='reserved'",
+                        (time.time(), *scope),
+                    )
                 for row in db.execute(
                     "SELECT message_id FROM deliveries WHERE store=? AND identity=? AND state='pending-sync'",
                     scope,
@@ -546,12 +566,27 @@ def drain(box, store, identities):
                     try:
                         _scope(box, identity)
                         current = store.read_message(mid, agent_id=identity)
+                        # Another import or a registration change can happen while
+                        # this scan waits for an earlier adapter. Check the latest
+                        # authorization and exact bytes before every handoff.
+                        stamp = (store.tmp_dir / "verified.json").stat()
+                        if latest.generation != (stamp.st_ino, stamp.st_mtime_ns):
+                            latest = VerifiedInbox(store)
+                        receiver = db.execute(
+                            "SELECT config,expires FROM receivers WHERE store=? AND identity=? AND session=?",
+                            (*scope, sid),
+                        ).fetchone()
                         if any(
                             current.get(k) for k in ("is_acked", "is_archived", "is_read", "is_replied")
                         ):
                             state = "handled"
-                        elif not snapshot.unchanged(mid) or current["to"] != [identity]:
+                        elif (identity not in latest.local or mid not in latest.messages
+                              or not snapshot.unchanged(mid)
+                              or current["to"] != [identity]):
                             state, reason = "review", "message-changed"
+                        elif (not receiver or json.loads(receiver["config"]) != cfg
+                              or (receiver["expires"] and receiver["expires"] <= time.time())):
+                            state, reason = "waiting", "receiver-changed"
                         else:
                             state = _dispatch(box, cfg, event)
                             if state == "waiting":

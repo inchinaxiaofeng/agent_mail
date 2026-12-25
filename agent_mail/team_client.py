@@ -239,7 +239,7 @@ def register(box, name, adapter, capabilities, enabled=True, mount_local=True):
     return team.announce(box)
 
 
-def refresh(alias):
+def _refresh_remote(alias):
     """No polling of models. Reconcile queued files even when remote tip is unchanged."""
     box = mb.get(alias)
     mb.require(mb.team(box), "Team workspace required")
@@ -259,7 +259,7 @@ def refresh(alias):
         "published": 0,
         "pending": 0,
     }
-    if verified and not pending:
+    if verified and not pending and not (store.tmp_dir / "send-intent.json").exists():
         refs = transport.git("ls-remote", transport.url, "refs/heads/main").split()
         mb.require(refs, "Missing main branch")
         if refs[0] != verified["head"]:
@@ -270,15 +270,24 @@ def refresh(alias):
         users, _ = team.directory(store._iter_messages())
         if box["me"].split("@")[1] not in users:
             out["introduction"] = team.announce(box)["delivery"]
+    out["checked_at"] = int(time.time())
+    store._atomic_write_json(store.tmp_dir / "last-sync.json", out)
+    return out
+
+
+def refresh(alias):
+    """Explicit refresh returns the route summary. The daemon schedules it separately."""
+    out = _refresh_remote(alias)
+    box = mb.get(alias)
     if not box.get("observe"):
+        store = mb.open_box(box)
+        transport = Exchange(box, store)
         out.update(_route_verified(box, store))
         if set(out["route_states"]) & {"replied", "pending-sync"}:
             # A live reply has its own push, after the original fetch.
             out["head"] = json.loads(transport.anchor.read_text())["head"]
             out["pending"] = len(json.loads(transport.queue.read_text()))
             out["published"] += out["route_states"].get("replied", 0)
-    out["checked_at"] = int(time.time())
-    store._atomic_write_json(store.tmp_dir / "last-sync.json", out)
     return out
 
 
@@ -355,7 +364,7 @@ class _SyncBackoff:
         self.failures.pop(alias, None)
 
 
-def _wait_live(selected, live, interval, backoff, local_backoff):
+def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
     # Watch atomic replacements via the parent directory. Subscribe before
     # recomputing deadlines, so a concurrent delivery cannot be missed.
     boxes = [mb.get(a) for a in selected]
@@ -379,7 +388,9 @@ def _wait_live(selected, live, interval, backoff, local_backoff):
         delays = [max(8, interval)]
         for box in boxes:
             if _local_due(box, live):
-                delays.append(local_backoff.remaining(box["alias"]))
+                # The current scan might finish between subscription and wait.
+                # Keep a bounded fallback without rescheduling a running worker.
+                delays.append(2 if box["alias"] in routing else local_backoff.remaining(box["alias"]))
             remaining = backoff.remaining(box["alias"])
             if remaining:
                 delays.append(remaining)
@@ -399,25 +410,31 @@ def run(aliases=(), once=False, interval=180, live=()):
     backoff = _SyncBackoff()
     local_backoff = _SyncBackoff()
 
-    def one(alias):
-        local_only = False
+    def route(alias):
+        try:
+            box = mb.get(alias)
+            result = dict(mailbox=alias, local_only=True, **_route_verified(box, mb.open_box(box)))
+            local_backoff.recovered(alias)
+            if alias in live and result["route_states"].get("replied"):
+                (mb.location(box["store_id"]) / "tmp" / "live-reply").touch()
+            return result
+        except Exception as exc:
+            return {"mailbox": alias, "error": type(exc).__name__, "local_only": True,
+                    "retry_in": local_backoff.failed(alias), "checked_at": int(time.time())}
+
+    def poll(alias):
         try:
             box = mb.get(alias)
             retry = Exchange(box, mb.open_box(box)).retry_at()
             now = time.time()
-            # A due remote refresh includes routing. Do not starve the outbox
-            # if local imports keep arriving. Backoff only suppresses polling.
-            if not backoff.remaining(alias) and retry <= now and (not live or _due(box, live, now)):
-                result = refresh(alias)
-                backoff.recovered(alias)
-            elif not local_backoff.remaining(alias) and _local_due(box, live):
-                local_only = True
-                result = dict(mailbox=alias, local_only=True, **_route_verified(box, mb.open_box(box)))
-            elif not live and retry > now:
-                return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": retry}
-            else:
+            if retry > now:
+                if not live:
+                    return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": retry}
                 return None
-            local_backoff.recovered(alias)
+            if backoff.remaining(alias) or (live and not _due(box, live, now)):
+                return None
+            result = refresh(alias) if once else _refresh_remote(alias)
+            backoff.recovered(alias)
             if alias in live and result.get("route_states", {}).get("replied"):
                 (mb.location(box["store_id"]) / "tmp" / "live-reply").touch()
             return result
@@ -429,34 +446,52 @@ def run(aliases=(), once=False, interval=180, live=()):
             return {
                 "mailbox": alias,
                 "error": type(exc).__name__,
-                "retry_in": (local_backoff if local_only else backoff).failed(alias),
+                "retry_in": backoff.failed(alias),
                 "checked_at": int(time.time()),
             }
 
-    while True:
-        selected = [
-            a
-            for a, b in mb.entries().items()
-            if b["enabled"]
-            and mb.team(b)
-            and b.get("autosync")
-            and (not aliases or a in aliases)
-        ]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(one, selected))
-        results = [r for r in results if r is not None]
-        if live:
-            # Keep the complete last check in last-sync.json, log only changes.
-            results = [r for r in results if r.get("error") or r.get("received") or r.get("published")
-                       or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
-        if results or not live:
-            print(json.dumps(results), flush=True)
-        if once:
-            return int(any("error" in r for r in results))
-        if live:
-            _wait_live(selected, live, interval, backoff, local_backoff)
-        else:
-            time.sleep(max(8, interval))
+    # One scan per mailbox. Further imports are coalesced by the generation
+    # stamp, so a blocked adapter cannot accumulate work or delay the next fetch.
+    routing = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+        while True:
+            selected = {
+                a: b for a, b in mb.entries().items()
+                if b["enabled"] and mb.team(b) and b.get("autosync") and (not aliases or a in aliases)
+            }
+            results = []
+            for alias, future in list(routing.items()):
+                if future.done():
+                    results.append(routing.pop(alias).result())
+            for alias, remote in zip(selected, network.map(poll, selected)):
+                if remote:
+                    results.append(remote)
+                box = selected[alias]
+                if alias in routing or box.get("observe") or local_backoff.remaining(alias):
+                    continue
+                # Check local work even on the first failing poll. A valid import
+                # must not wait for a second tick or for remote backoff to expire.
+                if remote and "error" not in remote:
+                    if once:
+                        continue  # refresh() already routed synchronously.
+                elif not _local_due(box, live):
+                    continue
+                if once:
+                    results.append(route(alias))
+                else:
+                    routing[alias] = workers.submit(route, alias)
+            if live:
+                results = [r for r in results if r.get("error") or r.get("received") or r.get("published")
+                           or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
+            if results or not live:
+                print(json.dumps(results), flush=True)
+            if once:
+                return int(any("error" in r for r in results))
+            if live:
+                _wait_live(selected, live, interval, backoff, local_backoff, routing)
+            else:
+                time.sleep(max(8, interval))
 
 
 def cli(sub, common):

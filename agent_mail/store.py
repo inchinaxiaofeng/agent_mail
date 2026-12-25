@@ -854,6 +854,31 @@ class MailStore:
                     f'or pass `--force --reason "..."` to bypass.'
                 )
 
+        from .sync import _file_lock
+
+        # Serialize the entire read/merge/write, including ACKs inside a send
+        # that already holds the mailbox's sync lock.
+        with _file_lock(self.tmp_dir / "cursor.lock"):
+            state = self._merge_cursor(clean_agent, resolved_ids, read, ack, archive)
+        result: Dict[str, Any] = {
+            "agent_id": clean_agent,
+            "node": self.node,
+            "updated_ids": resolved_ids,
+            "read": bool(read or ack),
+            "ack": bool(ack),
+            "archive": bool(archive),
+            "updated_at": state.updated_at,
+        }
+        if force:
+            result["forced"] = True
+            clean_reason = (reason or "").strip()
+            if clean_reason:
+                result["reason"] = clean_reason
+        return result
+
+    def _merge_cursor(
+        self, clean_agent: str, resolved_ids: List[str], read: bool, ack: bool, archive: bool
+    ) -> CursorState:
         cursor_file = self._cursor_path(clean_agent)
         if cursor_file.exists():
             state = CursorState.from_dict(self._read_json(cursor_file))
@@ -880,21 +905,7 @@ class MailStore:
         state.updated_at = utc_now_iso()
 
         self._atomic_write_json(cursor_file, state.to_dict())
-        result: Dict[str, Any] = {
-            "agent_id": clean_agent,
-            "node": self.node,
-            "updated_ids": resolved_ids,
-            "read": bool(read or ack),
-            "ack": bool(ack),
-            "archive": bool(archive),
-            "updated_at": state.updated_at,
-        }
-        if force:
-            result["forced"] = True
-            clean_reason = (reason or "").strip()
-            if clean_reason:
-                result["reason"] = clean_reason
-        return result
+        return state
 
     # ------------------------------------------------------------------
     # Messages
@@ -1100,20 +1111,21 @@ class MailStore:
         safe_type = sanitize_token(msg_type)
         filename = f"{msg.id}_{safe_from}_{safe_type}.md"
         target = self.messages_dir / filename
-        self._atomic_write_text(
-            target,
-            dump_frontmatter(msg.to_frontmatter(), msg.body),
-        )
+        self._write_message(target, dump_frontmatter(msg.to_frontmatter(), msg.body))
         result = msg.to_dict(include_body=True)
         if ack_reply_to and resolved_reply_to:
-            self.mark_messages(
-                clean_from,
-                [resolved_reply_to],
-                read=True,
-                ack=True,
-            )
-            result["acked_reply_to"] = resolved_reply_to
+            try:
+                self.mark_messages(clean_from, [resolved_reply_to], read=True, ack=True)
+            except (AgentMailError, OSError, ValueError) as exc:
+                # The immutable reply already exists. Retrying the entire send would duplicate it.
+                result["ack_error"] = type(exc).__name__
+                result["next"] = "Reply saved. Retry only the parent ACK."
+            else:
+                result["acked_reply_to"] = resolved_reply_to
         return result
+
+    def _write_message(self, target: Path, content: str) -> None:
+        self._atomic_write_text(target, content)
 
     def list_inbox(
         self,
@@ -1573,8 +1585,21 @@ class ExternalStore(MailStore):
         with _sync_lock(self.home):
             return self._send_locked(*args, **kwargs)
 
+    def _write_message(self, target: Path, content: str) -> None:
+        from .exchange import digest
+
+        # Record the exact signed bytes before exposing the file. Only the writer
+        # holding sync.lock can replace this single outstanding intent.
+        self._atomic_write_json(self.tmp_dir / "send-intent.json", {
+            "store_id": self.mailbox["store_id"],
+            "name": target.name,
+            "digest": digest(content.encode()),
+        })
+        super()._write_message(target, content)
+
     def _send_locked(self, *args, **kwargs):
         """Caller holds the external store sync lock, including any last-minute checks."""
-        from .mailboxes import deliver
+        from .mailboxes import deliver, recover_intent
+        recover_intent(self)
         msg = super().send_message(*args, **kwargs)
-        return deliver(self.mailbox, msg)
+        return deliver(self, msg)
