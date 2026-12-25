@@ -17,6 +17,7 @@ const rows = [
   message('d', 'a', 3, 'agy', 'human', 'Re: RE: 接口评审 · 返回字段', '好，客户端按本地时区显示。', { type: 'decision' }),
   message('e', 'e', 43, 'cc', 'human', '本周发布清单', '补充一项移动端检查。', { is_read: false }),
   message('f', 'f', 90, 'agy', 'cc', '搜索体验', '验证了完整正文检索。', { cc: ['human'] }),
+  message('h', 'h', 120, 'agy', 'human', '强制确认', '仍待回复', { type: 'question', is_acked: true, needs_reply: true }),
 ];
 const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '最新进展已经整理好了。', { store_id: 'team' });
 
@@ -61,13 +62,14 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
     await page.goto('http://agent-mail.test/');
     await nav('all');
     await topic.locator('.msg-reply-count').waitFor();
-    assert.equal(await cards.count(), 4);
+    assert.equal(await cards.count(), 5);
+    assert.equal(await $('#mail-list [data-thread-id="h"] .pill-expects').innerText(), 'needs reply');
     assert.equal(await cards.first().getAttribute('data-msg-id'), 'd');
     assert.equal(await topic.locator('.msg-subject').innerText(), rows[0].subject);
     assert.equal(await topic.locator('.msg-reply-count').innerText(), '3');
     assert.equal(await topic.locator('.msg-card-unread-dot').count(), 1);
     assert.equal(await topic.locator('.pill-expects').count(), 1);
-    assert.equal(await cards.last().locator('.thread-more').innerText(), '+1');
+    assert.equal(await $('#mail-list [data-thread-id="f"] .thread-more').innerText(), '+1');
     await topic.click();
     await $('#thread-messages .thread-msg-card').first().waitFor();
     assert.deepEqual(await $('.thread-msg-card').evaluateAll(els => els.map(el => el.dataset.cardMsgId)), ['a', 'c', 'd']);
@@ -76,12 +78,12 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
     await expectCount('1 thread');
     assert.match(await topic.locator('.msg-preview').innerText(), /本地时区/);
     await $('#btn-clear-filters').click();
-    await expectCount('4 threads');
+    await expectCount('5 threads');
     await $('#filter-unread-btn').click();
     await expectCount('2 threads');
     assert.equal(await topic.locator('.msg-reply-count').innerText(), '3');
     await $('#btn-clear-filters').click();
-    await expectCount('4 threads');
+    await expectCount('5 threads');
     await $('#filter-type').selectOption('tasks');
     await $('#mail-list [data-thread-id="e"]').waitFor({ state: 'detached' });
     assert.equal(await cards.count(), 2);
@@ -95,13 +97,13 @@ const other = message('a', 'a', 10, 'cc@team', 'human@team', '团队交接', '�
     assert.equal(sent.length, 1);
     assert.equal(sent[0].reply_to, 'b');
     assert.equal(sent[0].thread_id, 'b');
-    assert.equal(await cards.count(), 4);
+    assert.equal(await cards.count(), 5);
     assert.equal(await cards.first().getAttribute('data-thread-id'), 'b');
     await nav('inbox');
-    await expectCount('7');
+    await expectCount('8');
     assert.equal(await topic.count(), 3);
     await page.goto('http://agent-mail.test/?combined#all-mail');
-    await expectCount('5 threads');
+    await expectCount('6 threads');
     assert.equal(await $('#mail-list [data-thread-id="a"]').count(), 2);
     await page.setViewportSize({ width: 390, height: 760 });
     await $('#mail-list [data-store-id="team"]').click();

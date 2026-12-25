@@ -1342,7 +1342,7 @@
       if (!group.some(matches)) continue;
       group.sort(chronological);
       const latest = group[group.length - 1];
-      const needsReply = group.some(m => m.needs_reply && !m.is_acked);
+      const needsReply = group.some(m => m.needs_reply);
       rows.push({
         ...latest,
         subject: threadSubject(group),
