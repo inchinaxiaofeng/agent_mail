@@ -8,7 +8,7 @@
 .mb-source, .mb-notice { color: var(--accent-text,var(--accent)); font-weight: 600; overflow-wrap: anywhere }
 .mb-source { background: var(--accent-soft); max-width: 100% }
 .mb-notice { font-size: 12px; line-height: 1.5 }
-.mb-scoped :is(.sidebar-scroll > .nav-section:not(:first-child),#global-claim-conflicts-banner,
+.mb-scoped :is(.sidebar-scroll > .nav-section ~ .nav-section,#global-claim-conflicts-banner,
   #btn-empty-plans,#filter-plan,#git-status-pill,#node-meta,[data-jump-plan]),
 .mb-aggregate #git-bar, .mb-external #filter-type option:disabled,
 #compose-form.mb-external :is(.form-grid-2,details,.chip-field,#compose-afk),
@@ -16,22 +16,30 @@
 #reply-form.mb-external :is(.reply-recipients-row,#reply-priority),
 #reply-form.mb-external .type-preset[hidden],#reply-form[hidden],
 #compose-form:not(.mb-external) #mb-recipient { display:none !important }
+/* Float normally collapses the recipient editor. External replies have a
+   fixed address, so keep their two editable options visible in one row. */
+html:not(.web) #reply-form.mb-external .reply-dock-top { display:flex }
+html:not(.web) #reply-form.mb-external #reply-type { display:inline-block }
+html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { display:none }
 #compose-form.mb-external .form-grid-3 {grid-template-columns:1fr 1fr}
 #mb-sync-note:not(:empty) {padding:4px 14px;font-size:12px;overflow-wrap:anywhere}
 #mb-sync-note:empty {display:none}
 #am-bar:has(.mb-pick) .am-role {display:none}
 #am-bar .mb-pick {font-size:11px;padding:4px 2px;width:102px}
 #am-bar .mb-pick + #am-status {min-width:0}
-@media(max-width:800px) {
-  .topbar-right:has(.mb-pick) {gap:5px}
-  .topbar-right:has(.mb-pick) .persona-label {display:none}
-  .mb-pick {max-width:115px;font-size:12px;padding-inline:4px}
+.web .mb-pick {
+  height: 34px;
+  max-width: 162px;
+  padding: 0 8px;
+  border-color: var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 550;
 }
-
 @media(max-width:700px) {
-  .topbar:has(.mb-pick) :is(.brand-title,.version-pill,.poll-pill,#btn-compose span){display:none}
-  .topbar:has(.mb-pick) {padding-inline:8px;gap:4px}
-  .topbar:has(.mb-pick) .persona-select {max-width:80px}
+  .web .mb-pick { max-width: 96px; font-size: 12px; padding-inline: 4px; }
 }
 
 #am-bar:has(.mb-pick) select.mb-pick {
@@ -47,13 +55,15 @@
 
 /* The same controls occupy one compact row in both the Web and Float lists. */
 .mb-team .persona-control { display:none }
+.web #team-tools { padding: 10px 18px; }
 #team-tools {
   flex:none; display:flex; align-items:center; gap:6px;
   padding:8px 14px; border-bottom:1px solid var(--border-subtle);
 }
+#team-tools label { color:var(--text-secondary); font-size:12px; white-space:nowrap }
 #team-identity {
   flex:1; min-width:0; max-width:none; height:28px; text-overflow:ellipsis;
-  font:600 12px var(--font-mono); color:var(--accent-text); opacity:1;
+  font:600 12px var(--font-sans); color:var(--accent-text); opacity:1;
   background-color:var(--bg-subtle); border:1px solid var(--border);
 }
 #team-tools .btn { height:28px; padding:0 9px }
@@ -98,7 +108,7 @@
   padding:6px 9px; background:var(--warning-soft); border-radius:var(--radius-sm);
   color:var(--text-primary); border-left:3px solid var(--warning);
 }
-.mb-scoped :is(#compose-from-pill,.thread-msg-card .agent-badge,.msg-participants .agent-badge) {
+.mb-scoped :is(#compose-from-pill,.thread-msg-card .agent-badge,.msg-participants:not(.thread-people) .agent-badge) {
   white-space:normal; min-width:0; overflow-wrap:anywhere;
 }
 .mb-scoped .modal-header-left, .mb-scoped .modal-footer .btn { min-width:0; overflow-wrap:anywhere; white-space:normal }

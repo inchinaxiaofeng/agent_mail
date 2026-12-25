@@ -1184,7 +1184,20 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if segments == ["api","mailboxes"] and method in ("GET","POST"):
+            if segments == ["api", "room"] and method == "POST":
+                from .issue_room import preview
+                host = self.headers.get("Host", "")
+                allowed = {"127.0.0.1", "localhost", "[::1]"}
+                hostname = host.rsplit(":", 1)[0] if host.rsplit(":", 1)[-1].isdigit() else host
+                if (self.client_address[0] not in allowed or hostname not in allowed
+                        or self.headers.get("Origin") != "http://" + host
+                        or self.headers.get("X-Amail") != "room"):
+                    raise _HTTPError(403, "Local browser only")
+                body = self._read_json_body()
+                if set(body) != {"url"} or not isinstance(body["url"], str) or len(body["url"]) > 512:
+                    raise _HTTPError(400, "仅接受 GitHub Issue 链接。")
+                self._send_json(200, preview(body["url"]))
+            elif segments == ["api","mailboxes"] and method in ("GET","POST"):
                 from .mailbox_api import request
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
                 host = self.headers.get("Host","")

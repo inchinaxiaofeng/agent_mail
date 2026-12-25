@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, ContextManager, Dict, Iterator, List, Optional, Union
 
 try:
     import fcntl
@@ -183,17 +183,10 @@ def init_git_sync(
 
 
 @contextmanager
-def _sync_lock(home: Path) -> Iterator[None]:
-    """Serialize syncs of one store across processes on this machine.
-
-    Several monitors and agents sync the same store; two git rebases at once
-    fail with errors like "Cannot rebase onto multiple branches". Writers such
-    as acks are not locked; the pull uses --autostash for those.
-    """
+def _file_lock(lock_path: Path) -> Iterator[None]:
     if fcntl is None:
         yield
         return
-    lock_path = home / "tmp" / "sync.lock"  # tmp/ is never synced
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -201,6 +194,11 @@ def _sync_lock(home: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _sync_lock(home: Path) -> ContextManager[None]:
+    """Serialize Git syncs without blocking cursor updates during network calls."""
+    return _file_lock(home / "tmp" / "sync.lock")
 
 
 def sync_store(
@@ -257,9 +255,10 @@ def _sync_store_locked(
 
     # 1. Stage and commit any local changes
     _run_git(resolved_home, ["add", "-A"])
-    status_proc = _run_git(resolved_home, ["status", "--porcelain"])
+    # A message can arrive after add. Only staged changes can be committed.
+    staged = _run_git(resolved_home, ["diff", "--cached", "--name-only"])
     committed = False
-    if status_proc.stdout.strip():
+    if staged.stdout.strip():
         node_label = (node or "").strip() or default_node()
         msg = (
             commit_message.strip()

@@ -129,6 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    room = sub.add_parser("room", help="Preview a GitHub issue or comment without posting")
+    room.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output compact JSON")
+    room.add_argument("--pretty", action="store_true", default=argparse.SUPPRESS, help="Output full JSON")
+    room.add_argument("url", help="GitHub issue URL, optionally ending in #issuecomment-ID")
+    room.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
+
     p_afk = sub.add_parser("afk", parents=[common], help="Show local AFK status")
     p_afk.add_argument("action", choices=["status"])
     for command in ("/afk:on", "/afk:off"):
@@ -140,6 +146,9 @@ def _build_parser() -> argparse.ArgumentParser:
     mb = sub.add_parser("mailbox", parents=[common], help="Manage isolated GitHub mailboxes")
     op = mb.add_subparsers(dest="operation",required=True)
     op.add_parser("list")
+    auth = op.add_parser("auth", help="Verify GITHUB_TOKEN for a single local mailbox")
+    auth.add_argument("alias")
+    auth.add_argument("--keychain", action="store_true", help="Use macOS Keychain for background access")
     listen = op.add_parser("listen")
     listen.add_argument("alias")
     listen.add_argument("--port",type=int,default=8787)
@@ -228,7 +237,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # send
     p_send = sub.add_parser("send", parents=[common], help="Send a message")
-    p_send.add_argument("--from", dest="from_agent", required=True, help="Sender agent ID")
+    p_send.add_argument("--from", dest="from_agent", help="Sender agent ID (or AGENT_MAIL_AGENT)")
+    p_send.add_argument("--confirm", action="store_true", help="Sync and verify the original ID, return a short receipt")
     p_send.add_argument("--to", action="append", required=True, help="Recipients (agent ID, 'all', or '@plan:<id>')")
     p_send.add_argument("--cc", action="append", default=[], help="CC recipients")
     p_send.add_argument("--subject", required=True, help="Message subject")
@@ -265,6 +275,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional target session ID for L1 explicit routing",
     )
+
+    # Direct, identity-scoped AI workflow. Neither command changes mail cursors.
+    for name, help_text in (
+        ("check", "Read a full message ID, its exact reply and delivery status without marking it"),
+        ("answer", "Reply once to a direct internal message and confirm the original reply ID"),
+    ):
+        direct = sub.add_parser(name, parents=[common], help=help_text)
+        direct.add_argument("msg_id", help="Full original message ID")
+        direct.add_argument("--as", dest="agent_id", help="Local identity (or AGENT_MAIL_AGENT)")
+        if name == "answer":
+            body = direct.add_mutually_exclusive_group(required=True)
+            body.add_argument("--body")
+            body.add_argument("--body-file", help="Read Markdown from a file or stdin (-)")
 
     # reply
     p_reply = sub.add_parser("reply", parents=[common], help="Reply to an existing message")
@@ -881,6 +904,16 @@ def _dispatch(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     home = getattr(args, "home", None)
     node = getattr(args, "node", None)
+    if args.command == "room":
+        from . import issue_room
+        if args.mailbox or home or node:
+            raise ValueError("room uses an explicit GitHub link, not a mailbox or mail home")
+        result = issue_room.preview(args.url, sys.stdin if args.draft else None)
+        if as_json or pretty:
+            _print_json(result, pretty=pretty)
+        else:
+            print(issue_room.render(result))
+        return 0
     store = MailStore(home=home, node=node)
 
     def _emit_json(data: Any) -> None:
@@ -893,6 +926,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return team_client.dispatch(args)
     if cmd == "mailbox":
         action = args.operation
+        if action == "auth":
+            from .github_auth import configure
+            _emit_json(configure(args.alias, keychain=args.keychain))
+            return 0
         if action == "listen":
             from .mailbox_events import listen
             listen(args.alias,args.port)
@@ -920,7 +957,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         mb.require(cmd == "inbox", "Aggregate is read-only")
     elif alias is not None and alias != "internal":
         box = mb.get(alias)
-        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack"),
+        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack","check"),
                    "Operation unavailable in external mailbox")
         if cmd == "sync":
             mb.require(args.remote=="origin" and args.branch in (None,"main") and not args.commit_message,
@@ -928,7 +965,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             _emit_json(mb.sync(box,args.pull_only))
             return 0
         store = mb.open_box(box)
-        if hasattr(args,"agent_id"):
+        if hasattr(args,"agent_id") and cmd != "check":
             args.agent_id = args.agent_id or box["me"]
             mb.require(args.agent_id in mb.senders(box), "Wrong identity")
         mb.require(not getattr(args,"ack",False), "Use explicit local ack")
@@ -1102,8 +1139,28 @@ def _dispatch(args: argparse.Namespace) -> int:
                 )
             return 0
 
+    if cmd in ("check", "answer"):
+        from . import ai_mail
+
+        agent = ai_mail.identity(args.agent_id)
+        if cmd == "check":
+            result = ai_mail.check(store, agent, args.msg_id)
+            _emit_json(result)
+            return 0
+        result = ai_mail.answer(store, agent, args.msg_id, _read_text_arg(args.body, args.body_file))
+        _emit_json(result)
+        return 3 if result["delivery"] in ("pending", "review") else 0
+
     if cmd == "send":
         body = _read_text_arg(args.body, args.body_file)
+        if args.confirm:
+            from . import ai_mail
+            args.from_agent = ai_mail.identity(args.from_agent)
+            if not store.mailbox:
+                ai_mail.require_sender(args.from_agent)
+                mb.require(not args.reply_to and not args.thread_id, "Use answer for a direct reply")
+        elif not args.from_agent:
+            raise ValidationError("Provide --from or use --confirm with AGENT_MAIL_AGENT")
         msg = store.send_message(
             from_agent=args.from_agent,
             to=args.to,
@@ -1123,6 +1180,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             refs=args.refs,
             target_session=args.target_session,
         )
+        if args.confirm:
+            result = ai_mail.receipt(store, msg)
+            _emit_json(result)
+            return 3 if result["delivery"] in ("pending", "review") else 0
         if store.mailbox:
             _emit_json(msg)
             return 0 if msg["delivery"]=="verified" else 3
@@ -1174,7 +1235,9 @@ def _dispatch(args: argparse.Namespace) -> int:
                 f"Replied {msg['id']} -> {msg['reply_to']} [{msg['type']}] "
                 f"{msg['from']} -> {', '.join(msg['to'])}: {msg['subject']}{acked_note}"
             )
-        return 0
+            if msg.get("ack_error"):
+                print(f"{msg['ack_error']}: {msg['next']}", file=sys.stderr)
+        return 3 if msg.get("ack_error") else 0
 
     if cmd == "inbox":
         options = dict(

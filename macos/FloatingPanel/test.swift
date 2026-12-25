@@ -65,6 +65,16 @@ extension PanelApp {
                 _ = try await web.evaluateJavaScript("window.I=id=>document.getElementById(id);window.Q=s=>document.querySelector(s);true")
                 try await wait("I('persona-select').value==='human' && I('persona-select').disabled && I('count-unread').textContent==='4'")
                 try await wait("!!I('am-zoom') && Q('#am-bar .mb-pick')?.options.length===4 && Q('.mb-pick').getBoundingClientRect().left>118 && I('am-bar').scrollWidth<=390")
+                try await wait("I('room').open && innerHeight>400","I('am-room').click()")
+                try await wait("Q('#room-feed article') && !I('room-reply').hidden",
+                    "I('room-url').value='https://github.com/example/project/issues/42';I('room-open').requestSubmit()")
+                try await wait("!I('room-back').hidden && I('room-target').textContent.includes('researcher')",
+                    "Q('#room-feed article button').click()")
+                try await wait("I('room').scrollWidth<=innerWidth && I('room-copy').getBoundingClientRect().bottom<=innerHeight")
+                try await wait("getComputedStyle(I('app')).visibility==='hidden' && getComputedStyle(I('room')).visibility==='visible'")
+                try await snap("room")
+                try await wait("window.amHasDraft()", "I('room-body').value='本地草稿';I('room-body').dispatchEvent(new Event('input'))")
+                try await wait("!I('room').open", "I('room-body').value='';I('room-body').dispatchEvent(new Event('input'));I('room-close').click()")
                 try await wait("!Q('.mb-panel') && Q('#mail-list .msg-card .mb-source') && I('am-compose').disabled && I('am-nav').offsetHeight>0","window.originalList=I('mail-list');Q('.mb-pick').value='all';Q('.mb-pick').dispatchEvent(new Event('change'))")
                 try await wait("I('mail-list')===originalList && Q('.list-empty-state') && innerHeight===288 && I('am-nav').offsetHeight>0 && !I('am-compose').disabled","Q('.mb-pick').selectedIndex=2;Q('.mb-pick').dispatchEvent(new Event('change'))")
                 try await snap("external")

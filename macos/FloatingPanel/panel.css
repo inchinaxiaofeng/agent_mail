@@ -167,3 +167,16 @@ html.am-enlarged #am-bar:has(.mb-pick) .mb-pick {max-width:160px}
 #reply-form.mb-external .reply-dock-footer {gap:4px}
 #reply-form.mb-external .reply-as-hint {display:none}
 #am-bar #am-compose {flex-shrink:0}
+
+/* The room covers the mail pane, keeping the island controls accessible. */
+#am-bar ~ #room[open] {
+  position:fixed;inset:52px 0 0; margin:0; z-index:200;
+  width:100%;height:calc(100% - 52px);max-height:none;box-shadow:none;
+  border-radius:0;border:0;background:var(--bg-surface);
+}
+#am-bar ~ #room #room-feed {flex:1}
+#am-nav #am-room {color:var(--accent-text)}
+body:has(#room[open]) #app {visibility:hidden}
+#am-bar ~ #room[open] {background:transparent}
+#am-bar ~ #room #room-feed article {background:var(--am-card);border:1px solid var(--am-stroke);padding:12px;border-radius:12px}
+#am-bar ~ #room :is(a,button:not(#room-copy,[type=submit])) {color:var(--am-link)}

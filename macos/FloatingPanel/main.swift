@@ -296,6 +296,14 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             recordCount(success ? m["unread"] as? Int : nil)
         }
         switch m["action"] as? String {
+        case "roomLink":
+            guard let text = m["url"] as? String, text.count <= 512,
+                text.range(of: #"^https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+/issues/[0-9]+(#issuecomment-[0-9]+)?$"#,
+                           options: .regularExpression) != nil,
+                let url = URL(string:text), url.host == "github.com" else { return }
+            #if !TEST
+            NSWorkspace.shared.open(url)
+            #endif
         case "hide": present(false)
         case "fold": fold()
         case "zoom": toggleEnlarged()

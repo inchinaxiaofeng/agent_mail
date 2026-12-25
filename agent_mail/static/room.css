@@ -1,0 +1,39 @@
+#room {
+  color:var(--text-primary); background:var(--bg-surface); padding:0;
+  border:1px solid var(--border); border-radius:18px; margin:auto;
+  width:min(700px,94vw); max-width:100%; max-height:90vh;
+  box-shadow:0 22px 70px #07122c36; font-size:14px;
+}
+#room[open] {display:flex;flex-direction:column}
+#room::backdrop {background:#0c183956;backdrop-filter:blur(4px)}
+#room :where(header,form,footer,section) {padding:16px 22px}
+#room :where(header,form,div) {display:flex;align-items:center;gap:10px}
+#room header {padding-bottom:0}
+#room h2 {font-size:17px;font-weight:650;margin:0}
+#room header span {font-size:12px;color:var(--accent-text);background:var(--accent-soft);padding:3px 9px;border-radius:10px}
+#room button,#room a {color:var(--accent-text);font-size:13px;cursor:pointer;white-space:nowrap;flex-shrink:0}
+#room button {background:transparent;padding:5px;border:none;border-radius:8px}
+#room button:hover {background:var(--bg-hover)}
+#room #room-close {font-size:22px;line-height:1;margin-left:auto;color:var(--text-secondary);width:32px}
+#room input,#room textarea {border:1px solid var(--border-strong);border-radius:9px;min-width:0;padding:9px 11px;color:inherit;background:var(--bg-subtle);font:inherit}
+#room input {flex:1}
+#room textarea {width:100%;resize:vertical;max-height:20vh;min-height:48px;margin:7px 0}
+#room :is(input,textarea):focus {outline:2px solid var(--accent)}
+#room button[type=submit],#room #room-copy {background:var(--accent);color:white;font-weight:600;padding:9px 15px}
+#room button:disabled {opacity:.5;cursor:default}
+#room #room-status {margin:0;padding:0 22px 15px;font-size:13px;color:var(--text-secondary)}
+#room #room-feed {overflow:auto;overscroll-behavior:contain;min-height:90px;border-top:1px solid var(--border)}
+#room :where(strong,p) {overflow-wrap:anywhere;min-width:0;line-height:1.6}
+#room strong {margin-right:auto}
+#room #room-feed p {margin:6px 0;color:var(--text-secondary)}
+#room article {padding:12px 0 6px;margin-top:12px;border-top:1px solid var(--border)}
+#room footer {border-top:1px solid var(--border);padding-top:10px;background:var(--bg-app)}
+#room footer small {color:var(--text-muted);margin-right:auto;font-size:12px}
+#room [hidden] {display:none!important}
+@media (max-width:560px) {
+  #room {font-size:13px;max-height:95dvh}
+  #room :where(header,form,footer,section) {padding:10px 12px}
+  #room #room-status {padding:0 12px 10px}
+  #room :where(form,div) {gap:6px}
+  #room #room-copy {padding:8px 10px}
+}

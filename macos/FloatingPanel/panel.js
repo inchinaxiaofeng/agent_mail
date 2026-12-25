@@ -34,6 +34,13 @@
     nav.append(b);
     buttons[key] = [b,original];
   }
+  if ($('room') && $('btn-room')) {
+    const openRoom = document.createElement('button');
+    openRoom.id = 'am-room';
+    openRoom.textContent = '讨论室';
+    openRoom.onclick = () => $('btn-room').click();
+    nav.append(openRoom);
+  }
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
   toolbar.append($('filter-unread-btn'),$('btn-refresh-mail'));
@@ -41,7 +48,7 @@
   $('mail-search-input').placeholder='搜索主题、正文或发件人';
   $('btn-refresh-mail').title='刷新邮件';
   $('am-compose').onclick=()=>{post({action:'expand'}); $('btn-compose').click(); update();};
-  window.amSetFolded=fold=>{root.classList.toggle('am-folded',fold); update();};
+  window.amSetFolded=fold=>{if(fold && $('room')?.open) $('room').close();root.classList.toggle('am-folded',fold); update();};
   window.amSetEnlarged=enlarged=>{
     root.classList.toggle('am-enlarged',enlarged);
     const btn=$('am-zoom');
@@ -52,7 +59,7 @@
     }
     update();
   };
-  window.amHasDraft=()=>window.amBoxDraft || (!$('modal-team').hidden && !$('team-editor').hidden) || !!$('reply-body').value || !$('modal-compose').hidden ||
+  window.amHasDraft=()=>window.amRoomDraft?.() || window.amBoxDraft || (!$('modal-team').hidden && !$('team-editor').hidden) || !!$('reply-body').value || !$('modal-compose').hidden ||
     ['compose-subject','compose-body','compose-to-input','compose-cc'].some(id=>!!$(id).value);
   $('am-zoom').onclick=()=>post({action:'zoom'});
   $('am-fold').onclick=()=>post({action:'fold'});
@@ -119,7 +126,7 @@
     localize();
     const folded=root.classList.contains('am-folded');
     const enlarged=root.classList.contains('am-enlarged');
-    const modal=!!q('.modal-overlay:not([hidden])');
+    const modal=!!q('.modal-overlay:not([hidden]),#room[open]');
     const detail=view.classList.contains('mobile-detail-open') || view.hidden;
     const unread=Number($('count-unread').textContent)||0;
     const attention=Number($('count-attention').textContent)||0;
@@ -166,6 +173,7 @@
   for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
+  if ($('room')) obs.observe($('room'),{attributes:true,attributeFilter:['open']});
   // The native panel only needs focus state, never input content.
   const updateEditing = () => post({editing:!!document.activeElement?.matches('input,textarea,select,[contenteditable="true"]')});
   document.addEventListener('focusin',updateEditing,true);

@@ -4,6 +4,8 @@
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
+**1.2.0**　[GitHub 讨论室](ISSUE_ROOM.md) 已支持桌面 Web、[macOS Float 1.6 与 Glass Island](macos/README.md) 和 CLI。可查看指定评论、复制带原文引用的本地草稿。Android 正式版与开发版仍使用独立的应用数据。
+
 [多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)
 
 **面向多 AI 编码智能体（Antigravity `agy` / Claude Code `cc` / Codex `codex`）的对等异步邮箱与协作协议。**

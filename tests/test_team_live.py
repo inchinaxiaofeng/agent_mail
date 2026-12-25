@@ -1,5 +1,6 @@
 """No real account or model. Exchange still signs, pushes, fetches and verifies."""
 
+import io
 import json
 import os
 import subprocess
@@ -384,7 +385,7 @@ class PrivacyBackoff(unittest.TestCase):
                 403,
                 "limited",
                 {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1100"},
-                None,
+                io.BytesIO(),
             )
             with (
                 patch("time.time", return_value=1000),
@@ -694,3 +695,42 @@ class AgyLive(unittest.TestCase):
         with patch.object(live, "_model_agy", return_value="Use token=supersecretvalue"):
             states = [r["state"] for r in td.drain(self.box, self.store, ["agy@alice"])]
         self.assertEqual(states, ["review"])
+
+    def test_review_result_and_status_with_expects_reply(self):
+        td.register(
+            self.box,
+            "agy@alice",
+            "agy-live",
+            "agy-live",
+            live_peer=["*"],
+            live_model="gemini-4-carbon-low",
+            default=True,
+        )
+        self.store.send_message(
+            "human@alice",
+            ["agy@alice"],
+            "Review conclusion",
+            "Do you agree with these 6 points?",
+            msg_type="review.result",
+            expects_reply=True,
+        )
+        self.store.send_message(
+            "human@alice",
+            ["agy@alice"],
+            "Status follow-up",
+            "Can we proceed now?",
+            msg_type="status",
+            expects_reply=True,
+        )
+        self.store.send_message(
+            "human@alice",
+            ["agy@alice"],
+            "FYI only",
+            "Just letting you know.",
+            msg_type="review.result",
+            expects_reply=False,
+        )
+        with patch.object(live, "_model_agy", return_value="Agreed on all points") as model:
+            states = [r["state"] for r in td.drain(self.box, self.store, ["agy@alice"])]
+        self.assertEqual(states, ["replied", "replied", "quiet"])
+        self.assertEqual(model.call_count, 2)

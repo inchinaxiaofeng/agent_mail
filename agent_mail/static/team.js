@@ -29,10 +29,18 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     $("team-tools").hidden = !box?.team;
     document.documentElement.classList.toggle("mb-team", !!box?.team);
     if (!box?.team) return;
-    if (Array.from(picker.options, o => o.value).join("/") !== box.identities.join("/"))
-      picker.replaceChildren(...box.identities.map(id => new Option(id, id)));
+    const options = box.identities.map(id => {
+      const unread = box.counts_by_identity?.[id]?.unread;
+      const role = id.split("@")[0];
+      return new Option(unread ? role + " · " + unread + " 未读" : role, id);
+    });
+    if (options.length !== picker.options.length || options.some((o, i) =>
+      o.value !== picker.options[i].value || o.text !== picker.options[i].text)) {
+      picker.replaceChildren(...options);
+    }
     picker.value = box.me;
     picker.title = [box.me, box.repository, box.autosync ? "自动同步" : "手动同步"].join(" · ");
+    picker.title += "\n收件箱按身份查看，全部邮件显示本仓所有对话。";
     if (box.observe) picker.title += " · 本机只读";
     picker.disabled = box.identities.length < 2;
   }

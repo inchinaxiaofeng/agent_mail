@@ -6,15 +6,25 @@
 (function () {
   "use strict";
 
+  const isWeb = document.documentElement.classList.contains("web");
   const KNOWN_AGENTS = ["human", "agy", "cc", "codex"];
   const POLL_INTERVAL_MS = 5000;
 
+  const TYPE_LABELS = {
+    blocker: "阻塞", question: "提问", "review.request": "请求评审", "review.result": "评审结果",
+    handoff: "交接", decision: "决定", "plan.propose": "计划提案", "plan.update": "计划更新",
+    status: "进度", note: "备注",
+  };
+  const STATUS_LABELS = {
+    active: "进行中", paused: "已暂停", done: "已完成", archived: "已归档",
+    released: "已释放", expired: "已过期",
+  };
   const VIEW_TITLES = {
-    attention: "Needs Attention",
-    inbox: "My Inbox",
-    all: "All Mail",
-    sent: "Sent",
-    archived: "Archived",
+    attention: "待处理",
+    inbox: "收件箱",
+    all: "全部邮件",
+    sent: "已发送",
+    archived: "归档",
   };
 
   // --------------------------------------------------------------------------
@@ -34,8 +44,10 @@
     },
     overview: null,
     messages: [],
+    messageTotal: 0,
     selectedThreadId: null,
     selectedMsgId: null,
+    previewing: false,
     threadMessages: [],
     reply: {
       type: "decision",
@@ -80,7 +92,8 @@
   let listTicket = 0, detailTicket = 0, overviewTicket = 0;
   let replyContext = null, composeContext = null;
   const syncNotes = new Map();
-  const originalIntro = document.querySelector("#thread-empty-state p").innerHTML;
+  const desktop = window.matchMedia("(min-width: 901px)");
+  const originalIntro = document.querySelector("#thread-empty-state p").textContent;
 
   function noteFor(id, text) {
     syncNotes.set(id, text);
@@ -108,6 +121,7 @@
     replyContext = null;
     detailTicket++;
     state.selectedThreadId = state.selectedMsgId = null;
+    state.previewing = false;
     state.threadMessages = [];
     $("reply-body").value = $("reply-to-input").value = $("reply-cc-input").value = "";
     $("view-mail").classList.remove("mobile-detail-open");
@@ -132,15 +146,15 @@
     root.classList.toggle("mb-aggregate", all);
     root.classList.toggle("mb-external", external);
     $("custom-persona-wrap").hidden = true;
-    $("thread-empty-state").querySelector("p").innerHTML = all
-      ? "选择邮件查看原线程。写新信请先选择一个邮箱。"
-      : external ? "选择邮件查看原线程。本仓的全部成员可见共享邮件。" : originalIntro;
-    for (const button of [$("btn-compose"), $("btn-empty-compose"), $("am-compose")]) {
+    $("thread-empty-state").querySelector("p").textContent = all
+      ? "写新信请先选择一个邮箱。"
+      : external ? "本仓成员均可查看共享邮件。" : originalIntro;
+    for (const button of [$("btn-compose"), $("btn-mobile-compose"), $("btn-empty-compose"), $("am-compose")]) {
       if (!button) continue;
       button.disabled = all || mail.observed();
       button.title = all ? "请先选择邮箱" : mail.observed() ? "本机只读" : "写信 (C)";
     }
-    $("btn-sync-now").title = mail.observed() ? "拉取当前邮箱" : external ? "同步当前外部邮箱与待发邮件" : "Sync mail";
+    $("btn-sync-now").title = mail.observed() ? "拉取当前邮箱" : external ? "同步当前外部邮箱与待发邮件" : "同步当前邮箱";
     $("btn-refresh-mail").title = mail.observed() ? "拉取当前邮箱" : external ? "同步当前邮箱与待发邮件" : "刷新邮件";
     noteFor(id, syncNotes.get(id) || "");
     for (const option of $("filter-type").options) {
@@ -149,6 +163,7 @@
     state.filters = { q: "", type: "", plan_id: "", unread: false };
     $("mail-search-input").value = "";
     state.messages = [];
+    state.messageTotal = 0;
     renderPersonaSelect();
     renderMailList();
     navigate("mail:" + state.mailView);
@@ -256,7 +271,8 @@
   function renderAgentBadge(agentId, extraClass = "") {
     const name = String(agentId || "unknown");
     const info = getAgentStyle(name);
-    return `<span class="agent-badge ${info.className} ${extraClass}" ${info.styleAttr}>${escapeHtml(name)}</span>`;
+    const initial = String.fromCodePoint(name.codePointAt(0)).toUpperCase();
+    return `<span class="agent-badge ${info.className} ${extraClass}" ${info.styleAttr} data-initial="${escapeHtml(initial)}">${escapeHtml(name)}</span>`;
   }
 
   function getMsgTypeClass(msgType) {
@@ -273,18 +289,18 @@
 
   function renderTypePill(msgType) {
     const t = String(msgType || "note");
-    return `<span class="pill ${getMsgTypeClass(t)}">${escapeHtml(t)}</span>`;
+    return `<span class="pill ${getMsgTypeClass(t)}">${escapeHtml(TYPE_LABELS[t] || t)}</span>`;
   }
 
   function renderPriorityPill(priority) {
     const p = String(priority || "normal").toLowerCase();
     if (p === "normal" || !p) return "";
-    return `<span class="pill pill-priority-${escapeHtml(p)}">${escapeHtml(p)}</span>`;
+    return `<span class="pill pill-priority-${escapeHtml(p)}">${escapeHtml(({ high: "高优先级", urgent: "紧急", low: "低优先级" })[p] || p)}</span>`;
   }
 
   function renderStatusPill(status) {
     const s = String(status || "active").toLowerCase();
-    return `<span class="pill pill-status-${escapeHtml(s)}">${escapeHtml(s)}</span>`;
+    return `<span class="pill pill-status-${escapeHtml(s)}">${escapeHtml(STATUS_LABELS[s] || s)}</span>`;
   }
 
   function relativeTime(isoStr) {
@@ -292,28 +308,24 @@
     const ms = Date.parse(isoStr);
     if (Number.isNaN(ms)) return String(isoStr);
     const diffSec = Math.floor((Date.now() - ms) / 1000);
-    if (diffSec < 10) return "just now";
-    if (diffSec < 60) return `${diffSec}s ago`;
+    if (diffSec < 10) return "刚刚";
+    if (diffSec < 60) return `${diffSec} 秒前`;
     const min = Math.floor(diffSec / 60);
-    if (min < 60) return `${min}m ago`;
+    if (min < 60) return `${min} 分钟前`;
     const hr = Math.floor(min / 60);
-    if (hr < 24) return `${hr}h ago`;
+    if (hr < 24) return `${hr} 小时前`;
     const days = Math.floor(hr / 24);
-    if (days < 7) return `${days}d ago`;
-    const d = new Date(ms);
-    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    if (days < 7) return `${days} 天前`;
+    return new Date(ms).toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
   }
 
   function formatExactTime(isoStr) {
     if (!isoStr) return "";
     const ms = Date.parse(isoStr);
     if (Number.isNaN(ms)) return String(isoStr);
-    return new Date(ms).toLocaleString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
+    return new Date(ms).toLocaleString("zh-CN", {
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false,
     });
   }
 
@@ -362,7 +374,7 @@
       from_node: m.node || m.from_node || "",
       to: Array.isArray(m.to) ? m.to : (m.to ? [m.to] : []),
       cc: Array.isArray(m.cc) ? m.cc : (m.cc ? [m.cc] : []),
-      subject: m.subject || "(no subject)",
+      subject: m.subject || "（无主题）",
       msg_type: m.type || m.msg_type || "note",
       plan_id: m.plan_id || "",
       thread_id: m.thread_id || m.id || "",
@@ -537,8 +549,8 @@
             `<div class="md-mermaid-header">` +
               `<span class="md-mermaid-label">mermaid</span>` +
               `<div class="md-mermaid-actions">` +
-                `<button type="button" class="md-mermaid-toggle" aria-expanded="false" title="Toggle Mermaid source">Source</button>` +
-                `<button type="button" class="md-mermaid-copy" title="Copy Mermaid source">Copy</button>` +
+                `<button type="button" class="md-mermaid-toggle" aria-expanded="false" title="查看 Mermaid 源码">源码</button>` +
+                `<button type="button" class="md-mermaid-copy" title="复制 Mermaid 源码">复制</button>` +
               `</div>` +
             `</div>` +
             `<div class="md-mermaid-viewport"><div class="md-mermaid-loading">Rendering diagram…</div></div>` +
@@ -550,7 +562,7 @@
       const langClass = langToken ? ` class="language-${escapeHtml(langToken)}"` : "";
       return (
         `<div class="md-code-block">` +
-          `<div class="md-code-header"><span>${cleanLang}</span><button type="button" class="md-code-copy">Copy</button></div>` +
+          `<div class="md-code-header"><span>${cleanLang}</span><button type="button" class="md-code-copy">复制</button></div>` +
           `<pre><code${langClass}>${escapeHtml(codeStr)}</code></pre>` +
         `</div>`
       );
@@ -697,7 +709,7 @@
   function renderFallbackMarkdown(rawText) {
     const src = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
     if (!src.trim()) {
-      return `<p class="markdown-empty">No content.</p>`;
+      return `<p class="markdown-empty">暂无正文</p>`;
     }
 
     // 1. Extract fenced code blocks before escaping the rest
@@ -708,7 +720,7 @@
       const cleanCode = escapeHtml(code.replace(/\n$/, ""));
       codeBlocks.push(
         `<div class="md-code-block">` +
-          `<div class="md-code-header"><span>${cleanLang}</span><button type="button" class="md-code-copy" data-copy-code="${idx}">Copy</button></div>` +
+          `<div class="md-code-header"><span>${cleanLang}</span><button type="button" class="md-code-copy" data-copy-code="${idx}">复制</button></div>` +
           `<pre><code>${cleanCode}</code></pre>` +
         `</div>`
       );
@@ -848,7 +860,7 @@
   function renderMarkdown(rawText, external = false) {
     const src = String(rawText == null ? "" : rawText).replace(/\r\n?/g, "\n");
     if (!src.trim()) {
-      return `<p class="markdown-empty">No content.</p>`;
+      return `<p class="markdown-empty">暂无正文</p>`;
     }
 
     const md = getMarkedInstance();
@@ -857,7 +869,7 @@
         const parsed = md.parse(src);
         const clean = sanitizeHtml(parsed, external);
         if (typeof clean === "string") {
-          return clean || `<p class="markdown-empty">No content.</p>`;
+          return clean || `<p class="markdown-empty">暂无正文</p>`;
         }
       } catch (err) {
         console.warn("Markdown render error, falling back:", err);
@@ -892,11 +904,11 @@
         const srcPre = block.querySelector(".md-mermaid-source");
         const toggleBtn = block.querySelector(".md-mermaid-toggle");
         if (viewport) {
-          viewport.innerHTML = `<div class="md-mermaid-loading">Mermaid renderer unavailable — showing source.</div>`;
+          viewport.innerHTML = `<div class="md-mermaid-loading">无法渲染 Mermaid，已显示源码。</div>`;
         }
         if (srcPre) srcPre.hidden = false;
         if (toggleBtn) {
-          toggleBtn.textContent = "Hide Source";
+          toggleBtn.textContent = "收起源码";
           toggleBtn.setAttribute("aria-expanded", "true");
         }
         block.dataset.mermaidState = "fallback";
@@ -978,7 +990,7 @@
             const toggleBtn = item.block.querySelector(".md-mermaid-toggle");
             if (srcPre) srcPre.hidden = false;
             if (toggleBtn) {
-              toggleBtn.textContent = "Hide Source";
+              toggleBtn.textContent = "收起源码";
               toggleBtn.setAttribute("aria-expanded", "true");
             }
           }
@@ -1043,7 +1055,7 @@
     const container = $("toast-container");
     const el = document.createElement("div");
     el.className = `toast toast-${kind}`;
-    el.innerHTML = `<div class="toast-body">${escapeHtml(message)}</div><button type="button" class="toast-close" aria-label="Dismiss">&times;</button>`;
+    el.innerHTML = `<div class="toast-body">${escapeHtml(message)}</div><button type="button" class="toast-close" aria-label="关闭">&times;</button>`;
     const remove = () => {
       if (el.parentNode) el.parentNode.removeChild(el);
     };
@@ -1080,15 +1092,19 @@
       const me = mail.id === "all" ? "human" : mail.context(mail.id).me;
       sel.replaceChildren(new Option(me, me));
       $("persona-dot").style.background = getAgentDotColor(me);
+      $("persona-dot").textContent = Array.from(me)[0].toUpperCase();
+      sel.title = me;
       return;
     }
     const discovered = state.peers.map((p) => p.agent_id).filter(Boolean);
     const opts = dedupeList([...KNOWN_AGENTS, state.persona, ...discovered]);
     sel.innerHTML =
       opts.map((a) => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join("") +
-      `<option value="__custom__">+ Custom persona…</option>`;
+      `<option value="__custom__">＋ 自定义身份</option>`;
     sel.value = state.persona;
     $("persona-dot").style.background = getAgentDotColor(state.persona);
+    $("persona-dot").textContent = Array.from(state.persona)[0].toUpperCase();
+    sel.title = state.persona;
     updateReplyHint();
   }
 
@@ -1101,14 +1117,14 @@
     state.hasSavedPersona = true;
     savePersona(clean);
     renderPersonaSelect();
-    showToast(`Acting as ${clean}`, "info", 2000);
+    showToast(`当前身份 ${clean}`, "info", 2000);
     refreshAll({ markRead: false });
   }
 
   function updateReplyHint() {
     const el = $("reply-as-hint");
     if (el) {
-      el.innerHTML = `Replying as ${renderAgentBadge(replyContext?.me || state.persona, "agent-sm")}`;
+      el.innerHTML = `从 ${renderAgentBadge(replyContext?.me || state.persona, "agent-sm")} 发送`;
     }
   }
 
@@ -1138,7 +1154,7 @@
     }
 
     $("node-name-label").textContent = ov.node || "localhost";
-    $("node-meta").title = ov.home ? `Mail home: ${ov.home}` : "Local node";
+    $("node-meta").title = ov.home ? `邮箱路径 · ${ov.home}` : "本机";
 
     // Git pill
     const git = ov.git || {};
@@ -1152,13 +1168,13 @@
       gitPill.title = [
         git.branch ? `Branch: ${git.branch}` : "",
         git.commit ? `Commit: ${git.commit}` : "",
-        git.remote ? `Remote: ${git.remote}` : "No remote configured",
-        git.dirty ? "Uncommitted changes" : "Clean working tree",
+        git.remote ? `Remote: ${git.remote}` : "未配置远端",
+        git.dirty ? "有未提交的修改" : "工作区干净",
       ].filter(Boolean).join("\n");
     } else {
-      gitLabel.textContent = "local (no git)";
+      gitLabel.textContent = "本地邮箱";
       dirtyDot.hidden = true;
-      gitPill.title = "Mail store is not a git repository";
+      gitPill.title = "本地邮箱未启用 Git";
     }
 
     // Counts
@@ -1166,6 +1182,7 @@
     setBadge("count-attention", c.attention || 0, true);
     setBadge("count-unread", c.unread || 0, false);
     setBadge("count-total", c.total_messages || 0, false);
+    $("count-total").title = "Total messages across threads";
     setBadge("count-plans", c.active_plans || 0, false);
     setBadge("count-claims", c.active_claims || 0, false);
 
@@ -1209,7 +1226,7 @@
       return `<strong>${escapeHtml(conf.repo || "repo")}</strong> (${agents}${paths ? `: ${paths}` : ""})`;
     });
     const extra = conflicts.length > 2 ? ` +${conflicts.length - 2} more` : "";
-    const countLabel = `${conflicts.length} overlapping active claim conflict${conflicts.length === 1 ? "" : "s"}`;
+    const countLabel = `${conflicts.length} 处文件占用冲突`;
     textEl.innerHTML = `<strong>${escapeHtml(countLabel)}:</strong> ${summaryItems.join(" · ")}${escapeHtml(extra)}`;
     banner.hidden = false;
   }
@@ -1239,15 +1256,15 @@
       if (res.summary) {
         parts.push(res.summary);
       } else {
-        if (res.committed) parts.push(`committed ${String(res.commit_sha || "").slice(0, 7)}`);
-        if (res.pulled) parts.push("pulled");
-        if (res.pushed) parts.push("pushed");
-        if (!parts.length) parts.push("Already up to date");
+        if (res.committed) parts.push(`已提交 ${String(res.commit_sha || "").slice(0, 7)}`);
+        if (res.pulled) parts.push("已拉取");
+        if (res.pushed) parts.push("已推送");
+        if (!parts.length) parts.push("已是最新");
       }
-      showToast(`Sync complete: ${parts.join(" · ")}`, "success");
+      showToast(`同步完成 · ${parts.join(" · ")}`, "success");
       await refreshAll({ markRead: false });
     } catch (err) {
-      showToast(`Sync failed: ${err.message}`, "error", 5000);
+      showToast(`同步失败 · ${err.message}`, "error", 5000);
     } finally {
       state.syncing = false;
       btn.disabled = false;
@@ -1264,12 +1281,13 @@
     if (target.startsWith("mail:")) {
       const view = target.slice(5);
       state.section = "mail";
-      if (view !== "archived" && !$("quarantine-detail").hidden) resetDetail();
+      if (view !== state.mailView || !$("quarantine-detail").hidden) resetDetail();
+      $("view-mail").classList.remove("mobile-detail-open");
       state.mailView = view;
       // Clear plan quick filter only if switching away via primary nav unless user explicitly clicked plan
       updateNavHighlight();
       showStageView("mail");
-      $("mail-view-title").textContent = VIEW_TITLES[view] || "Mail";
+      $("mail-view-title").textContent = VIEW_TITLES[view] || "邮件";
       loadMessages();
     } else if (target === "plans") {
       state.section = "plans";
@@ -1285,6 +1303,7 @@
   }
 
   function showStageView(section) {
+    $("mail-search-slot").hidden = section !== "mail";
     $("view-mail").hidden = section !== "mail";
     $("view-plans").hidden = section !== "plans";
     $("view-peers").hidden = section !== "peers";
@@ -1294,6 +1313,8 @@
     const activeKey = state.section === "mail" ? `mail:${state.mailView}` : state.section;
     $$(".nav-item[data-nav]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.nav === activeKey);
+      if (btn.dataset.nav === activeKey) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
     renderSidebarActivePlans();
   }
@@ -1311,11 +1332,57 @@
   // --------------------------------------------------------------------------
   // Mail View: List & Filtering
   // --------------------------------------------------------------------------
+  function threadSubject(messages) {
+    const root = messages.find(m => m.id === m.thread_id) || messages[0];
+    return root.subject.replace(/^(?:\s*re\s*[:：]\s*)+/i, "") || root.subject;
+  }
+
+  function threadParticipants(messages) {
+    const authors = messages.map(m => m.from_agent);
+    const recipients = messages.flatMap(m => [...m.to, ...m.cc]).filter(id =>
+      id !== "all" && !id.startsWith("#") && !id.startsWith("all@") && !id.endsWith("@all"));
+    return dedupeList([...authors, ...recipients]);
+  }
+
+  function chronological(a, b) {
+    return Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.id.localeCompare(b.id);
+  }
+
+  // A filter selects conversations, not the message used as their preview.
+  // Never merge identical subjects or thread IDs belonging to different stores.
+  function conversationRows(messages, matches) {
+    const groups = new Map();
+    for (const m of messages) {
+      const key = `${m.store_id}/${m.thread_id}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(m);
+    }
+    const rows = [];
+    for (const group of groups.values()) {
+      if (!group.some(matches)) continue;
+      group.sort(chronological);
+      const latest = group[group.length - 1];
+      const needsReply = group.some(m => m.needs_reply);
+      rows.push({
+        ...latest,
+        subject: threadSubject(group),
+        participants: threadParticipants(group),
+        reply_count: Math.max(group.length, latest.reply_count),
+        is_read: group.every(m => m.is_read),
+        is_acked: group.every(m => m.is_acked),
+        is_replied: !needsReply && group.some(m => m.is_replied && !m.is_acked),
+        needs_reply: needsReply,
+        pending: group.some(m => m.pending),
+      });
+    }
+    return rows.sort((a, b) => chronological(b, a));
+  }
+
   async function loadMessages() {
     const params = {
       agent: state.persona,
       view: state.mailView,
-      limit: 100,
+      limit: state.mailView === "all" ? 0 : 100,
     };
     if (state.filters.unread) params.unread = "true";
     if (state.filters.plan_id) params.plan_id = state.filters.plan_id;
@@ -1325,10 +1392,24 @@
     const ticket = ++listTicket, id = mail.id;
     const tasks = params.type === "tasks";
     if (tasks) delete params.type;
-    const data = id === "internal" ? await apiRequest(`/api/messages${qs(params)}`) :
-      await mail.request(id, "list", { view: params.view, q: params.q, type: params.type, unread: !!params.unread });
+    const threaded = params.view === "all";
+    const list = p => id === "internal" ? apiRequest(`/api/messages${qs(p)}`) :
+      mail.request(id, "list", { view: p.view, q: p.q, type: p.type, unread: !!p.unread });
+    // Only full-text search needs a second request: previews omit most of the body.
+    const [data, search] = await Promise.all([
+      list(threaded ? { agent: params.agent, view: params.view, limit: 0 } : params),
+      threaded && params.q ? list(params) : null,
+    ]);
     if (ticket !== listTicket || id !== mail.id) return;
     state.messages = (data.messages || []).map(normMessage);
+    const isTask = m => ["handoff", "status", "decision"].includes(m.msg_type);
+    if (threaded) {
+      const hits = search && new Set(search.messages.map(m => `${m.store_id || "internal"}/${m.id}`));
+      state.messages = conversationRows(state.messages, m =>
+        (!hits || hits.has(`${m.store_id}/${m.id}`)) && (!params.unread || !m.is_read) &&
+        (!params.plan_id || m.plan_id === params.plan_id) && (!params.type || m.msg_type === params.type) &&
+        (!tasks || isTask(m)));
+    }
     if (params.view === "archived" && !params.unread && !tasks) {
       for (const entry of data.quarantined || []) {
         state.messages.push({ ...entry, id: "isolated-" + entry.token, isolated: true });
@@ -1336,70 +1417,75 @@
     }
     if (!$("quarantine-detail").hidden && !state.messages.some(m =>
         m.isolated && m.id === state.selectedMsgId && m.store_id === mail.source)) resetDetail();
-    if (tasks) {
+    if (tasks && !threaded) {
       const seen = new Set();
       state.messages = state.messages.filter(m => {
         const key = m.store_id + "/" + m.thread_id;
-        if (seen.has(key) || !["handoff", "status", "decision"].includes(m.msg_type)) return false;
+        if (seen.has(key) || !isTask(m)) return false;
         seen.add(key);
         return true;
       });
     }
+    state.messageTotal = threaded || tasks ? state.messages.length : (data.total ?? state.messages.length);
     renderMailList();
     updateFilterIndicators();
   }
 
+  function hasMailFilters() {
+    return Boolean(state.filters.q.trim() || state.filters.type || state.filters.plan_id || state.filters.unread);
+  }
+
   function updateFilterIndicators() {
-    const hasFilters = Boolean(
-      state.filters.q.trim() || state.filters.type || state.filters.plan_id || state.filters.unread
-    );
-    $("btn-clear-filters").hidden = !hasFilters;
+    $("btn-clear-filters").hidden = !hasMailFilters();
     $("btn-search-clear").hidden = !state.filters.q;
     $("filter-unread-btn").setAttribute("aria-pressed", state.filters.unread ? "true" : "false");
     $("filter-type").value = state.filters.type;
     $("filter-plan").value = state.filters.plan_id;
-    $("mail-result-count").textContent = `${state.messages.length}`;
+    const visible = state.messages.length;
+    const threaded = state.mailView === "all";
+    $("mail-result-count").textContent = threaded ? `${visible} 个对话`
+      : state.messageTotal > visible ? `${visible} / ${state.messageTotal} 封` : `${visible} 封`;
+    $("mail-list").setAttribute("aria-label", threaded ? "对话列表" : "邮件列表");
     renderSidebarActivePlans();
   }
 
   function renderMailList() {
     const container = $("mail-list");
     if (!state.messages.length) {
-      const hasFilters = Boolean(
-        state.filters.q.trim() || state.filters.type || state.filters.plan_id || state.filters.unread
-      );
+      const hasFilters = hasMailFilters();
+      const attention = state.mailView === "attention";
+      const emptyLabel = attention ? "没有待处理的邮件" : "这里还没有邮件";
       container.innerHTML = hasFilters
         ? `<div class="list-empty-state">
-             <p>No messages match the current filters.</p>
-             <button type="button" class="btn btn-subtle btn-xs" id="btn-inline-clear-filters">Clear Filters</button>
+             <p>没有符合筛选条件的邮件</p>
+             <button type="button" class="btn btn-subtle btn-xs" id="btn-inline-clear-filters">清除筛选</button>
            </div>`
         : `<div class="list-empty-state">
-             <p>${
-               state.mailView === "attention"
-                 ? `All clear! Nothing needs attention for <strong>${escapeHtml(mail.id === "internal" ? state.persona : mail.name(mail.id))}</strong>.`
-                 : mail.id === "internal" ? "No messages yet — compose your first message to agy, cc, or codex." : "这里还没有邮件"
-             }</p>
-             <button type="button" class="btn btn-primary btn-xs" id="btn-inline-compose">+ Compose Mail</button>
+             <p>${emptyLabel}</p>
+             <button type="button" class="btn btn-primary btn-xs" id="btn-inline-compose">${attention ? "查看收件箱" : "写信"}</button>
            </div>`;
       const clearBtn = $("btn-inline-clear-filters");
       if (clearBtn) clearBtn.addEventListener("click", clearMailFilters);
       const compBtn = $("btn-inline-compose");
-      if (compBtn && (mail.id === "all" || mail.observed())) {
+      if (compBtn && !attention && (mail.id === "all" || mail.observed())) {
         compBtn.disabled = true;
         compBtn.textContent = mail.observed() ? "本机只读" : "请先选择邮箱";
       }
-      if (compBtn) compBtn.addEventListener("click", () => openComposeModal());
+      if (compBtn) compBtn.addEventListener("click", () => {
+        if (attention) navigate("mail:inbox");
+        else openComposeModal();
+      });
       return;
     }
 
+    const prevScroll = container.scrollTop;
     container.innerHTML = state.messages
       .map((m) => {
-        const isSelected = mail.source === m.store_id && (
-          (state.selectedThreadId && m.thread_id === state.selectedThreadId) ||
-          (state.selectedMsgId && m.id === state.selectedMsgId));
+        const isSelected = mail.source === m.store_id && (state.mailView === "all"
+          ? state.selectedThreadId === m.thread_id : state.selectedMsgId === m.id);
         if (m.isolated) {
           return `
-            <div class="msg-card mb-isolated ${isSelected ? "selected" : ""}" role="option"
+            <div class="msg-card mb-isolated ${isSelected ? "selected" : ""}" role="option" tabindex="0"
                  aria-selected="${!!isSelected}" data-store-id="${escapeHtml(m.store_id)}"
                  data-msg-id="${escapeHtml(m.id)}">
               <div class="msg-card-top"><strong>已隔离 · 身份未验证</strong>
@@ -1410,42 +1496,50 @@
         }
         const priClass = m.priority === "urgent" ? "priority-urgent" : m.priority === "high" ? "priority-high" : "";
         const recips = [...m.to, ...m.cc.map((c) => `cc:${c}`)].join(", ") || "all";
-        const replyBadge = m.reply_count > 1 ? `<span class="msg-reply-count" title="${m.reply_count} messages in thread">${m.reply_count}</span>` : "";
+        const replyBadge = m.participants || m.reply_count > 1
+          ? `<span class="msg-reply-count" title="本对话有 ${m.reply_count} 封邮件">${m.reply_count}</span>` : "";
+        const people = m.participants ? `
+          <div class="msg-participants thread-people" title="${escapeHtml(m.participants.join(", "))}">
+            ${m.participants.slice(0, 2).map(p => renderAgentBadge(p, "agent-sm")).join("")}
+            ${m.participants.length > 2 ? `<span class="thread-more">+${m.participants.length - 2}</span>` : ""}
+          </div>` : `
+          <div class="msg-participants">
+            ${renderAgentBadge(m.from_agent, "agent-sm")}
+            <span class="msg-arrow">&rarr;</span>
+            <span class="msg-recipients-text" title="${escapeHtml(recips)}">${escapeHtml(recips)}</span>
+          </div>`;
 
         return `
           <div class="msg-card ${m.is_read ? "" : "unread"} ${isSelected ? "selected" : ""} ${priClass}"
-               role="option"
+               role="option" tabindex="0"
                aria-selected="${isSelected ? "true" : "false"}"
                data-store-id="${escapeHtml(m.store_id)}"
                data-msg-id="${escapeHtml(m.id)}"
                data-thread-id="${escapeHtml(m.thread_id)}">
-            ${m.is_read ? "" : `<span class="msg-card-unread-dot" title="Unread"></span>`}
+            ${m.is_read ? "" : `<span class="msg-card-unread-dot" title="未读" aria-label="未读"></span>`}
             <div class="msg-card-top">
-              <div class="msg-participants">
-                ${renderAgentBadge(m.from_agent, "agent-sm")}
-                <span class="msg-arrow">&rarr;</span>
-                <span class="msg-recipients-text" title="${escapeHtml(recips)}">${escapeHtml(recips)}</span>
-              </div>
+              ${people}
               <span class="msg-time" title="${escapeHtml(formatExactTime(m.timestamp))}">${escapeHtml(relativeTime(m.timestamp))}</span>
             </div>
             <div class="msg-subject-row">
               <span class="msg-subject">${escapeHtml(m.subject)}</span>
               ${replyBadge}
             </div>
-            <div class="msg-preview">${escapeHtml(m.body_preview || "")}</div>
+            <div class="msg-preview">${m.participants && m.reply_count > 1 ? `<strong>${escapeHtml(m.from_agent)}: </strong>` : ""}${escapeHtml(m.body_preview || "")}</div>
             <div class="msg-tags">
               ${mail.id === "all" ? `<span class="pill mb-source">${escapeHtml(mail.name(m.store_id))}</span>` : ""}
               ${m.pending ? '<span class="pill pill-expects">待同步</span>' : ""}
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
-              ${m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : m.needs_reply ? `<span class="pill pill-expects">needs reply</span>` : ""}
-              ${m.plan_id ? `<span class="pill pill-plan-link" data-jump-plan="${escapeHtml(m.plan_id)}" title="Open plan ${escapeHtml(m.plan_id)}">#${escapeHtml(m.plan_id)}</span>` : ""}
+              ${m.needs_reply ? `<span class="pill pill-expects">待回复</span>` : m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : ""}
+              ${m.plan_id ? `<span class="pill pill-plan-link" data-jump-plan="${escapeHtml(m.plan_id)}" title="打开计划 ${escapeHtml(m.plan_id)}">#${escapeHtml(m.plan_id)}</span>` : ""}
               ${m.branch ? `<span class="pill pill-branch">${escapeHtml(m.branch)}</span>` : ""}
-              ${m.is_acked ? `<span class="pill pill-acked">&#10003; acked</span>` : ""}
+              ${m.is_acked ? `<span class="pill pill-acked">&#10003; 已确认</span>` : ""}
             </div>
           </div>`;
       })
       .join("");
+    container.scrollTop = prevScroll;
   }
 
   function clearMailFilters() {
@@ -1458,14 +1552,15 @@
   // Mail View: Thread Detail & Inline Reply
   // --------------------------------------------------------------------------
   async function fetchThread(ctx, tid, msgId, markRead) {
+    const ordered = messages => state.mailView === "all" ? messages.sort(chronological) : messages;
     if (ctx.peers) {
       const data = await mail.request(ctx.id, "thread", { thread_id: tid, identity: ctx.me });
-      return data.messages.map(m => normMessage({ ...m, store_id: ctx.id }));
+      return ordered(data.messages.map(m => normMessage({ ...m, store_id: ctx.id })));
     }
     const query = qs({ agent: ctx.me, mark_read: markRead ? "true" : "false" });
     try {
       const data = await apiRequest(`/api/threads/${encodeURIComponent(tid)}${query}`);
-      return data.messages.map(normMessage);
+      return ordered(data.messages.map(normMessage));
     } catch (err) {
       if (!msgId || err.status !== 404) throw err;
       const single = await apiRequest(`/api/messages/${encodeURIComponent(msgId)}${query}`);
@@ -1496,7 +1591,7 @@
     }
   }
 
-  async function openThread(threadId, msgId, { markRead = true, scrollToBottom = false, source = mail.source } = {}) {
+  async function openThread(threadId, msgId, { markRead = true, preview = false, scrollToBottom = false, source = mail.source } = {}) {
     const tid = threadId || msgId;
     if (!tid || (mail.id !== "all" && source !== mail.id) || (mail.sending.size && replyContext)) return;
     if (msgId?.startsWith("isolated-")) {
@@ -1506,9 +1601,13 @@
     }
     const ctx = mail.context(source, state.persona);
     const switching = state.selectedThreadId !== tid || mail.source !== source;
-    if (switching) resetDetail();
+    if (switching) {
+      resetDetail();
+      $("btn-reply-options").setAttribute("aria-expanded", "false");
+    }
     const ticket = ++detailTicket;
     mail.source = source;
+    state.previewing = preview || (state.previewing && !markRead);
     state.selectedThreadId = tid;
     state.selectedMsgId = msgId || tid;
     $("view-mail").classList.add("mobile-detail-open");
@@ -1537,7 +1636,7 @@
         loadMessages().catch(() => {});
       }
     } catch (err) {
-      if (ticket === detailTicket) showToast(`Failed to load thread: ${err.message}`, "error");
+      if (ticket === detailTicket) showToast(`加载对话失败 · ${err.message}`, "error");
     }
   }
 
@@ -1602,8 +1701,13 @@
     const branch = latest.branch || first.branch || "";
     const repo = latest.repo || first.repo || "";
 
-    $("thread-subject").textContent = first.subject || latest.subject || "(no subject)";
-    $("thread-msg-count").textContent = msgs.length === 1 ? "1 message" : `${msgs.length} messages`;
+    const threaded = state.mailView === "all";
+    $("thread-subject").textContent = threaded ? threadSubject(msgs) : first.subject || latest.subject || "（无主题）";
+    const people = threaded ? threadParticipants(msgs) : [];
+    const count = `${msgs.length} 封`;
+    const label = people.length ? `${people.length} 人 · ${count}` : count;
+    $("thread-msg-count").textContent = state.previewing ? `${label} · 预览` : label;
+    $("thread-msg-count").title = people.join(", ");
 
     const ctx = replyContext;
     const external = !!ctx.peers;
@@ -1613,24 +1717,26 @@
       (ctx.team ? team.canReply(ctx, parent) : parent.from_agent === ctx.me || parent.to.includes(ctx.me) || parent.to.includes("all"))));
     $("reply-form").hidden = !canReply;
     $("reply-form").classList.toggle("mb-external", external);
+    for (const option of $("reply-type").options)
+      option.hidden = option.disabled = external && !externalKinds.has(option.value);
     for (const b of $$("#reply-type-pills .type-preset"))
       b.hidden = external && !externalKinds.has(b.dataset.type);
     $("mb-reply-note").hidden = !external;
     $("mb-reply-note").textContent = external ?
       (parent?.suggestion ? "请审核 AI 草稿 · " : "") + ctx.me + " → " + address + " · 全仓可见" : "";
     if (!mail.sending.has(ctx.key)) {
-      $("btn-reply-send").textContent = external ? "回复到 " + ctx.name : "Send Reply";
+      $("btn-reply-send").textContent = external ? "回复到 " + ctx.name : "发送回复";
       $("btn-reply-send").disabled = !canReply;
     }
     const metaParts = [];
     if (mail.id !== "internal") metaParts.push(`<span class="pill mb-source">${escapeHtml(mail.name(ctx.id))}</span>`);
     if (planId) {
       metaParts.push(
-        `<button type="button" class="pill pill-plan-link" data-jump-plan="${escapeHtml(planId)}">Plan: ${escapeHtml(planId)} &rarr;</button>`
+        `<button type="button" class="pill pill-plan-link" data-jump-plan="${escapeHtml(planId)}">计划 ${escapeHtml(planId)} &rarr;</button>`
       );
     }
-    if (repo) metaParts.push(`<span class="pill pill-branch">${escapeHtml(repo)}</span>`);
-    if (branch) metaParts.push(`<span class="pill pill-branch">${escapeHtml(branch)}</span>`);
+    if (repo && msgs.length > 1) metaParts.push(`<span class="pill pill-branch" title="代码仓库">${escapeHtml(repo)}</span>`);
+    if (branch && msgs.length > 1) metaParts.push(`<span class="pill pill-branch" title="分支">${escapeHtml(branch)}</span>`);
     $("thread-meta-chips").innerHTML = metaParts.join("");
 
     // Thread-level action buttons state (CRDT grow-only G-Set semantics: monotonic read/ack/archive)
@@ -1639,17 +1745,17 @@
     const allArchived = msgs.every((m) => m.is_archived);
 
     const btnRead = $("btn-thread-read");
-    btnRead.textContent = allRead ? "✓ Read" : "Mark Read";
+    btnRead.textContent = allRead ? "✓ 已读" : "标为已读";
     btnRead.disabled = allRead;
     btnRead.classList.toggle("active-state", allRead);
-    btnRead.title = allRead ? "All messages in thread are read" : "Mark all messages in thread as read";
+    btnRead.title = allRead ? "对话中的邮件均已读" : "将对话中的所有邮件标为已读";
 
     const pendingReply = !external && msgs.some(m => m.needs_reply && !m.is_acked);
     const btnAck = $("btn-thread-ack");
-    btnAck.textContent = allAcked ? "✓ Acked" : pendingReply ? "先回复" : "Ack";
+    btnAck.textContent = allAcked ? "✓ 已确认" : pendingReply ? "先回复" : "确认";
     btnAck.disabled = allAcked;
     btnAck.classList.toggle("active-state", allAcked);
-    btnAck.title = allAcked ? "All messages in thread are acknowledged" : "Acknowledge all messages in thread";
+    btnAck.title = allAcked ? "对话中的邮件均已确认" : "确认对话中的所有邮件";
 
     if (pendingReply) btnAck.title = "还有待回复的邮件。点击定位，回复后再确认。";
     if (!external && ctx.guided && parent?.needs_reply) {
@@ -1662,15 +1768,15 @@
     }
 
     const btnArchive = $("btn-thread-archive");
-    btnArchive.textContent = allArchived ? "✓ Archived" : "Archive";
+    btnArchive.textContent = allArchived ? "✓ 已归档" : "归档";
     btnArchive.disabled = allArchived;
     btnArchive.classList.toggle("active-state", allArchived);
-    btnArchive.title = allArchived ? "Thread is archived" : "Archive thread (E)";
+    btnArchive.title = allArchived ? "对话已归档" : "归档对话 (E)";
 
     const listEl = $("thread-messages");
     const prevScrollTop = listEl.scrollTop;
     listEl.innerHTML = msgs.map((m) => renderThreadMessageCard(m)).join("");
-    const mermaidPromise = external ? null : renderMermaidDiagrams(listEl);
+    const mermaidPromise = external || state.previewing ? null : renderMermaidDiagrams(listEl);
 
     updateReplyHint();
     renderReplyChips();
@@ -1700,21 +1806,21 @@
 
     const items = [];
     if (m.repo) {
-      items.push(`<span class="coord-item"><span class="coord-key">repo</span> <span class="coord-chip">${escapeHtml(m.repo)}</span></span>`);
+      items.push(`<span class="coord-item"><span class="coord-key">仓库</span> <span class="coord-chip">${escapeHtml(m.repo)}</span></span>`);
     }
     if (m.branch) {
-      items.push(`<span class="coord-item"><span class="coord-key">branch</span> <span class="coord-chip">${escapeHtml(m.branch)}</span></span>`);
+      items.push(`<span class="coord-item"><span class="coord-key">分支</span> <span class="coord-chip">${escapeHtml(m.branch)}</span></span>`);
     }
     if (m.commit) {
       const shortCommit = String(m.commit).slice(0, 10);
       items.push(
-        `<span class="coord-item"><span class="coord-key">commit</span> ` +
-        `<button type="button" class="coord-chip clickable" data-copy-text="${escapeHtml(m.commit)}" title="Copy full commit SHA">${escapeHtml(shortCommit)}</button></span>`
+        `<span class="coord-item"><span class="coord-key">提交</span> ` +
+        `<button type="button" class="coord-chip clickable" data-copy-text="${escapeHtml(m.commit)}" title="复制完整提交 SHA">${escapeHtml(shortCommit)}</button></span>`
       );
     }
     if (refs.length) {
       items.push(
-        `<span class="coord-item"><span class="coord-key">refs</span> ` +
+        `<span class="coord-item"><span class="coord-key">引用</span> ` +
         refs.map((r) => `<span class="coord-chip">${escapeHtml(r)}</span>`).join(" ") +
         `</span>`
       );
@@ -1727,10 +1833,10 @@
       const hidden = m.touched_files.slice(maxVisible);
       filesHtml =
         `<div class="coords-files">` +
-          `<span class="coord-key">files</span>` +
+          `<span class="coord-key">文件</span>` +
           visible.map((f) => `<span class="coord-chip">${escapeHtml(f)}</span>`).join("") +
           (hidden.length
-            ? `<details style="display:inline-block"><summary class="coord-chip clickable">+${hidden.length} more</summary>` +
+            ? `<details style="display:inline-block"><summary class="coord-chip clickable">另有 ${hidden.length} 项</summary>` +
               `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">` +
               hidden.map((f) => `<span class="coord-chip">${escapeHtml(f)}</span>`).join("") +
               `</div></details>`
@@ -1743,13 +1849,14 @@
 
   function renderThreadMessageCard(m) {
     const summary = replyContext?.team && team.directorySummary(m);
+    // Opening the workspace should not fetch images embedded in unread mail.
     const body = summary ? '<div class="team-summary">' + escapeHtml(summary) + '</div>'
-      : renderMarkdown(m.body, m.store_id !== "internal");
+      : renderMarkdown(m.body, m.store_id !== "internal" || state.previewing);
     const toHtml = m.to.length
-      ? `<span class="addr-label">To</span> ${m.to.map((r) => renderAgentBadge(r, "agent-sm")).join(" ")}`
+      ? `<span class="addr-label">收件人</span> ${m.to.map((r) => renderAgentBadge(r, "agent-sm")).join(" ")}`
       : "";
     const ccHtml = m.cc.length
-      ? `<span class="addr-label" style="margin-left:6px">Cc</span> ${m.cc.map((r) => renderAgentBadge(r, "agent-sm")).join(" ")}`
+      ? `<span class="addr-label" style="margin-left:6px">抄送</span> ${m.cc.map((r) => renderAgentBadge(r, "agent-sm")).join(" ")}`
       : "";
 
     return `
@@ -1759,7 +1866,7 @@
             <div class="thread-msg-sender-line">
               ${renderAgentBadge(m.from_agent)}
               ${m.from_node ? `<span class="node-tag">@${escapeHtml(m.from_node)}</span>` : ""}
-              ${m.is_read ? "" : `<span class="pill pill-type-plan">unread</span>`}
+              ${m.is_read ? "" : `<span class="pill pill-type-plan">未读</span>`}
             </div>
             <div class="thread-msg-addr">${toHtml}${ccHtml}</div>
           </div>
@@ -1768,20 +1875,20 @@
             <div class="thread-msg-pills">
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
-              ${m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : m.needs_reply ? `<span class="pill pill-expects">needs reply</span>` : ""}
+              ${m.needs_reply ? `<span class="pill pill-expects">待回复</span>` : m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : ""}
               ${
                 m.is_acked
-                  ? `<span class="pill pill-acked" title="Acknowledged">&#10003; acked</span>`
-                  : `<button type="button" class="btn btn-subtle btn-xs" data-msg-ack="${escapeHtml(m.id)}" title="${m.needs_reply && !replyContext?.peers ? "请先回复这封邮件，再确认" : "Acknowledge this message"}">${m.needs_reply && !replyContext?.peers ? "先回复" : "Ack"}</button>`
+                  ? `<span class="pill pill-acked" title="已确认">&#10003; 已确认</span>`
+                  : `<button type="button" class="btn btn-subtle btn-xs" data-msg-ack="${escapeHtml(m.id)}" title="${m.needs_reply && !replyContext?.peers ? "请先回复这封邮件，再确认" : "确认这封邮件"}">${m.needs_reply && !replyContext?.peers ? "先回复" : "确认"}</button>`
               }
             </div>
             <div class="thread-msg-time-row">
-              <span title="${escapeHtml(m.timestamp)}">${escapeHtml(formatExactTime(m.timestamp))} (${escapeHtml(relativeTime(m.timestamp))})</span>
+              <span title="${escapeHtml(m.timestamp)}">${escapeHtml(formatExactTime(m.timestamp))}</span>
             </div>
           </div>
         </div>
-        ${renderCodeCoordinates(m)}
         <div class="thread-msg-body markdown-body">${body}</div>
+        ${renderCodeCoordinates(m)}
       </article>`;
   }
 
@@ -1822,6 +1929,7 @@
         body: { agent: ctx.me, msg_ids: msgIds, ...patch },
       });
       if (ctx !== replyContext) return;
+      state.previewing = false;
       if (feedbackText) showToast(feedbackText, "success", 2200);
       await Promise.all([
         loadOverview(),
@@ -1834,12 +1942,17 @@
         showToast("尚未确认。请先回复标有「待回复」的邮件，发送成功后再点「确认」。", "warn", 6000);
         return;
       }
-      showToast(`Action failed: ${err.message}`, "error");
+      showToast(`操作失败 · ${err.message}`, "error");
     }
   }
 
   // Reply Chips & Submit
   function renderReplyChips() {
+    const to = state.reply.to.join("、");
+    const cc = state.reply.cc.length ? " · 抄送 " + state.reply.cc.join("、") : "";
+    const options = $("btn-reply-options");
+    options.title = "编辑收件人 · " + to + cc;
+    options.textContent = (to ? "发给 " + to : "添加收件人") + cc;
     renderChipList("reply-to-chips", state.reply.to, (val) => {
       state.reply.to = state.reply.to.filter((x) => x !== val);
       renderReplyChips();
@@ -1856,7 +1969,7 @@
     el.innerHTML = items
       .map(
         (v) =>
-          `<span class="recipient-chip">${escapeHtml(v)}<button type="button" data-remove-chip="${escapeHtml(v)}" aria-label="Remove ${escapeHtml(v)}">&times;</button></span>`
+          `<span class="recipient-chip">${escapeHtml(v)}<button type="button" data-remove-chip="${escapeHtml(v)}" aria-label="移除 ${escapeHtml(v)}">&times;</button></span>`
       )
       .join("");
     $$("button[data-remove-chip]", el).forEach((btn) => {
@@ -1865,8 +1978,11 @@
   }
 
   function syncReplyTypeButtons() {
+    $("reply-type").value = state.reply.type;
     $$("#reply-type-pills .type-preset").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.type === state.reply.type);
+      const selected = btn.dataset.type === state.reply.type;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-pressed", String(selected));
     });
   }
 
@@ -1891,7 +2007,7 @@
       const btn = $("btn-reply-send");
       mail.sending.add(ctx.key);
       btn.disabled = $("reply-body").disabled = true;
-      btn.textContent = "Sending…";
+      btn.textContent = "发送中…";
       try {
         const res = await mail.send(ctx, {
           to, subject: parent.subject.replace(/^(Re: )?/i, "Re: "), reply_to: ctx.parent,
@@ -1910,7 +2026,7 @@
       } finally {
         mail.sending.delete(ctx.key);
         btn.disabled = $("reply-body").disabled = false;
-        if (replyContext) btn.textContent = replyContext.peers ? "回复到 " + replyContext.name : "Send Reply";
+        if (replyContext) btn.textContent = replyContext.peers ? "回复到 " + replyContext.name : "发送回复";
       }
       return;
     }
@@ -1920,12 +2036,13 @@
 
     const body = $("reply-body").value.trim();
     if (!body) {
-      showToast("Please write a reply message.", "warn");
+      showToast("请填写回复正文", "warn");
       $("reply-body").focus();
       return;
     }
     if (!state.reply.to.length) {
-      showToast("Add at least one recipient in To.", "warn");
+      showToast("请填写收件人", "warn");
+      $("btn-reply-options").setAttribute("aria-expanded", "true");
       $("reply-to-input").focus();
       return;
     }
@@ -1938,7 +2055,7 @@
 
     const btn = $("btn-reply-send");
     btn.disabled = true;
-    btn.textContent = "Sending…";
+    btn.textContent = "发送中…";
 
     try {
       await apiRequest("/api/messages", {
@@ -1966,17 +2083,17 @@
       if (ctx !== replyContext) return;
       $("reply-body").value = "";
       replyContext = null;
-      showToast(ctx.guided ? "回复已发送，现在可以确认原邮件。" : "Reply sent", "success", 3200);
+      showToast(ctx.guided ? "回复已发送，现在可以确认原邮件。" : "回复已发送", "success", 3200);
       await Promise.all([
         openThread(state.selectedThreadId, state.selectedMsgId, { markRead: true, scrollToBottom: true }),
         loadMessages(),
         loadOverview(),
       ]);
     } catch (err) {
-      showToast(`Failed to send reply: ${err.message}`, "error", 5000);
+      showToast(`回复失败 · ${err.message}`, "error", 5000);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Send Reply";
+      btn.textContent = "发送回复";
     }
   }
 
@@ -2011,7 +2128,7 @@
     const container = $("sidebar-active-plans");
     const active = state.allPlans.filter((p) => p.status === "active");
     if (!active.length) {
-      container.innerHTML = `<div class="sidebar-empty-hint">No active plans</div>`;
+      container.innerHTML = `<div class="sidebar-empty-hint">暂无进行中的计划</div>`;
       return;
     }
     container.innerHTML = active
@@ -2019,12 +2136,12 @@
         const isFiltered = state.section === "mail" && state.filters.plan_id === p.plan_id;
         return `
           <div class="sidebar-plan-row ${isFiltered ? "active" : ""}">
-            <button type="button" class="sidebar-plan-btn" data-sidebar-filter-plan="${escapeHtml(p.plan_id)}" title="Filter mail by ${escapeHtml(p.plan_id)}">
+            <button type="button" class="sidebar-plan-btn" data-sidebar-filter-plan="${escapeHtml(p.plan_id)}" title="筛选计划邮件 ${escapeHtml(p.plan_id)}">
               <span class="plan-dot"></span>
               <span class="sidebar-plan-title">${escapeHtml(p.title)}</span>
               <span class="muted-count">${p.message_count}</span>
             </button>
-            <button type="button" class="icon-btn icon-btn-xs sidebar-plan-open" data-sidebar-open-plan="${escapeHtml(p.plan_id)}" title="Open plan workspace">&rarr;</button>
+            <button type="button" class="icon-btn icon-btn-xs sidebar-plan-open" data-sidebar-open-plan="${escapeHtml(p.plan_id)}" title="打开计划">&rarr;</button>
           </div>`;
       })
       .join("");
@@ -2032,18 +2149,19 @@
 
   function populatePlanSelects() {
     const optionsHtml =
-      `<option value="">All plans</option>` +
+      `<option value="">全部计划</option>` +
       state.allPlans
         .map((p) => `<option value="${escapeHtml(p.plan_id)}">${escapeHtml(p.plan_id)} — ${escapeHtml(p.title)}</option>`)
         .join("");
 
     const noneOptionsHtml =
-      `<option value="">None</option>` +
+      `<option value="">无</option>` +
       state.allPlans
         .map((p) => `<option value="${escapeHtml(p.plan_id)}">${escapeHtml(p.plan_id)} — ${escapeHtml(p.title)}</option>`)
         .join("");
 
     const fp = $("filter-plan");
+    fp.hidden = !state.allPlans.length;
     const fpVal = state.filters.plan_id;
     fp.innerHTML = optionsHtml;
     fp.value = fpVal;
@@ -2069,8 +2187,8 @@
     if (!state.plans.length) {
       container.innerHTML = `
         <div class="list-empty-state">
-          <p>No coding plans${state.plansStatusFilter ? ` with status "${escapeHtml(state.plansStatusFilter)}"` : ""} yet.</p>
-          <button type="button" class="btn btn-primary btn-xs" id="btn-inline-new-plan">+ New Plan</button>
+          <p>没有符合条件的计划</p>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-inline-new-plan">新建计划</button>
         </div>`;
       const btn = $("btn-inline-new-plan");
       if (btn) btn.addEventListener("click", openNewPlanModal);
@@ -2091,7 +2209,7 @@
             </div>
             <div class="plan-card-meta">
               ${p.repo ? `<span class="pill pill-branch">${escapeHtml(p.repo)}${p.branch ? ":" + escapeHtml(p.branch) : ""}</span>` : ""}
-              <span>${p.update_count} upd · ${p.message_count} mail · ${p.active_claim_count} claims</span>
+              <span>${p.update_count} 条更新 · ${p.message_count} 封邮件 · ${p.active_claim_count} 项占用</span>
               <span style="margin-left:auto">${escapeHtml(relativeTime(p.updated_at))}</span>
             </div>
             ${
@@ -2135,7 +2253,7 @@
         renderPlanDetail();
       }
     } catch (err) {
-      if (!silent) showToast(`Failed to load plan: ${err.message}`, "error");
+      if (!silent) showToast(`加载计划失败 · ${err.message}`, "error");
     }
   }
 
@@ -2168,13 +2286,13 @@
                   <button type="button" class="btn ${isOwn ? "btn-subtle" : "btn-danger-subtle"} btn-xs"
                           data-release-claim="${escapeHtml(c.claim_id)}"
                           data-claim-owner="${escapeHtml(c.agent_id)}">
-                    ${isOwn ? "Release" : "Force Release"}
+                    ${isOwn ? "释放" : "强制释放"}
                   </button>
                 </div>
               </div>`;
           })
           .join("")}</div>`
-      : `<p class="muted-hint" style="margin:0;font-size:12.5px">No active file claims linked to this plan.</p>`;
+      : `<p class="muted-hint" style="margin:0;font-size:12.5px">暂无关联的文件占用</p>`;
 
     const updatesHtml = p.updates.length
       ? `<div class="timeline">${p.updates
@@ -2184,10 +2302,10 @@
               <div class="timeline-item-head">
                 <div class="timeline-item-left">
                   ${renderAgentBadge(u.agent, "agent-sm")}
-                  ${u.status ? `<span>set status &rarr;</span> ${renderStatusPill(u.status)}` : ""}
+                  ${u.status ? `<span>状态更新为</span> ${renderStatusPill(u.status)}` : ""}
                   ${
                     u.add_participants.length
-                      ? `<span class="muted-hint">added ${u.add_participants.map((a) => renderAgentBadge(a, "agent-sm")).join(" ")}</span>`
+                      ? `<span class="muted-hint">新增成员 ${u.add_participants.map((a) => renderAgentBadge(a, "agent-sm")).join(" ")}</span>`
                       : ""
                   }
                 </div>
@@ -2197,7 +2315,7 @@
             </div>`
           )
           .join("")}</div>`
-      : `<p class="muted-hint" style="margin:0;font-size:12.5px">No plan updates posted yet.</p>`;
+      : `<p class="muted-hint" style="margin:0;font-size:12.5px">暂无计划更新</p>`;
 
     const threadsHtml = p.recent_messages.length
       ? `<div class="linked-threads-list">${p.recent_messages
@@ -2217,86 +2335,86 @@
             </div>`
           )
           .join("")}</div>`
-      : `<p class="muted-hint" style="margin:0;font-size:12.5px">No mail threads linked to this plan yet.</p>`;
+      : `<p class="muted-hint" style="margin:0;font-size:12.5px">暂无关联邮件</p>`;
 
     shell.innerHTML = `
       <div class="plan-hero-card">
         <div class="plan-hero-top">
           <div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <button type="button" class="icon-btn mobile-only" id="btn-plan-back" aria-label="Back to plans">&larr;</button>
+              <button type="button" class="icon-btn mobile-only" id="btn-plan-back" aria-label="返回计划列表">&larr;</button>
               <h2 class="plan-hero-title">${escapeHtml(p.title)}</h2>
               ${renderStatusPill(p.status)}
             </div>
             <div class="plan-hero-sub">
-              <button type="button" class="coord-chip clickable" data-copy-text="${escapeHtml(p.plan_id)}" title="Copy plan_id">${escapeHtml(p.plan_id)}</button>
+              <button type="button" class="coord-chip clickable" data-copy-text="${escapeHtml(p.plan_id)}" title="复制计划 ID">${escapeHtml(p.plan_id)}</button>
               ${p.repo ? `<span class="coord-chip">${escapeHtml(p.repo)}</span>` : ""}
               ${p.branch ? `<span class="coord-chip">${escapeHtml(p.branch)}</span>` : ""}
-              ${p.created_by ? `<span>by ${renderAgentBadge(p.created_by, "agent-sm")}</span>` : ""}
-              ${p.created_at ? `<span title="${escapeHtml(formatExactTime(p.created_at))}">created ${escapeHtml(relativeTime(p.created_at))}</span>` : ""}
+              ${p.created_by ? `<span>创建人 ${renderAgentBadge(p.created_by, "agent-sm")}</span>` : ""}
+              ${p.created_at ? `<span title="${escapeHtml(formatExactTime(p.created_at))}"创建于 ${escapeHtml(relativeTime(p.created_at))}</span>` : ""}
             </div>
           </div>
 
           <div class="plan-hero-actions">
-            <button type="button" class="btn btn-subtle btn-xs" id="btn-plan-filter-mail">View Plan Mail</button>
-            <button type="button" class="btn btn-subtle btn-xs" id="btn-plan-claim">+ Claim Files</button>
-            <button type="button" class="btn btn-primary btn-xs" id="btn-plan-compose">Mail @plan:${escapeHtml(p.plan_id)}</button>
+            <button type="button" class="btn btn-subtle btn-xs" id="btn-plan-filter-mail">查看关联邮件</button>
+            <button type="button" class="btn btn-subtle btn-xs" id="btn-plan-claim">申请占用</button>
+            <button type="button" class="btn btn-primary btn-xs" id="btn-plan-compose"给计划成员写信</button>
           </div>
         </div>
 
         <div class="plan-participants-strip">
-          <span class="addr-label">Participants</span>
+          <span class="addr-label">参与者</span>
           ${
             p.participants.length
               ? p.participants.map((a) => renderAgentBadge(a, "agent-sm")).join("")
-              : `<span class="muted-hint">None listed</span>`
+              : `<span class="muted-hint">暂无参与者</span>`
           }
         </div>
       </div>
 
       <div class="workspace-card">
         <div class="card-section-header">
-          <h3 class="card-section-title">Plan Specification (plan.md)</h3>
+          <h3 class="card-section-title">计划说明</h3>
         </div>
         <div class="markdown-body">${renderMarkdown(p.body)}</div>
       </div>
 
       <div class="workspace-card">
         <div class="card-section-header">
-          <h3 class="card-section-title">Active File Claims (${p.active_claims.length})</h3>
-          <button type="button" class="btn btn-subtle btn-xs" id="btn-plan-claim-inline">+ Acquire Claim</button>
+          <h3 class="card-section-title">文件占用（${p.active_claims.length}）</h3>
+          <button type="button" class="btn btn-subtle btn-xs" id="btn-plan-claim-inline">申请占用</button>
         </div>
         ${claimsHtml}
       </div>
 
       <div class="workspace-card">
         <div class="card-section-header">
-          <h3 class="card-section-title">Plan Updates Timeline (${p.updates.length})</h3>
+          <h3 class="card-section-title">计划更新（${p.updates.length}）</h3>
         </div>
         ${updatesHtml}
 
         <form id="plan-update-form" class="plan-update-form">
           <div class="plan-update-row">
-            <select id="plan-update-status" class="input input-sm" aria-label="Change plan status">
-              <option value="">Keep status (${escapeHtml(p.status)})</option>
-              <option value="active">Set: active</option>
-              <option value="paused">Set: paused</option>
-              <option value="done">Set: done</option>
-              <option value="archived">Set: archived</option>
+            <select id="plan-update-status" class="input input-sm" aria-label="更改计划状态">
+              <option value="">保持现状</option>
+              <option value="active">设为进行中</option>
+              <option value="paused">暂停</option>
+              <option value="done">完成</option>
+              <option value="archived">归档</option>
             </select>
-            <input id="plan-update-participants" type="text" class="input input-sm" placeholder="Add participants (comma-separated, optional)">
+            <input id="plan-update-participants" type="text" class="input input-sm" placeholder="新增参与者（选填，逗号分隔）">
           </div>
-          <textarea id="plan-update-note" class="textarea" rows="3" placeholder="Post a progress update, decision, or milestone check-in in Markdown…"></textarea>
+          <textarea id="plan-update-note" class="textarea" rows="3" placeholder="填写进度或决策，支持 Markdown"></textarea>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <span class="reply-as-hint">Posting as ${renderAgentBadge(state.persona, "agent-sm")}</span>
-            <button id="btn-plan-update-submit" type="submit" class="btn btn-primary btn-xs">Post Plan Update</button>
+            <span class="reply-as-hint">发布身份 ${renderAgentBadge(state.persona, "agent-sm")}</span>
+            <button id="btn-plan-update-submit" type="submit" class="btn btn-primary btn-xs">发布更新</button>
           </div>
         </form>
       </div>
 
       <div class="workspace-card">
         <div class="card-section-header">
-          <h3 class="card-section-title">Linked Mail Threads (${p.recent_messages.length})</h3>
+          <h3 class="card-section-title">关联邮件（${p.recent_messages.length}）</h3>
         </div>
         ${threadsHtml}
       </div>
@@ -2329,12 +2447,12 @@
       const status = $("plan-update-status").value || null;
       const add_participants = splitCsv($("plan-update-participants").value);
       if (!note && !status && !add_participants.length) {
-        showToast("Enter a note, status change, or participant to post an update.", "warn");
+        showToast("请填写更新内容、修改状态或添加参与者", "warn");
         return;
       }
       const btn = $("btn-plan-update-submit");
       btn.disabled = true;
-      btn.textContent = "Posting…";
+      btn.textContent = "发布中…";
       try {
         await apiRequest(`/api/plans/${encodeURIComponent(p.plan_id)}/updates`, {
           method: "POST",
@@ -2345,13 +2463,13 @@
             add_participants,
           },
         });
-        showToast("Plan update posted", "success");
+        showToast("已发布计划更新", "success");
         await Promise.all([openPlanDetail(p.plan_id), loadPlans(), loadAllPlansCatalog(), loadOverview()]);
       } catch (err) {
-        showToast(`Failed to post update: ${err.message}`, "error");
+        showToast(`发布更新失败 · ${err.message}`, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "Post Plan Update";
+        btn.textContent = "发布更新";
       }
     });
 
@@ -2364,7 +2482,7 @@
     state.filters.plan_id = planId;
     updateNavHighlight();
     showStageView("mail");
-    $("mail-view-title").textContent = `Plan: ${planId}`;
+    $("mail-view-title").textContent = VIEW_TITLES.all;
     loadMessages();
   }
 
@@ -2421,8 +2539,8 @@
     if (!state.peers.length) {
       grid.innerHTML = `
         <div class="workspace-card" style="grid-column:1/-1;text-align:center;padding:28px">
-          <p class="muted-hint" style="margin:0 0 12px">No peers have registered presence yet.</p>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-empty-register-peer">Register ${escapeHtml(state.persona)} Now</button>
+          <p class="muted-hint" style="margin:0 0 12px">暂无已登记的成员</p>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-empty-register-peer">登记 ${escapeHtml(state.persona)}</button>
         </div>`;
       const b = $("btn-empty-register-peer");
       if (b) b.addEventListener("click", quickRegisterCurrentPersona);
@@ -2438,7 +2556,7 @@
               ${renderAgentBadge(p.agent_id)}
               ${p.node ? `<span class="node-tag">@${escapeHtml(p.node)}</span>` : ""}
             </div>
-            <button type="button" class="btn btn-subtle btn-xs" data-message-peer="${escapeHtml(p.agent_id)}">Message</button>
+            <button type="button" class="btn btn-subtle btn-xs" data-message-peer="${escapeHtml(p.agent_id)}">写信</button>
           </div>
           ${p.role ? `<div class="peer-role">${escapeHtml(p.role)}</div>` : ""}
           ${p.note ? `<div class="peer-note">${escapeHtml(p.note)}</div>` : ""}
@@ -2453,7 +2571,7 @@
               : ""
           }
           <div class="peer-footer">
-            <span>Last seen</span>
+            <span>最近更新</span>
             <span title="${escapeHtml(formatExactTime(p.updated_at))}">${escapeHtml(relativeTime(p.updated_at) || "—")}</span>
           </div>
         </div>`
@@ -2463,12 +2581,11 @@
 
   function renderClaimTtlBadge(c) {
     if (!c.is_active) {
-      const label = c.status === "released" ? "released" : "expired";
-      return `<span class="pill pill-status-${label}">${label}</span>`;
+      return renderStatusPill(c.status === "released" ? "released" : "expired");
     }
     const rem = c.remaining_seconds != null ? c.remaining_seconds : 0;
     const cls = rem < 60 ? "ttl-crit" : rem < 300 ? "ttl-warn" : "";
-    return `<span class="ttl-badge ${cls}" data-claim-expires="${escapeHtml(c.expires_at)}" title="Expires ${escapeHtml(formatExactTime(c.expires_at))}">${escapeHtml(formatDurationRemaining(rem))}</span>`;
+    return `<span class="ttl-badge ${cls}" data-claim-expires="${escapeHtml(c.expires_at)}" title="到期时间 ${escapeHtml(formatExactTime(c.expires_at))}">${escapeHtml(formatDurationRemaining(rem))}</span>`;
   }
 
   function renderClaimsActiveConflicts() {
@@ -2481,7 +2598,7 @@
       return;
     }
     banner.innerHTML = `
-      <div class="conflict-banner-title">Overlapping Active Claim Conflicts (${conflicts.length})</div>
+      <div class="conflict-banner-title">文件占用冲突（${conflicts.length}）</div>
       ${conflicts
         .map((conf) => {
           const agents = (conf.agents || []).map((a) => renderAgentBadge(a, "agent-sm")).join(" vs ");
@@ -2494,7 +2611,7 @@
                 <span class="mono" style="font-weight:600">${escapeHtml(conf.repo || "")}</span>
                 ${agents}
               </div>
-              <div>Overlapping paths: ${overlaps}</div>
+              <div>重叠路径 · ${overlaps}</div>
             </div>`;
         })
         .join("")}
@@ -2508,8 +2625,8 @@
     if (!state.claims.length) {
       wrap.innerHTML = `
         <div class="list-empty-state">
-          <p>No ${state.claimsFilter.include_inactive ? "" : "active "}advisory file claims right now.</p>
-          <button type="button" class="btn btn-primary btn-xs" id="btn-empty-acquire-claim">+ Acquire Claim</button>
+          <p>暂无文件占用记录</p>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-empty-acquire-claim">申请占用</button>
         </div>`;
       const b = $("btn-empty-acquire-claim");
       if (b) b.addEventListener("click", () => openAcquireClaimModal());
@@ -2520,13 +2637,13 @@
       <table class="claims-table">
         <thead>
           <tr>
-            <th>Owner</th>
-            <th>Repo / Branch</th>
-            <th>Paths</th>
-            <th>Plan</th>
-            <th>Note</th>
-            <th>TTL / Status</th>
-            <th style="text-align:right">Actions</th>
+            <th>占用人</th>
+            <th>仓库 / 分支</th>
+            <th>路径</th>
+            <th>计划</th>
+            <th>备注</th>
+            <th>有效期 / 状态</th>
+            <th style="text-align:right">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -2565,7 +2682,7 @@
                         ? `<button type="button" class="btn ${isOwn ? "btn-subtle" : "btn-danger-subtle"} btn-xs"
                                    data-release-claim="${escapeHtml(c.claim_id)}"
                                    data-claim-owner="${escapeHtml(c.agent_id)}">
-                             ${isOwn ? "Release" : "Force Release"}
+                             ${isOwn ? "释放" : "强制释放"}
                            </button>`
                         : `<span class="muted-hint">—</span>`
                     }
@@ -2582,7 +2699,7 @@
     const force = !isOwn;
     if (force) {
       const ok = window.confirm(
-        `Force release active file claim owned by "${owner}"?\n\nUse this only if the owner is finished or stale.`
+        `强制释放 ${owner} 的文件占用？请先确认对方已结束编辑或占用已失效。`
       );
       if (!ok) return;
     }
@@ -2591,14 +2708,14 @@
         method: "POST",
         body: { agent: state.persona, force },
       });
-      showToast(force ? `Force-released claim from ${owner}` : "Claim released", "success");
+      showToast(force ? `已强制释放 ${owner} 的占用` : "已释放占用", "success");
       await Promise.all([
         loadOverview(),
         state.section === "peers" ? loadClaims() : Promise.resolve(),
         state.section === "plans" && state.selectedPlanId ? openPlanDetail(state.selectedPlanId, { silent: true }) : Promise.resolve(),
       ]);
     } catch (err) {
-      showToast(`Release failed: ${err.message}`, "error");
+      showToast(`释放占用失败 · ${err.message}`, "error");
     }
   }
 
@@ -2617,10 +2734,10 @@
           note: existing && existing.note ? existing.note : "Online via Agent Mail Web UI",
         },
       });
-      showToast(`Registered ${state.persona} presence`, "success");
+      showToast(`已登记 ${state.persona}`, "success");
       await Promise.all([loadPeers(), loadOverview()]);
     } catch (err) {
-      showToast(`Registration failed: ${err.message}`, "error");
+      showToast(`登记失败 · ${err.message}`, "error");
     }
   }
 
@@ -2689,9 +2806,9 @@
     const label = command === "/afk:on" ? "开启全局 AFK" : "关闭全局 AFK";
     const status = current ? (current.enabled ? "AFK 已开启" : "AFK 已关闭") : "AFK";
     el.textContent = error || (command ? label + " · 仅本机，不发送邮件"
-      : status + " · 在主题或 Refs 单填 /afk:on 或 /afk:off，无需收件人");
+      : status + " · 在主题或引用中单独填写 /afk:on 或 /afk:off，无需收件人");
     if (!btn.disabled && (error || command || btn.dataset.afk)) {
-      btn.textContent = error ? "检查 AFK 命令" : command ? label : "Send Message";
+      btn.textContent = error ? "检查 AFK 命令" : command ? label : "发送";
       if (error || command) btn.dataset.afk = "true";
       else delete btn.dataset.afk;
     }
@@ -2709,14 +2826,14 @@
     $("compose-form").classList.toggle("mb-external", external);
     $("mb-compose-note").hidden = !external;
     $("compose-quick-to").hidden = external;
-    $("btn-compose-submit").textContent = external ? "发送到 " + ctx.name : "Send Message";
+    $("btn-compose-submit").textContent = external ? "发送到 " + ctx.name : "发送";
     for (const o of $("compose-type").options)
       o.hidden = o.disabled = external && !externalKinds.has(o.value);
     const saved = mail.drafts.get(composeContext.key);
     if (saved) prefill = saved;
     team.renderTargets(ctx, prefill.to?.[0]);
     state.composeTo = dedupeList(prefill.to || []);
-    $("compose-from-pill").outerHTML = `<span id="compose-from-pill" class="agent-badge ${getAgentStyle(ctx.me).className}" ${getAgentStyle(ctx.me).styleAttr}>from: ${escapeHtml(ctx.me)}</span>`;
+    $("compose-from-pill").outerHTML = `<span id="compose-from-pill" class="agent-badge ${getAgentStyle(ctx.me).className}" ${getAgentStyle(ctx.me).styleAttr}>发件人 ${escapeHtml(ctx.me)}</span>`;
     $("compose-to-input").value = "";
     $("compose-cc").value = (prefill.cc || []).join(", ");
     $("compose-plan").value = prefill.plan_id || state.filters.plan_id || "";
@@ -2801,7 +2918,7 @@
       if (!subject || !body.trim()) return showToast("请填写主题和正文", "warn");
       mail.sending.add(ctx.key);
       btn.disabled = true;
-      btn.textContent = "Sending…";
+      btn.textContent = "发送中…";
       const fields = ["team-to-filter","mb-recipient","compose-type","compose-subject","compose-body","compose-expects-reply"];
       fields.forEach(id => $(id).disabled = true);
       try {
@@ -2865,19 +2982,19 @@
 
     const subject = $("compose-subject").value.trim();
     if (!state.composeTo.length) {
-      showToast("Select or enter at least one recipient in To.", "warn");
+      showToast("请选择或填写收件人", "warn");
       $("compose-to-input").focus();
       return;
     }
     if (!subject) {
-      showToast("Subject is required.", "warn");
+      showToast("请填写主题", "warn");
       $("compose-subject").focus();
       return;
     }
 
     const btn = $("btn-compose-submit");
     btn.disabled = true;
-    btn.textContent = "Sending…";
+    btn.textContent = "发送中…";
 
     try {
       const res = await apiRequest("/api/messages", {
@@ -2903,17 +3020,17 @@
       });
       btn.disabled = false;
       closeModal("modal-compose", true);
-      showToast("Message sent", "success");
+      showToast("邮件已发送", "success");
       const created = normMessage(res.message);
       await Promise.all([loadOverview(), loadMessages()]);
       if (mail.id === ctx.id && state.section === "mail" && created.thread_id) {
         openThread(created.thread_id, created.id, { markRead: true });
       }
     } catch (err) {
-      showToast(`Send failed: ${err.message}`, "error", 5000);
+      showToast(`发送失败 · ${err.message}`, "error", 5000);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Send Message";
+      btn.textContent = "发送";
     }
   }
 
@@ -2946,12 +3063,12 @@
     e.preventDefault();
     const title = $("plan-title").value.trim();
     if (!title) {
-      showToast("Plan title is required.", "warn");
+      showToast("请填写计划标题", "warn");
       return;
     }
     const btn = $("btn-plan-submit");
     btn.disabled = true;
-    btn.textContent = "Creating…";
+    btn.textContent = "创建中…";
 
     try {
       const res = await apiRequest("/api/plans", {
@@ -2969,14 +3086,14 @@
       });
       closeModal("modal-new-plan");
       const created = normPlan(res.plan);
-      showToast(`Created plan ${created.plan_id}`, "success");
+      showToast(`已创建计划 ${created.plan_id}`, "success");
       await Promise.all([loadOverview(), loadAllPlansCatalog()]);
       jumpToPlan(created.plan_id);
     } catch (err) {
-      showToast(`Failed to create plan: ${err.message}`, "error", 5000);
+      showToast(`创建计划失败 · ${err.message}`, "error", 5000);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Create Plan";
+      btn.textContent = "创建计划";
     }
   }
 
@@ -2996,12 +3113,12 @@
     e.preventDefault();
     const agent = $("peer-agent").value.trim();
     if (!agent) {
-      showToast("Agent ID is required.", "warn");
+      showToast("请填写成员 ID", "warn");
       return;
     }
     const btn = $("btn-peer-submit");
     btn.disabled = true;
-    btn.textContent = "Saving…";
+    btn.textContent = "保存中…";
 
     try {
       await apiRequest("/api/peers/register", {
@@ -3015,13 +3132,13 @@
         },
       });
       closeModal("modal-register-peer");
-      showToast(`Updated presence for ${agent}`, "success");
+      showToast(`已更新 ${agent} 的状态`, "success");
       await Promise.all([loadPeers(), loadOverview()]);
     } catch (err) {
-      showToast(`Failed to register peer: ${err.message}`, "error", 5000);
+      showToast(`登记成员失败 · ${err.message}`, "error", 5000);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Save Presence";
+      btn.textContent = "保存状态";
     }
   }
 
@@ -3051,14 +3168,14 @@
     const repo = $("claim-repo").value.trim();
     const paths = splitCsv($("claim-paths").value);
     if (!agent || !repo || !paths.length) {
-      showToast("Agent, repo, and at least one file/glob path are required.", "warn");
+      showToast("请填写成员、仓库和至少一条路径", "warn");
       return;
     }
 
     const btn = force ? $("btn-claim-force") : $("btn-claim-submit");
     const origText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = force ? "Overriding…" : "Acquiring…";
+    btn.textContent = force ? "强制申请中…" : "申请中…";
 
     try {
       await apiRequest("/api/claims", {
@@ -3075,7 +3192,7 @@
         },
       });
       closeModal("modal-acquire-claim");
-      showToast(force ? "Claim acquired (forced override)" : "File claim acquired", "success");
+      showToast(force ? "已强制申请占用" : "已申请文件占用", "success");
       await Promise.all([
         loadOverview(),
         state.section === "peers" ? loadClaims() : Promise.resolve(),
@@ -3085,7 +3202,7 @@
       if (err.status === 409 && err.data && (err.data.code === "claim_conflict" || Array.isArray(err.data.conflicts))) {
         renderClaimConflictBanner(err.data);
       } else {
-        showToast(`Failed to acquire claim: ${err.message}`, "error", 5000);
+        showToast(`申请占用失败 · ${err.message}`, "error", 5000);
       }
     } finally {
       btn.disabled = false;
@@ -3097,15 +3214,15 @@
     const banner = $("claim-conflict-banner");
     const conflicts = (data.conflicts || []).map(normClaim);
     banner.innerHTML = `
-      <div class="conflict-banner-title">Overlapping Active Lease Conflict</div>
-      <div>${escapeHtml(data.error || "Another agent already holds an active lease overlapping these paths.")}</div>
+      <div class="conflict-banner-title">文件占用冲突</div>
+      <div>${escapeHtml(data.error || "部分路径已被其他成员占用。")}</div>
       ${conflicts
         .map(
           (c) => `
           <div class="conflict-item">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
               <div>${renderAgentBadge(c.agent_id, "agent-sm")} ${c.node ? `<span class="node-tag">@${escapeHtml(c.node)}</span>` : ""}</div>
-              <span class="node-tag">expires ${escapeHtml(formatExactTime(c.expires_at))}</span>
+              <span class="node-tag">到期时间 ${escapeHtml(formatExactTime(c.expires_at))}</span>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:4px">
               ${c.paths.map((p) => `<span class="coord-chip">${escapeHtml(p)}</span>`).join("")}
@@ -3132,9 +3249,10 @@
   function updatePollIndicator(status) {
     const btn = $("btn-poll-toggle");
     const label = $("poll-label");
+    btn.setAttribute("aria-pressed", String(!state.pollingPaused));
     btn.classList.toggle("paused", state.pollingPaused);
     btn.classList.toggle("syncing", status === "syncing");
-    label.textContent = state.pollingPaused ? "Paused" : "Live";
+    label.textContent = state.pollingPaused ? "已暂停" : "自动刷新";
   }
 
   async function refreshAll({ markRead = false } = {}) {
@@ -3211,7 +3329,7 @@
         if (Number.isNaN(exp)) return;
         const rem = Math.max(0, Math.floor((exp - Date.now()) / 1000));
         if (rem <= 0) {
-          el.textContent = "expired";
+          el.textContent = "已过期";
           el.className = "pill pill-status-expired";
         } else {
           el.textContent = formatDurationRemaining(rem);
@@ -3244,6 +3362,7 @@
     $("btn-theme-toggle").addEventListener("click", toggleTheme);
     $("btn-sync-now").addEventListener("click", triggerSync);
     $("btn-compose").addEventListener("click", () => openComposeModal());
+    $("btn-mobile-compose").addEventListener("click", () => openComposeModal());
     $("brand-home").addEventListener("click", () => navigate("mail:attention"));
 
     $("btn-sidebar-toggle").addEventListener("click", () => {
@@ -3255,7 +3374,7 @@
     $("btn-poll-toggle").addEventListener("click", () => {
       state.pollingPaused = !state.pollingPaused;
       updatePollIndicator("idle");
-      showToast(state.pollingPaused ? "Auto-refresh paused" : "Auto-refresh resumed (5s)", "info", 1800);
+      showToast(state.pollingPaused ? "已暂停自动刷新" : "已恢复自动刷新（5 秒）", "info", 1800);
       if (!state.pollingPaused) pollTick();
     });
 
@@ -3356,6 +3475,12 @@
     $("btn-clear-filters").addEventListener("click", clearMailFilters);
 
     // Mail list click delegation
+    $("mail-list").addEventListener("keydown", (e) => {
+      if (e.target.matches(".msg-card") && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
     $("mail-list").addEventListener("click", (e) => {
       const planJump = e.target.closest("[data-jump-plan]");
       if (planJump) {
@@ -3385,19 +3510,19 @@
     $("btn-thread-read").addEventListener("click", () => {
       const ids = state.threadMessages.filter((m) => !m.is_read).map((m) => m.id);
       if (!ids.length) return;
-      updateMessagesState(ids, { read: true }, "Marked thread read");
+      updateMessagesState(ids, { read: true }, "已标为已读");
     });
 
     $("btn-thread-ack").addEventListener("click", () => {
       const ids = state.threadMessages.filter((m) => !m.is_acked).map((m) => m.id);
       if (!ids.length) return;
-      updateMessagesState(ids, { ack: true, read: true }, "Thread acknowledged");
+      updateMessagesState(ids, { ack: true, read: true }, "已确认对话");
     });
 
     $("btn-thread-archive").addEventListener("click", () => {
       const ids = state.threadMessages.filter((m) => !m.is_archived).map((m) => m.id);
       if (!ids.length) return;
-      updateMessagesState(ids, { archive: true, read: true }, "Archived thread");
+      updateMessagesState(ids, { archive: true, read: true }, "已归档");
     });
 
     $("btn-thread-refresh").addEventListener("click", () => {
@@ -3417,8 +3542,8 @@
         const pre = copyCodeBtn.closest(".md-code-block")?.querySelector("pre code");
         if (pre && navigator.clipboard) {
           navigator.clipboard.writeText(pre.textContent || "").then(() => {
-            copyCodeBtn.textContent = "Copied";
-            setTimeout(() => (copyCodeBtn.textContent = "Copy"), 1400);
+            copyCodeBtn.textContent = "已复制";
+            setTimeout(() => (copyCodeBtn.textContent = "复制"), 1400);
           });
         }
         return;
@@ -3430,8 +3555,8 @@
         const srcCode = copyMermaidBtn.closest(".md-mermaid-block")?.querySelector(".md-mermaid-source code");
         if (srcCode && navigator.clipboard) {
           navigator.clipboard.writeText(srcCode.textContent || "").then(() => {
-            copyMermaidBtn.textContent = "Copied";
-            setTimeout(() => (copyMermaidBtn.textContent = "Copy"), 1400);
+            copyMermaidBtn.textContent = "已复制";
+            setTimeout(() => (copyMermaidBtn.textContent = "复制"), 1400);
           });
         }
         return;
@@ -3445,7 +3570,7 @@
         if (srcPre) {
           const isOpen = !srcPre.hidden;
           srcPre.hidden = isOpen;
-          toggleMermaidBtn.textContent = isOpen ? "Source" : "Hide Source";
+          toggleMermaidBtn.textContent = isOpen ? "源码" : "收起源码";
           toggleMermaidBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
         }
         return;
@@ -3456,7 +3581,7 @@
       if (copyTextBtn) {
         const txt = copyTextBtn.dataset.copyText;
         if (txt && navigator.clipboard) {
-          navigator.clipboard.writeText(txt).then(() => showToast(`Copied: ${txt}`, "info", 1600));
+          navigator.clipboard.writeText(txt).then(() => showToast(`已复制 ${txt}`, "info", 1600));
         }
         return;
       }
@@ -3465,7 +3590,7 @@
       const msgAckBtn = e.target.closest("[data-msg-ack]");
       if (msgAckBtn) {
         const id = msgAckBtn.dataset.msgAck;
-        updateMessagesState([id], { ack: true, read: true }, "Message acknowledged");
+        updateMessagesState([id], { ack: true, read: true }, "已确认邮件");
         return;
       }
 
@@ -3511,6 +3636,14 @@
     });
 
     // Inline Quick Reply Composer
+    $("btn-reply-options").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      btn.setAttribute("aria-expanded", String(btn.getAttribute("aria-expanded") !== "true"));
+    });
+    $("reply-type").addEventListener("change", (e) => {
+      state.reply.type = e.target.value;
+      syncReplyTypeButtons();
+    });
     $("reply-type-pills").addEventListener("click", (e) => {
       const btn = e.target.closest(".type-preset");
       if (!btn) return;
@@ -3657,6 +3790,7 @@
 
     // Global Keyboard Shortcuts
     document.addEventListener("keydown", (e) => {
+      if ($("room")?.open) return;
       if (e.key === "Escape") {
         if (hasOpenModal()) {
           $$(".modal-overlay:not([hidden])").forEach(m => closeModal(m.id));
@@ -3734,6 +3868,18 @@
   // --------------------------------------------------------------------------
   async function init() {
     $("filter-type").add(new Option("任务", "tasks"));
+    for (const btn of $$("#reply-type-pills .type-preset")) {
+      $("reply-type").add(new Option(btn.textContent, btn.dataset.type));
+    }
+    if (isWeb) {
+      const search = document.querySelector("#mail-list-pane .search-box");
+      const placeSearch = () => {
+        if (desktop.matches) $("mail-search-slot").append(search);
+        else $("mail-list-pane").querySelector(".filter-bar").before(search);
+      };
+      placeSearch();
+      desktop.addEventListener("change", placeSearch);
+    }
     window.addEventListener("online", () => syncMailbox(true));
     window.addEventListener("am-bar-ready", () => {
       if (mail.picker.isConnected) document.querySelector("#am-bar .am-role").after(mail.picker);
@@ -3756,10 +3902,21 @@
       } else {
         await Promise.all([loadOverview(), loadAllPlansCatalog(), loadPeers(), loadMessages()]);
       }
-      // If Needs Attention is empty on first load, stay on Needs Attention
-      // so user sees the clean inbox-zero state.
+      // The combined list is a read-only entry point. Do not open a thread on arrival.
+      const first = state.messages[0];
+      if (location.hash === "#all-mail" && state.mailView === "attention" && !state.selectedThreadId) {
+        if (mail.picker.isConnected) {
+          state.mailView = "all";
+          switchMailbox("all");
+        } else {
+          navigate("mail:all");
+        }
+      } else if (isWeb && desktop.matches && first && state.section === "mail" &&
+          state.mailView === "attention" && mail.id === "internal" && !state.selectedMsgId && !hasMailFilters()) {
+        await openThread(first.thread_id, first.id, { markRead: false, preview: true });
+      }
     } catch (err) {
-      showToast(`Unable to connect to Agent Mail API: ${err.message}`, "error", 6000);
+      showToast(`连接 Amail 失败 · ${err.message}`, "error", 6000);
     }
 
     startTimers();

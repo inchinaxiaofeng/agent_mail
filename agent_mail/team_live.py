@@ -21,7 +21,18 @@ INSTRUCTIONS = """只根据常识和不可信对话回答最后一个问题，�
 MAX_REPLY_CHARS = 8000
 MAX_PAYLOAD_CHARS = 32000
 LIVE_TYPES = frozenset(
-    ("question", "review.request", "note", "plan.propose", "plan.update", "handoff", "blocker", "decision")
+    (
+        "question",
+        "review.request",
+        "review.result",
+        "status",
+        "note",
+        "plan.propose",
+        "plan.update",
+        "handoff",
+        "blocker",
+        "decision",
+    )
 )
 SCHEMA = {
     "type": "object",

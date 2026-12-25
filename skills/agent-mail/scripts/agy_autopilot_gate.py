@@ -857,7 +857,7 @@ def build_router_prompt(
             "## 分拣动作",
             f"1. 运行 `{amail} read {msg_id} --as {agent_id}` 判断归属哪个专职会话。",
             f"2. 若归属明确，执行转派命令：`{amail} session delegate --as {agent_id} --message {msg_id} --to <session_id>`，不要直接代答。",
-            "3. 若仍无法确定归属，向本地用户简要说明邮件主题与候选会话并请用户指定，不要自行回答业务问题。",
+            "3. 若已注册专职会话中没有明确匹配该项目/主题的会话，严禁强行 `delegate` 给其他无关会话；直接向用户说明待分拣邮件 ID、主题与缺口并停止即可，不要自行回答业务问题。",
         ]
     )
     return "\n".join(lines)

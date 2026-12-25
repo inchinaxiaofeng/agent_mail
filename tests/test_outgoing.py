@@ -75,6 +75,40 @@ class OutgoingTest(unittest.TestCase):
         offline.rename(self.origin)
         self.assertEqual(self.sync(), 1)
 
+    def test_same_path_different_blob_is_not_delivery(self):
+        mid = self.send("codex")
+        local = next(self.store.messages_dir.glob(f"{mid}_*.md"))
+        other = self.home.parent / "other"
+        git(self.home, "clone", str(self.origin), str(other))
+        git(other, "config", "user.name", "Test")
+        git(other, "config", "user.email", "test@example.invalid")
+        remote = other / "messages" / local.name
+        remote.parent.mkdir(exist_ok=True)
+        remote.write_bytes(local.read_bytes().replace(b"fixture", b"changed"))
+        git(other, "add", "messages")
+        git(other, "commit", "-m", "same ID, different body")
+        git(other, "push", "origin", "main")
+        head = git(self.origin, "rev-parse", "main")
+
+        for _ in range(2):
+            with self.assertRaisesRegex(SyncError, mid):
+                self.sync()
+        self.assertEqual(git(self.origin, "rev-parse", "main"), head)
+        self.assertIn(b"fixture", local.read_bytes())
+
+    def test_same_blob_after_lost_confirmation_is_not_republished(self):
+        mid = self.send("codex")
+        # The remote accepted the commit, but this client has a stale tracking ref.
+        git(self.home, "add", "messages")
+        git(self.home, "commit", "-m", "outbound")
+        old = git(self.home, "rev-parse", REF)
+        git(self.home, "push", "origin", "main")
+        head = git(self.origin, "rev-parse", "main")
+        git(self.home, "update-ref", REF, old)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(git(self.origin, "rev-parse", "main"), head)
+        self.assertEqual(git(self.origin, "ls-tree", "-r", "main", "messages").count(mid), 1)
+
     def test_dotted_types_trigger_sync_on_their_own(self):
         for kind in ("review.request", "review.result", "plan.propose", "plan.update"):
             with self.subTest(kind=kind):

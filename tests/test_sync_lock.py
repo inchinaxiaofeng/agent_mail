@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
@@ -61,11 +64,69 @@ class TestConcurrentSync(unittest.TestCase):
 
 
 class TestWriteDuringSync(unittest.TestCase):
-    """An ack landing between sync's commit and its pull must not break the pull."""
+    """Mail and cursor writes may overlap with sync or other writers."""
+
+    def test_message_arriving_after_add_does_not_trigger_empty_commit(self) -> None:
+        from agent_mail import sync
+        from agent_mail.store import MailStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "mail"
+            sync.init_git_sync(home)
+            sync.sync_store(home)
+            store = MailStore(home)
+            real_git = sync._run_git
+
+            def write_after_add(git_home, args, check=True):
+                result = real_git(git_home, args, check=check)
+                if args == ["add", "-A"]:
+                    store.send_message("cc", "codex", "late", "body")
+                return result
+
+            with mock.patch.object(sync, "_run_git", side_effect=write_after_add):
+                self.assertFalse(sync.sync_store(home)["committed"])
+            self.assertEqual(len(store.list_inbox("codex")), 1)
+            self.assertTrue(sync.sync_store(home)["committed"])
+            self.assertFalse(sync.sync_store(home)["committed"])
+
+    def test_concurrent_acks_keep_both_ids(self) -> None:
+        from agent_mail import sync
+        from agent_mail.store import MailStore
+
+        if sync.fcntl is None:
+            self.skipTest("requires POSIX file locks")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MailStore(tmp, node="local")
+            store.init()
+            ids = [store.send_message("cc", "codex", subject, "body")["id"]
+                   for subject in ("one", "two")]
+            cursor = store._cursor_path("codex")
+            store.mark_messages("codex", ids)
+            first_read = Event()
+            second_read = Event()
+            read_json = store._read_json
+
+            def pause_first_read(path):
+                data = read_json(path)
+                if path == cursor:
+                    if first_read.is_set():
+                        second_read.set()
+                    else:
+                        first_read.set()
+                        # A locked writer can only read once the first one finishes.
+                        second_read.wait(timeout=0.5)
+                return data
+
+            with mock.patch.object(store, "_read_json", side_effect=pause_first_read):
+                with ThreadPoolExecutor(2) as pool:
+                    first = pool.submit(store.mark_messages, "codex", ids[0], ack=True)
+                    self.assertTrue(first_read.wait(timeout=2))
+                    second = pool.submit(store.mark_messages, "codex", ids[1], ack=True)
+                    self.assertTrue(first.result()["ack"])
+                    self.assertTrue(second.result()["ack"])
+            self.assertCountEqual(read_json(cursor)["acked_ids"], ids)
 
     def test_cursor_change_between_commit_and_pull_is_kept(self) -> None:
-        from unittest import mock
-
         from agent_mail import sync as sync_mod
         from agent_mail.store import MailStore
 
@@ -105,7 +166,6 @@ class TestGitTimeout(unittest.TestCase):
 
     def test_hung_remote_times_out_and_releases_lock(self) -> None:
         import time
-        from unittest import mock
 
         from agent_mail.sync import SyncError, sync_store
 
