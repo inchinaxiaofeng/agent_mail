@@ -129,6 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    room = sub.add_parser("room", help="Preview a GitHub issue or comment without posting")
+    room.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output compact JSON")
+    room.add_argument("--pretty", action="store_true", default=argparse.SUPPRESS, help="Output full JSON")
+    room.add_argument("url", help="GitHub issue URL, optionally ending in #issuecomment-ID")
+    room.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
+
     p_afk = sub.add_parser("afk", parents=[common], help="Show local AFK status")
     p_afk.add_argument("action", choices=["status"])
     for command in ("/afk:on", "/afk:off"):
@@ -898,6 +904,16 @@ def _dispatch(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     home = getattr(args, "home", None)
     node = getattr(args, "node", None)
+    if args.command == "room":
+        from . import issue_room
+        if args.mailbox or home or node:
+            raise ValueError("room uses an explicit GitHub link, not a mailbox or mail home")
+        result = issue_room.preview(args.url, sys.stdin if args.draft else None)
+        if as_json or pretty:
+            _print_json(result, pretty=pretty)
+        else:
+            print(issue_room.render(result))
+        return 0
     store = MailStore(home=home, node=node)
 
     def _emit_json(data: Any) -> None:
