@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 from . import team as directory
@@ -300,25 +301,54 @@ def sync(box, pull_only=False, bootstrap=False):
 
     store = open_box(box)
     with _sync_lock(store.home):
+        recover_intent(store)
         return Exchange(box, store).run(
             pull_only or bool(box.get("observe")), bootstrap
         )
 
 
-def deliver(box, msg):
-    # Persist the explicit send intent. Never publish a file just because it exists.
-    store = open_box(box)
-    queue = store.tmp_dir / "outbox.json"
-    pending = json.loads(queue.read_text()) if queue.exists() else {}
+def read_intent(store):
+    intent = store.tmp_dir / "send-intent.json"
+    if not intent.exists():
+        return None
+    require(not intent.is_symlink(), "Unsafe send intent")
+    record = json.loads(intent.read_text())
+    name = record["name"]
+    mid = name.split("_", 1)[0]
+    require(record["store_id"] == store.mailbox["store_id"] and ID.fullmatch(mid)
+            and re.fullmatch(r"[A-Z0-9]{26}_[a-z0-9_-]+\.md", name), "Invalid send intent")
+    path = store.messages_dir / name
+    require(not path.is_symlink(), "Unsafe pending message")
+    return mid, path, record["digest"]
+
+
+def recover_intent(store):
+    """Complete an interrupted outbox write under sync.lock. Never adopt orphan files."""
     from .exchange import digest
 
-    _, path = store._resolve_message(msg["id"])
-    pending[msg["id"]] = digest(path.read_bytes())
-    store._atomic_write_json(queue, pending)
+    record = read_intent(store)
+    if not record:
+        return
+    mid, path, expected = record
+    if path.exists():
+        require(path.is_file() and digest(path.read_bytes()) == expected, "Pending message changed")
+        queue = store.tmp_dir / "outbox.json"
+        pending = json.loads(queue.read_text()) if queue.exists() else {}
+        require(pending.get(mid, expected) == expected, "Conflicting send intent")
+        pending[mid] = expected
+        store._atomic_write_json(queue, pending)
+    # If the process died before publishing the message file, there is nothing to enqueue.
+    (store.tmp_dir / "send-intent.json").unlink()
+
+
+def deliver(store, msg):
+    box = store.mailbox
     try:
         from .exchange import Exchange
 
+        require(get(box["alias"]) == box, "Mailbox changed")
+        recover_intent(store)
         Exchange(box, store).run()
         return dict(tag(box, msg), delivery="verified")
-    except (ValidationError, OSError, ValueError) as exc:
+    except (ValidationError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return dict(tag(box, msg), delivery="pending", error=str(exc)[:200])
