@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .team import address, check
-from .live_platform import check_windows_parent, private_file
+from .live_platform import private_directory, private_file
 
 PUBLIC = "amail:key:"
 SIGNATURE = "amail:sig:"
@@ -50,8 +50,7 @@ def account_key(owner):
     check(address("human@" + owner), "Invalid owner")
     root = config().parent / "signing"
     key = root / (owner + ".pem")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    check_windows_parent(key)
+    private_directory(root)
     with _sync_lock(root):
         if not key.exists():
             data = openssl("genpkey", "-algorithm", "Ed25519")

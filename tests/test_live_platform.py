@@ -22,7 +22,7 @@ class LivePlatform(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "test 用户"
-        self.root.mkdir(mode=0o700)
+        platform.private_directory(self.root)
 
     def test_team_signature_roundtrip(self):
         from agent_mail import team_signing

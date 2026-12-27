@@ -19,10 +19,45 @@ def runtime_env():
     return {k: v for k, v in os.environ.items() if k.upper() in allow}
 
 
+def _windows_user():
+    import win32api
+    import win32security as security
+
+    token = security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
+    try:
+        return security.GetTokenInformation(token, security.TokenUser)[0]
+    finally:
+        token.Close()
+
+
+def private_directory(path):
+    """Provision a new directory without inherited grants. Never change an existing ACL."""
+    if os.name != "nt":
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
+    import pywintypes
+    import win32file
+    import win32security as security
+
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        user = security.ConvertSidToStringSid(_windows_user())
+        attrs = pywintypes.SECURITY_ATTRIBUTES()
+        attrs.SECURITY_DESCRIPTOR = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            f"D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1
+        )
+        try:
+            win32file.CreateDirectory(str(path), attrs)
+        except pywintypes.error as exc:
+            if exc.winerror != 183:  # another receiver may have created it
+                raise
+    if not path.is_dir() or not _windows_private(path):
+        raise ValidationError("Use a private NTFS user directory for Agent Mail")
+
+
 def _windows_private(path):
     # POSIX permission bits on NTFS do not describe other users' access.
     import pywintypes
-    import win32api
     import win32security as security
 
     try:
@@ -31,11 +66,7 @@ def _windows_private(path):
         desc = security.GetFileSecurity(
             str(path), security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
         )
-        with_token = security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
-        try:
-            me = security.GetTokenInformation(with_token, security.TokenUser)[0]
-        finally:
-            with_token.Close()
+        me = _windows_user()
         sid = security.ConvertSidToStringSid
         allowed = {sid(me), "S-1-5-18", "S-1-5-32-544"}  # self, SYSTEM, local administrators
         acl = desc.GetSecurityDescriptorDacl()
@@ -61,13 +92,8 @@ def private_file(path):
     return info.st_uid == os.getuid() and not info.st_mode & 0o077
 
 
-def check_windows_parent(path):
-    if os.name == "nt" and not _windows_private(path.parent):
-        raise ValidationError("Use a private NTFS user directory for Agent Mail")
-
-
 def ensure_private_file(path, *, touch=False):
-    check_windows_parent(path)
+    private_directory(path.parent)
     if path.is_symlink() or (os.name == "nt" and path.exists() and not private_file(path)):
         raise ValidationError("Unsafe local file permissions")
     fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)

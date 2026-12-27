@@ -145,7 +145,6 @@ def review_action(store, body):
         if action == "review-preview":
             return {"body": msg.body}
         markers = store.tmp_dir / "web-reviewed"
-        markers.mkdir(mode=0o700, exist_ok=True)
         # Each version has its own marker, so parallel reviews cannot erase one another.
         ensure_private_file(markers / item["version"])
         return {"ok": True}

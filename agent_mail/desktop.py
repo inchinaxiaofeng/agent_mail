@@ -139,7 +139,6 @@ class Desktop:
         if readonly:
             require(self.path.is_file() and not self.path.is_symlink(), "No local Desktop registry")
             return
-        root.mkdir(mode=0o700, exist_ok=True)
         ensure_private_file(self.path)
         with closing(self.connect()) as db:
             db.executescript(SCHEMA)
