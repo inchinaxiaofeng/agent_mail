@@ -1602,4 +1602,7 @@ class ExternalStore(MailStore):
         from .mailboxes import deliver, recover_intent
         recover_intent(self)
         msg = super().send_message(*args, **kwargs)
+        # CLI only. Bind before publication, including a later retry of this ID.
+        if getattr(self, "on_saved", None):
+            self.on_saved(self.mailbox, msg)
         return deliver(self, msg)

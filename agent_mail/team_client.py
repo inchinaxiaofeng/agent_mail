@@ -301,17 +301,25 @@ def _generation(tmp):
     return [st.st_ino, st.st_mtime_ns]
 
 
-def _local_due(box, live):
+def _local_delay(box, live, now):
+    """One local deadline for both verified imports and a busy Desktop session."""
     if box["alias"] not in live or box.get("observe"):
-        return False
+        return None
     tmp = mb.location(box["store_id"]) / "tmp"
     stamp = _generation(tmp)
     if stamp is None:
-        return False
+        return None
     try:
-        return json.loads((tmp / "last-route.json").read_text()).get("generation") != stamp
-    except (FileNotFoundError, ValueError, AttributeError):
-        return True
+        previous = json.loads((tmp / "last-route.json").read_text())
+        if previous.get("generation") != stamp:
+            return 0
+        return max(0, previous["retry_at"] - now) if "retry_at" in previous else None
+    except (FileNotFoundError, ValueError, AttributeError, TypeError):
+        return 0
+
+
+def _local_due(box, live):
+    return _local_delay(box, live, time.time()) == 0
 
 
 def _route_verified(box, store):
@@ -322,6 +330,9 @@ def _route_verified(box, store):
     stamp = _generation(store.tmp_dir)
     routed = drain(box, store, mb.senders(box))
     counts = dict(routes=len(routed), route_states=dict(Counter(r["state"] for r in routed)))
+    if any(r["state"] == "waiting" and r["reason"] in ("answer", "router", "router-delegation")
+           for r in routed):
+        counts["retry_at"] = time.time() + 15
     if stamp is not None:
         store._atomic_write_json(store.tmp_dir / "last-route.json",
                                  dict(generation=stamp, checked_at=int(time.time()), **counts))
@@ -387,10 +398,10 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
         now = time.time()
         delays = [max(8, interval)]
         for box in boxes:
-            if _local_due(box, live):
-                # The current scan might finish between subscription and wait.
-                # Keep a bounded fallback without rescheduling a running worker.
-                delays.append(2 if box["alias"] in routing else local_backoff.remaining(box["alias"]))
+            local = _local_delay(box, live, now)
+            if local is not None:
+                # A concurrent scan may finish after subscribing. Never run two at once.
+                delays.append(max(local, 2 if box["alias"] in routing else local_backoff.remaining(box["alias"])))
             remaining = backoff.remaining(box["alias"])
             if remaining:
                 delays.append(remaining)
@@ -541,6 +552,17 @@ def cli(sub, common):
             p.add_argument("members", nargs="+")
         elif name == "autosync":
             p.add_argument("state", choices=("on", "off"))
+    for name in ("desktop", "delegate"):
+        p = ops.add_parser(name)
+        p.add_argument("alias")
+        p.add_argument("--as", dest="identity", required=True)
+        if name == "desktop":
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--router")
+            mode.add_argument("--off", action="store_true")
+        else:
+            p.add_argument("--message", required=True)
+            p.add_argument("--to", required=True)
     p = ops.add_parser("daemon")
     p.add_argument("--only", action="append", default=[])
     p.add_argument("--live", action="append", default=[], help="Adaptive checks for this mailbox")
@@ -603,6 +625,12 @@ def dispatch(args):
             result = team.announce(box, team.group(args.name, args.members))
         elif op == "autosync":
             result = mb.update(args.alias, autosync=args.state == "on")
+        elif op == "desktop":
+            from .team_desktop import configure
+            result = configure(box, args.identity, args.router, args.off)
+        elif op == "delegate":
+            from .team_desktop import delegate
+            result = delegate(box, args.identity, args.message, args.to)
         elif op == "refresh":
             result = refresh(args.alias)
         else:

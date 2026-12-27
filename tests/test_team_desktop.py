@@ -1,0 +1,197 @@
+"""Signed team mail, real local Git exchange. Only the Desktop transport is mocked."""
+
+import io
+import json
+import os
+import time
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+from agent_mail import cli, desktop, team_client, web_reviews
+from agent_mail import mailboxes as mb
+from agent_mail import team_delivery as td
+from agent_mail import team_desktop as bridge
+from agent_mail.store import MailStore, ValidationError
+from tests import test_team_live as fixtures
+
+ME, PEER = fixtures.ME, fixtures.PEER
+
+
+class TeamDesktop(unittest.TestCase):
+    def setUp(self):
+        live = fixtures.Live()
+        live.setUp()
+        self.addCleanup(live.doCleanups)
+        self.live = live
+        internal = MailStore()
+        internal.init()
+        self.core = desktop.Desktop(internal, "codex")
+        self.core.register("hub", live.root, role="router")
+        self.core.register("origin", live.root, replies_only=True)
+        self.core.register("project", live.root)
+        self.enable()
+        for p in (
+            patch.dict(os.environ, CODEX_THREAD_ID="origin"),
+            patch.object(desktop, "verify_codex", return_value=True),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = []
+
+        def send(sid, project, text, ready):
+            self.assertTrue(ready())
+            self.calls.append((sid, text))
+            return "completed"
+
+        stub = patch.object(td, "_codex_turn", side_effect=send)
+        stub.start()
+        self.addCleanup(stub.stop)
+
+    def enable(self, sid=None):
+        bridge.configure(mb.get("work"), ME, sid)
+        self.live.box = mb.get("work")
+        self.live.store = mb.open_box(self.live.box)
+
+    def question(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.main(
+                [
+                    "--mailbox",
+                    "work",
+                    "send",
+                    "--from",
+                    ME,
+                    "--to",
+                    PEER,
+                    "--type",
+                    "question",
+                    "--expects-reply",
+                    "--subject",
+                    "Q",
+                    "--body",
+                    "2+3?",
+                    "--confirm",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        return json.loads(out.getvalue())["id"]
+
+    def test_direct_notice_only_once(self):
+        q = self.question()
+        self.assertNotIn(
+            "origin", td.VerifiedInbox(self.live.store).messages[q][1].read_text()
+        )
+        for body in ("收到", "NEVER_INLINE", "duplicate"):
+            self.live.ask(body, kind="note", expects=False, parent=q)
+        self.assertEqual(self.live.drain(), ["quiet", "completed", "handled"])
+        self.assertEqual(self.live.drain(), [])
+        self.assertEqual([sid for sid, _ in self.calls], ["origin"])
+        self.assertNotIn("NEVER_INLINE", self.calls[0][1])
+        self.assertNotIn("ROUTER_INFO", self.calls[0][1])
+
+    def test_router_rules_and_delegate(self):
+        mid = self.live.ask("Do not inject")
+        self.assertEqual(self.live.drain(), ["triaged"])
+        self.assertEqual(self.calls[0][0], "hub")
+        self.assertIn("ROUTER_INFO.md", self.calls[0][1])
+        self.assertNotIn("Do not inject", self.calls[0][1])
+        self.assertEqual(web_reviews.reviews(self.live.store)[0]["id"], mid)
+        with self.assertRaises(ValidationError):
+            bridge.delegate(self.live.box, ME, mid, "project")
+        with patch.dict(os.environ, CODEX_THREAD_ID="hub"):
+            with self.assertRaises(ValidationError):
+                bridge.delegate(self.live.box, ME, mid, "origin")
+            bridge.delegate(self.live.box, ME, mid, "project")
+        self.assertEqual(self.live.drain(), ["completed"])
+        self.assertEqual(self.calls[-1][0], "project")
+        self.assertEqual(self.live.drain(), [])
+
+    def test_override_and_fyi(self):
+        self.enable("project")
+        self.live.ask("FYI", kind="note", expects=False)
+        self.live.ask("Question")
+        self.assertEqual(self.live.drain(), ["quiet", "triaged"])
+        self.assertEqual([sid for sid, _ in self.calls], ["project"])
+
+    def test_busy_retry_without_network(self):
+        q = self.question()
+        self.live.ask("answer", kind="status", expects=False, parent=q)
+        with patch.object(td, "_codex_turn", return_value="waiting"):
+            result = team_client._route_verified(self.live.box, self.live.store)
+        self.assertIn("retry_at", result)
+        with patch("time.time", return_value=time.time() + 20):
+            self.assertTrue(team_client._local_due(self.live.box, ["work"]))
+        self.assertEqual(self.live.drain(), ["completed"])
+        self.assertEqual(self.calls[0][0], "origin")
+
+    def test_revoked_or_unverified_origin(self):
+        q = self.question()
+        self.core.unregister("origin")
+        self.live.ask("answer", kind="status", expects=False, parent=q)
+        self.assertEqual(self.live.drain(), ["review"])
+        self.assertFalse(self.calls)
+
+    def test_explicit_unknown_never_falls_back(self):
+        self.live.store.send_message(
+            PEER,
+            [ME],
+            "Q",
+            "Q",
+            msg_type="question",
+            expects_reply=True,
+            target_session="origin",
+        )
+        self.assertEqual(self.live.drain(), ["waiting"])
+        self.assertFalse(self.calls)
+
+    def test_no_cross_mailbox_or_sender_match(self):
+        q = self.question()
+        msg = {"reply_to": q, "thread_id": q}
+        scope = (self.live.box["store_id"], ME)
+        with td._database() as db:
+            self.assertIsNotNone(desktop.question_for(db, scope, msg, PEER))
+            self.assertIsNone(desktop.question_for(db, ("other", ME), msg, PEER))
+            self.assertIsNone(desktop.question_for(db, scope, msg, "helper@alice"))
+            self.assertIsNone(
+                desktop.question_for(db, scope, dict(msg, thread_id="other"), PEER)
+            )
+
+    def test_disabled_during_wait_never_auto_replies(self):
+        self.live.ask("Question")
+        with patch.object(td, "_codex_turn", return_value="waiting"):
+            self.assertEqual(self.live.drain(), ["waiting"])
+        bridge.configure(self.live.box, ME, off=True)
+        self.live.box = mb.get("work")
+        self.live.store = mb.open_box(self.live.box)
+        with patch("agent_mail.team_live.respond") as live:
+            self.assertEqual(self.live.drain(), ["review"])
+            live.assert_not_called()
+
+    def test_changed_or_handled_mail_during_preflight(self):
+        mid = self.live.ask("question")
+
+        def before_send(sid, project, text, ready):
+            self.live.store.mark_messages(ME, [mid], read=True)
+            self.assertFalse(ready())
+            return "handled"
+
+        with patch.object(td, "_codex_turn", side_effect=before_send):
+            self.assertEqual(self.live.drain(), ["handled"])
+
+    def test_no_binding_from_unverified_caller(self):
+        with patch.object(desktop, "verify_codex", return_value=False):
+            q = self.question()
+        self.live.ask("answer", kind="status", expects=False, parent=q)
+        self.assertEqual(self.live.drain(), ["quiet"])
+        self.assertFalse(self.calls)
+
+
+class TurnRace(unittest.TestCase):
+    def test_human_input_during_preflight(self):
+        with patch.object(td.codex_transport, "private_server") as connect:
+            server = connect.return_value.__enter__.return_value
+            server.check.side_effect = ["before", "human-turn"]
+            self.assertEqual(td._codex_turn("worker", "project", "notice", lambda: True), "waiting")
+            server.send.assert_not_called()

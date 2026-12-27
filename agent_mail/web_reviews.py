@@ -34,7 +34,7 @@ def _deliveries(store, box):
             return []
         path = mb.config().parent / "receivers.sqlite3"
         query = """SELECT store, identity, message_id, thread, session, state, reason, updated
-                   FROM deliveries WHERE store=? AND state IN ('review','quiet')"""
+                   FROM deliveries WHERE store=? AND state IN ('review','quiet','triaged')"""
         scope = box["store_id"]
     else:
         path = store.home / "tmp" / "desktop" / "desktop.sqlite3"

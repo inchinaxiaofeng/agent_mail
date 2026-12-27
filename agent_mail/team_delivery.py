@@ -9,7 +9,6 @@ import os
 import re
 import sqlite3
 import subprocess
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,7 +16,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
-from . import mailbox_events, mailboxes as mb
+from . import codex_transport
+from . import desktop, mailbox_events, mailboxes as mb, team_desktop
 from .frontmatter import parse_frontmatter
 from .models import Message
 from .store import ExternalStore, ValidationError
@@ -55,7 +55,7 @@ def _database():
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     try:
-        db.executescript("""
+        db.executescript(desktop.QUESTION_SCHEMA + """
             CREATE TABLE IF NOT EXISTS receivers (
                 store TEXT, identity TEXT, session TEXT, config TEXT, expires REAL,
                 PRIMARY KEY(store, identity, session));
@@ -417,23 +417,25 @@ def _mcp(cfg, event):
 
 
 def _codex(box, event, prompt):
-    scripts = Path(__file__).resolve().parents[1] / "skills/agent-mail/scripts"
-    sys.path.insert(0, str(scripts))
-    try:
-        import codex_events
-    finally:
-        sys.path.pop(0)
     root = _workspace(box, event["identity"])
-    session = event["session"]
-    with codex_events.private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
-        thread = server.rpc("thread/read", threadId=session, includeTurns=False)["thread"]
-        mb.require(
-            root.is_dir() and root.resolve() == root and Path(thread["cwd"]).resolve() == root,
-            "Desktop scope changed",
-        )
+    mb.require(root.is_dir() and root.resolve() == root, "Desktop scope changed")
+    return _codex_turn(event["session"], str(root), prompt)
+
+
+def _codex_turn(session, project, prompt, ready=None):
+    with codex_transport.private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
+        if not ready:
+            thread = server.rpc("thread/read", threadId=session, includeTurns=False)["thread"]
+            mb.require(Path(thread["cwd"]).resolve() == Path(project), "Desktop scope changed")
         try:
-            previous = server.check(session, root.name)
-        except codex_events.Busy:
+            previous = server.check(session, project)
+            if ready:
+                if not ready():
+                    return "handled"
+                # Re-reading a verified inbox can take time. Yield to a new human turn.
+                if server.check(session, project) != previous:
+                    return "waiting"
+        except codex_transport.Busy:
             return "waiting"
         server.send(session, previous, prompt)
     return "completed"
@@ -632,15 +634,21 @@ def _drain_locked(box, store, scopes):
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     old = db.execute(
-                        "SELECT state,reason FROM deliveries WHERE store=? AND identity=? AND message_id=?",
+                        "SELECT state,reason,session FROM deliveries WHERE store=? AND identity=? AND message_id=?",
                         (*scope, mid),
                     ).fetchone()
                     if old and old["state"] != "waiting":
                         continue
                     if DIRECTORY in snapshot.messages[mid][0].refs:
                         continue
-                    sid, cfg, reason = _choose(db, scope, msg)
-                    state = "reserved" if sid else "waiting"
+                    decision = team_desktop.choose(
+                        db, box, scope, snapshot, msg, old, _choose(db, scope, msg)
+                    )
+                    if isinstance(decision, str):
+                        sid, cfg, reason, state = None, None, "desktop-filter", decision
+                    else:
+                        sid, cfg, reason = decision
+                        state = "reserved" if sid else "waiting"
                     if not sid and old and old["reason"] == reason and identity == box["me"]:
                         continue  # No new routing event for an unchanged human inbox.
                     db.execute(
@@ -670,6 +678,8 @@ def _drain_locked(box, store, scopes):
                               or not snapshot.unchanged(mid)
                               or current["to"] != [identity]):
                             state, reason = "review", "message-changed"
+                        elif cfg is None:
+                            state = team_desktop.dispatch(box, event, reason)
                         elif (not receiver or json.loads(receiver["config"]) != cfg
                               or (receiver["expires"] and receiver["expires"] <= time.time())):
                             state, reason = "waiting", "receiver-changed"
@@ -700,6 +710,12 @@ def _drain_locked(box, store, scopes):
                             "identity=? AND message_id=? AND state='reserved'",
                             (state, reason, time.time(), *scope, mid),
                         )
+                    if reason == "router":
+                        changed = db.execute(
+                            "SELECT state,reason FROM deliveries WHERE store=? AND identity=? AND message_id=?",
+                            (*scope, mid),
+                        ).fetchone()
+                        state, reason = changed
                 results.append(dict(event, state=state, reason=reason))
     return results
 

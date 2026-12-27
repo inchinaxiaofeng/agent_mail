@@ -16,7 +16,12 @@ from .store import AgentMailError, ValidationError
 ID = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 ENV = {"codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID"}
-SCHEMA = """
+QUESTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS questions(
+ store TEXT, agent TEXT, mid TEXT, tid TEXT, sid TEXT, peer TEXT, answer TEXT,
+ PRIMARY KEY(store,agent,mid));
+"""
+SCHEMA = QUESTION_SCHEMA + """
 CREATE TABLE IF NOT EXISTS sessions(
  store TEXT, agent TEXT, sid TEXT, role TEXT, meta TEXT, origin TEXT, enabled INTEGER,
  PRIMARY KEY(store,agent,sid));
@@ -28,9 +33,6 @@ CREATE TABLE IF NOT EXISTS deliveries(
  store TEXT, agent TEXT, mid TEXT, tid TEXT, sid TEXT, peer TEXT, role TEXT,
  state TEXT, reason TEXT, updated REAL, PRIMARY KEY(store,agent,mid));
 CREATE INDEX IF NOT EXISTS thread_jobs ON deliveries(store,agent,tid,state);
-CREATE TABLE IF NOT EXISTS questions(
- store TEXT, agent TEXT, mid TEXT, tid TEXT, sid TEXT, peer TEXT, answer TEXT,
- PRIMARY KEY(store,agent,mid));
 CREATE TABLE IF NOT EXISTS delegations(
  store TEXT, agent TEXT, mid TEXT, router TEXT, worker TEXT, updated REAL,
  PRIMARY KEY(store,agent,mid));
@@ -40,6 +42,28 @@ CREATE TABLE IF NOT EXISTS delegations(
 def require(ok, reason):
     if not ok:
         raise ValidationError(reason)
+
+
+def record_question(db, scope, mid, tid, sid, peer):
+    db.execute(
+        "INSERT OR IGNORE INTO questions VALUES(?,?,?,?,?,?,NULL)",
+        (*scope, mid, tid, sid, peer),
+    )
+
+
+def question_for(db, scope, msg, peer):
+    return db.execute(
+        "SELECT sid,answer FROM questions WHERE store=? AND agent=? AND mid=? "
+        "AND tid=? AND peer=?",
+        (*scope, msg["reply_to"], msg["thread_id"], peer),
+    ).fetchone()
+
+
+def reserve_answer(db, scope, mid, parent):
+    db.execute(
+        "UPDATE questions SET answer=? WHERE store=? AND agent=? AND mid=?",
+        (mid, *scope, parent),
+    )
 
 
 def current_session(agent):
@@ -304,10 +328,7 @@ class Desktop:
                 (*self.scope, tid, sid, peer, source, time.time()),
             )
             if question:
-                db.execute(
-                    "INSERT OR IGNORE INTO questions VALUES(?,?,?,?,?,?,NULL)",
-                    (*self.scope, question, tid, sid, peer),
-                )
+                record_question(db, self.scope, question, tid, sid, peer)
         self.notify()
         return True
 
@@ -363,10 +384,7 @@ class Desktop:
         # Check only a verified local send, not a subject, repo hint or historical reply.
         quiet = not (m.get("expects_reply") or m.get("needs_reply") or m.get("priority") == "urgent")
         if quiet and m.get("reply_to") and m.get("type") in ("note", "status", "review.result"):
-            q = db.execute(
-                "SELECT sid,answer FROM questions WHERE store=? AND agent=? AND mid=? "
-                "AND tid=? AND peer=?", (*self.scope, m["reply_to"], tid, peer),
-            ).fetchone()
+            q = question_for(db, self.scope, m, peer)
             if q:
                 sid = q["sid"]
                 binding = self._binding(db, tid)
@@ -458,10 +476,7 @@ class Desktop:
             ).fetchone():
                 return False
             if actual["reason"] == "answer":
-                db.execute(
-                    "UPDATE questions SET answer=? WHERE store=? AND agent=? AND mid=?",
-                    (mid, *self.scope, current["reply_to"]),
-                )
+                reserve_answer(db, self.scope, mid, current["reply_to"])
             if actual["reason"] == "router-delegation" and actual["source"] == "router":
                 hub = next(k for k, v in self._sessions(db).items() if v["role"] == "router")
                 db.execute(

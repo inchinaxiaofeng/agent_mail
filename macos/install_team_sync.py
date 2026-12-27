@@ -6,6 +6,7 @@ import os
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -57,6 +58,20 @@ def main():
             if not (re.fullmatch("[0-9A-HJKMNP-TV-Z]{26}", sid) and box.get("autosync")
                     and box.get("enabled") and "@" in box.get("me", "")):
                 parser.error("Enable team sync first")
+            if box.get("codex_router"):
+                # Isolated mode does not see packages installed in the user site.
+                check = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", "from websocket import create_connection"],
+                    capture_output=True,
+                )
+                if check.returncode:
+                    parser.error("Desktop routing needs a Python environment with websocket-client")
+                job["ProgramArguments"][0] = sys.executable
+                cli = os.environ.get("AMAIL_CODEX_BIN")
+                if cli:
+                    if not Path(cli).is_absolute() or not os.access(cli, os.X_OK):
+                        parser.error("AMAIL_CODEX_BIN must be an executable absolute path")
+                    job["EnvironmentVariables"]["AMAIL_CODEX_BIN"] = cli
             job["ProgramArguments"].extend(["--live", alias])
 
     domain = "gui/" + str(os.getuid())

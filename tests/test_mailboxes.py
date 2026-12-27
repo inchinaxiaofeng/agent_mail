@@ -444,7 +444,6 @@ class Mailboxes(unittest.TestCase):
 
     def test_loopback_to_isolated_session(self):
         import hmac
-        import sys
         from contextlib import nullcontext
         from threading import Event
         from types import SimpleNamespace
@@ -503,7 +502,7 @@ class Mailboxes(unittest.TestCase):
 
         with (
             patch.dict(os.environ, AMAIL_WEBHOOK_SECRET=secret),
-            patch.dict(sys.modules, codex_events=mock),
+            patch.object(ev, "codex_transport", mock),
             patch.object(ev.HTTPServer, "serve_forever", single),
             patch.object(ev, "drain", drain),
         ):

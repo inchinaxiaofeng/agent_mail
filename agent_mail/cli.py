@@ -978,6 +978,9 @@ def _dispatch(args: argparse.Namespace) -> int:
             _emit_json(mb.sync(box,args.pull_only))
             return 0
         store = mb.open_box(box)
+        if cmd in ("send", "reply") and box.get("codex_router"):
+            from .team_desktop import remember
+            store.on_saved = remember
         if hasattr(args,"agent_id") and cmd != "check":
             args.agent_id = args.agent_id or box["me"]
             mb.require(args.agent_id in mb.senders(box), "Wrong identity")

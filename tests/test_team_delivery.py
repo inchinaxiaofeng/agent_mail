@@ -241,7 +241,7 @@ class Delivery(unittest.TestCase):
         fake = MagicMock()
         fake.Busy = RuntimeError
         server = fake.private_server.return_value.__enter__.return_value
-        with patch.dict(sys.modules, codex_events=fake):
+        with patch.object(td, "codex_transport", fake):
             server.rpc.return_value = {"thread": {"cwd": reg["workspace"]}}
             server.check.side_effect = [RuntimeError(), "previous"]
             self.deliver()

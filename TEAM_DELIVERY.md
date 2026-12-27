@@ -4,6 +4,24 @@
 
 从 Agent Mail 源码根目录运行以下命令。示例中的 `de` 是本机仓别名，`reviewer@alice` 是该仓已挂载的收件人。替换为自己机器上的配置。来自另一台机器的信件须先经邮箱同步和身份校验。同步服务和签名 webhook 共用投递记录。首次绑定前请核对未读邮件，因为已有的待处理直投也可能被派发。
 
+## Codex 桌面总台与回信
+
+在已挂载的团队邮箱按本机身份启用。先确保团队同步服务能运行 Codex CLI，且使用安装了 `websocket-client` 的 Python。每个邮箱可复用已登记的总台，也可指定一个已登记、可接收新工作的会话承担该仓的总台职责。无需把桌面会话 ID 发给对方。
+
+```sh
+amail team desktop de --as codex@alice
+# macOS 源码安装时用已装 websocket-client 的 Python 重新安装服务，保留其他正在使用的 --live 参数
+python3 macos/install_team_sync.py --live de
+# 可选，指定本仓总台
+amail team desktop de --as codex@alice --router SESSION_ID
+# 停用，恢复原收件规则
+amail team desktop de --as codex@alice --off
+```
+
+启用后按命令返回的路径编辑本机 `ROUTER_INFO.md`。写明项目归属、匹配条件和冲突时的处理办法。规则与会话 ID 不进入共享仓。新收到的直投问题或紧急信，若没有指定收件会话或本地专门绑定，由总台只读分拣，优先于默认 Live 自动问答。总台只可将分给自己的邮件转交一次，目标必须是本机已注册且能接收新工作的专职会话。无法判断时留在人工审查。总台及专职会话均不会因此获得对外回信权限。
+
+提问时从已登记的桌面会话用 `amail --mailbox de send` 或 `reply` 发送单人问题。未登记的发起会话可在对应工作目录运行一次 `amail session register --desktop --as codex --workspace "$PWD" --replies-only`。对方正常回复原信即可。发信端按仓、身份、原信 ID、线程和对端核对签名回信，直接唤醒原会话一次。群发、纯回执和普通通知不唤醒模型。忙碌时在本机等待，不额外查询 GitHub。状态 `completed` 表示已核对该通知触发的一轮对话完成。网页代发不推断所属桌面会话。
+
 ## 绑定等待中的会话
 
 ```sh

@@ -4,6 +4,8 @@
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
+**1.5.0**　[团队邮箱桌面路由](TEAM_DELIVERY.md)支持将外部回信送回发起提问的 Codex 会话。没有指定会话的新问题由本机总台分拣。可按仓指定总台或复用已有总台。
+
 **1.4.0**　桌面 Web 和 [macOS Float 1.8 与 Glass Island](macos/README.md) 支持[自动问答与人工审查](TEAM_DELIVERY.md)。本机 human 可按接收会话开关自动问答、调整发件人白名单、预览待审原信。另见 [GitHub 讨论室](ISSUE_ROOM.md)。
 
 [多邮箱仓 · 独立外部协作、权限与验收](MULTI_MAILBOX.md)

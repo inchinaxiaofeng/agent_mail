@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from uuid import UUID
 
+from . import codex_transport
 from . import mailboxes as mb
 
 
@@ -88,13 +89,7 @@ def dispatch(box, mid):
     if not session:
         notify(box, mid)
         return "human"
-    scripts = Path(__file__).resolve().parents[1] / "skills/agent-mail/scripts"
-    sys.path.insert(0, str(scripts))
-    try:
-        from codex_events import private_server
-    finally:
-        sys.path.pop(0)
-    with private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
+    with codex_transport.private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
         thread = server.rpc("thread/read", threadId=session, includeTurns=False)[
             "thread"
         ]
