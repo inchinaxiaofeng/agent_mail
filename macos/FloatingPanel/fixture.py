@@ -35,6 +35,15 @@ def sample(path):
         return [row]
     raise ValueError("Unexpected test URL")
 issue_room._get = sample
+
+from agent_mail import hub
+def hub_sample(path, token, payload=None, **kwargs):
+    if path.startswith("repos/example/project/branches?"):
+        return [dict(name="explore/reconnect", commit=dict(sha="d"*40))]
+    if path.startswith("repos/example/project/issues?"):
+        return [dict(sample("example/project/issues/42"), assignees=[], user=dict(login="researcher"))]
+    raise ValueError("Unexpected hub request")
+hub.request = hub_sample
 from agent_mail import room_live
 def signals(url, op, target=None):
     if op == "list":

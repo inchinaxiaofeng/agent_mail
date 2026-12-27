@@ -8,7 +8,7 @@
     if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) throw Error('仅支持本机 Agent Mail');
     const method = (opts.method || 'GET').toUpperCase();
     if (window.amFixture) {
-      const localRead = url.pathname==='/api/room' ||
+      const localRead = ['/api/room','/api/room/hub'].includes(url.pathname) ||
         (url.pathname==='/api/room/subscription' && ['signals','list'].includes(JSON.parse(opts.body||'{}').op)) || url.pathname==='/api/mailboxes' && ['list','thread','quarantine','review-preview'].includes(JSON.parse(opts.body||'{}').action);
       if (method !== 'GET' && !localRead) throw Error('Read-only test');
       if (url.searchParams.has('mark_read')) url.searchParams.set('mark_read','false');
@@ -27,7 +27,10 @@
         ? review && actor === 'human' && ['codex','agy'].includes(payload.receiver)
         : owner && !box.observe && payload.identity === box.me && box.identities.includes(payload.receiver)
           && (review || payload.action === 'live-settings');
-      const allowed = url.pathname === '/api/room' ?
+      const allowed = url.pathname === '/api/room/hub' ?
+        (typeof payload.repo === 'string' && ['issues','discussions','branches'].includes(payload.kind) &&
+          Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus'].includes(k))) :
+        url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :
         url.pathname === '/api/room/subscription' ?
         (typeof payload.url === 'string' &&

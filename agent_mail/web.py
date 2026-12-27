@@ -1184,7 +1184,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if segments in (["api", "room"], ["api","room","subscription"]) and method == "POST":
+            if segments in (["api", "room"], ["api","room","subscription"], ["api","room","hub"]) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
@@ -1196,6 +1196,20 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 if not isinstance(body, dict):
                     raise _HTTPError(400, "Invalid room request")
+                if segments[-1] == "hub":
+                    from .hub import browse, repository
+                    from .mailboxes import entries, team
+                    if (not set(body) <= {"repo", "kind", "number", "page", "cursor", "focus"}
+                            or not isinstance(body.get("repo"), str)):
+                        raise _HTTPError(400, "只允许按仓库浏览")
+                    repo = repository(body["repo"])
+                    if (any(b["enabled"] and team(b) and b["repository"].lower() == repo.lower()
+                            for b in entries().values())
+                            and not (os.getenv("AMAIL_HUB_TOKEN") and
+                                     os.getenv("AMAIL_HUB_REPO", "").lower() == repo.lower())):
+                        raise _HTTPError(403, "私有团队仓请单独配置协作区只读凭据。")
+                    self._send_json(200, browse(**body))
+                    return
                 if segments[-1] == "subscription":
                     from .room_live import local
                     if (set(body) not in ({"url","op"}, {"url","op","target"})

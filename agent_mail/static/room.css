@@ -46,3 +46,22 @@
 #room #room-list small {color:var(--text-secondary)}
 #room #room-list button {background:var(--accent-soft);padding:4px 7px}
 #room:has(#room-feed[hidden]) #room-signals {max-height:55vh}
+
+#room.hub-mode > :not(header,#hub),
+#room #hub[hidden] {display:none!important}
+#room #hub {display:flex;flex-direction:column;gap:10px;min-height:0;padding-top:12px}
+#room #hub-toggle,#room #hub-tabs [aria-pressed=true] {color:var(--accent-text);background:var(--accent-soft);padding:6px 9px}
+#room #hub-open {padding:0;gap:6px;flex-wrap:wrap}
+#room #hub-tabs {display:flex;gap:8px}
+#room #hub-status,#room #hub p {margin:0;line-height:1.55;overflow-wrap:anywhere}
+#room #hub-status,#room #hub small {font-size:12px;color:var(--text-secondary)}
+#room #hub-feed {min-height:0;overflow:auto;max-height:51vh;padding:0;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+#room #hub article {padding:12px 0;border-top:1px solid var(--border);display:grid;gap:6px;font-size:14px}
+#room #hub article.hub-child {margin-left:20px;border-left:2px solid var(--accent);padding-left:10px}
+#room #hub div {flex-wrap:wrap}
+#room #hub div:empty {display:none}
+@media(max-width:510px){
+  #room #hub-repo {flex-basis:100%}
+  #room #hub {padding:10px 14px;gap:6px}
+  #room #hub-tabs {gap:3px}
+}

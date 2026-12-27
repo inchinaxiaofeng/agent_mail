@@ -847,9 +847,25 @@
   <script src="/static/team.js" defer></script>
   <script src="/static/delivery.js" defer></script>
   <dialog id="room" aria-labelledby="room-title">
-    <header><h2 id="room-title">GitHub 讨论室</h2><span>不自动发帖</span>
+    <header><h2 id="room-title">GitHub 讨论室</h2><button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub">浏览仓库</button>
       <button type="button" id="room-close" aria-label="关闭讨论室">×</button>
     </header>
+    <section id="hub" hidden aria-label="GitHub 仓库协作">
+      <form id="hub-open">
+        <input id="hub-repo" required maxlength="145" placeholder="OWNER/REPO" aria-label="GitHub 仓库" spellcheck="false" autocomplete="off">
+        <input id="hub-focus" maxlength="160" placeholder="本页筛选 · 可选" aria-label="本页筛选" autocomplete="off">
+        <button type="submit">查看</button>
+      </form>
+      <nav id="hub-tabs" aria-label="内容类型">
+        <button type="button" data-kind="issues" aria-pressed="true">Issue</button>
+        <button type="button" data-kind="discussions" aria-pressed="false">Discussion</button>
+        <button type="button" data-kind="branches" aria-pressed="false">Branch</button>
+      </nav>
+      <div id="hub-links"></div>
+      <p id="hub-status" role="status"></p>
+      <section id="hub-feed" tabindex="0" aria-label="仓库内容"></section>
+      <div id="hub-pager"></div>
+    </section>
     <form id="room-open">
       <input type="url" id="room-url" required maxlength="512" autocomplete="off" spellcheck="false"
              placeholder="粘贴 GitHub Issue 或评论链接" aria-label="GitHub Issue 或评论链接">
@@ -866,5 +882,6 @@
   </dialog>
   <script src="/static/app.js" defer></script>
   <script src="/static/room.js" defer></script>
+  <script src="/static/hub.js" defer></script>
 </body>
 </html>

@@ -74,6 +74,13 @@ extension PanelApp {
                 try await wait("getComputedStyle(I('app')).visibility==='hidden' && getComputedStyle(I('room')).visibility==='visible'")
                 try await wait("I('room-signals').innerText.includes('fixture-live') && I('room-signals').innerText.includes('只生成一次草稿')")
                 try await snap("room")
+                try await wait("!I('hub').hidden", "I('hub-toggle').click()")
+                try await wait("I('hub-feed').innerText.includes('researcher')",
+                    "I('hub-repo').value='example/project';I('hub-open').requestSubmit()")
+                try await wait("I('hub-feed').innerText.includes('explore/reconnect') && I('room').scrollWidth<=innerWidth",
+                    "Q('#hub-tabs [data-kind=branches]').click()")
+                try await snap("hub")
+                try await wait("I('hub').hidden && !I('room-reply').hidden","I('hub-toggle').click()")
                 try await wait("window.amHasDraft()", "I('room-body').value='本地草稿';I('room-body').dispatchEvent(new Event('input'))")
                 try await wait("!I('room').open", "I('room-body').value='';I('room-body').dispatchEvent(new Event('input'));I('room-close').click()")
                 try await wait("!Q('.mb-panel') && Q('#mail-list .msg-card .mb-source') && I('am-compose').disabled && I('am-nav').offsetHeight>0","window.originalList=I('mail-list');Q('.mb-pick').value='all';Q('.mb-pick').dispatchEvent(new Event('change'))")
