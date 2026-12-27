@@ -14,6 +14,9 @@ from agent_mail.store import MailStore, NotFoundError, ValidationError
 
 class Mailboxes(unittest.TestCase):
     def setUp(self):
+        window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
+        window.start()
+        self.addCleanup(window.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()

@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import mailboxes as mb
-from . import team
+from . import publish, team
 from .exchange import Exchange, VisibilityRateLimit
 from .sync import _sync_lock
 
@@ -257,9 +257,10 @@ def _refresh_remote(alias):
         "unsigned": len(verified.get("unsigned", {})),
         "received": 0,
         "published": 0,
-        "pending": 0,
+        "pending": len(pending),
     }
-    if verified and not pending and not (store.tmp_dir / "send-intent.json").exists():
+    cooling = pending and publish.retrying(store.tmp_dir, time.time())
+    if verified and (not pending or cooling) and not (store.tmp_dir / "send-intent.json").exists():
         refs = transport.git("ls-remote", transport.url, "refs/heads/main").split()
         mb.require(refs, "Missing main branch")
         if refs[0] != verified["head"]:
@@ -339,17 +340,23 @@ def _route_verified(box, store):
     return counts
 
 
-def _delay(box, live, now):
+def _delay(box, live, now, idle=180):
     """Remote polling only. A local delivery does not reset this clock."""
     tmp = mb.location(box["store_id"]) / "tmp"
     try:
-        last = (tmp / "last-sync.json").stat().st_mtime
-        if box["alias"] in live:
-            if (tmp / "live-reply").exists() and now - (tmp / "live-reply").stat().st_mtime < 180:
-                return max(0, last + 15 - now)
-    except OSError:
+        write = None if box.get("observe") else publish.delay(tmp, now)
+        if write is not None and not publish.retrying(tmp, now):
+            return write
+        attempt = tmp / "last-attempt"
+        last = max((tmp / "last-sync.json").stat().st_mtime if (tmp / "last-sync.json").exists() else 0,
+                   attempt.stat().st_mtime if write is not None and attempt.exists() else 0)
+        marker = tmp / "live-reply"
+        if box["alias"] in live and marker.exists() and now - marker.stat().st_mtime < 180:
+            idle = 20
+        read = max(0, last + idle - now)
+        return read if write is None else min(write, read)
+    except (OSError, ValueError, KeyError, TypeError):
         return 0
-    return max(0, last + 180 - now)
 
 
 def _due(box, live, now):
@@ -385,7 +392,7 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
             queue = select.kqueue()
             stack.callback(queue.close)
             paths = [mb.config().parent] + [
-                mb.location(b["store_id"]) / "tmp" for b in boxes if b["alias"] in live
+                mb.location(b["store_id"]) / "tmp" for b in boxes
             ]
             for path in paths:
                 if not path.is_dir():
@@ -410,9 +417,9 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
             if retry > now:
                 delays.append(retry - now)
             else:
-                delays.append(max(2, _delay(box, live, now)))
+                delays.append(max(0.2, _delay(box, live, now, 180 if live else max(8, interval))))
         if queue is None:
-            time.sleep(min(15, *delays))
+            time.sleep(min(5, *delays))
         else:
             queue.control(None, 1, min(delays))
 
@@ -434,6 +441,7 @@ def run(aliases=(), once=False, interval=180, live=()):
                     "retry_in": local_backoff.failed(alias), "checked_at": int(time.time())}
 
     def poll(alias):
+        box = None
         try:
             box = mb.get(alias)
             retry = Exchange(box, mb.open_box(box)).retry_at()
@@ -442,7 +450,8 @@ def run(aliases=(), once=False, interval=180, live=()):
                 if not live:
                     return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": retry}
                 return None
-            if backoff.remaining(alias) or (live and not _due(box, live, now)):
+            idle = 180 if live else max(8, interval)
+            if backoff.remaining(alias) or ((live or not once) and _delay(box, live, now, idle)):
                 return None
             result = refresh(alias) if once else _refresh_remote(alias)
             backoff.recovered(alias)
@@ -454,10 +463,20 @@ def run(aliases=(), once=False, interval=180, live=()):
             return {"mailbox": alias, "error": "VisibilityRateLimit", "retry_at": exc.until,
                     "checked_at": int(time.time())}
         except Exception as exc:  # noqa: BLE001 - isolate a failing workspace from the others
+            # A failed batch has its own durable deadline, independent of read backoff.
+            try:
+                tmp = box and mb.location(box["store_id"]) / "tmp"
+                delay = tmp and publish.delay(tmp, time.time())
+                if delay:
+                    # A write failure already fetched, or tried to fetch, this tip.
+                    # Keep an independent read clock even on repeated push errors.
+                    (tmp / "last-attempt").touch()
+            except (OSError, ValueError, KeyError, TypeError):
+                delay = None
             return {
                 "mailbox": alias,
                 "error": type(exc).__name__,
-                "retry_in": backoff.failed(alias),
+                "retry_in": delay or backoff.failed(alias),
                 "checked_at": int(time.time()),
             }
 
@@ -514,14 +533,11 @@ def run(aliases=(), once=False, interval=180, live=()):
             if live:
                 results = [r for r in results if r.get("error") or r.get("room_error") or r.get("received") or r.get("published")
                            or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
-            if results or not live:
+            if results or once:
                 print(json.dumps(results), flush=True)
             if once:
                 return int(any("error" in r for r in results))
-            if live:
-                _wait_live(selected, live, interval, backoff, local_backoff, routing)
-            else:
-                time.sleep(max(8, interval))
+            _wait_live(selected, live, interval, backoff, local_backoff, routing)
 
 
 def cli(sub, common):

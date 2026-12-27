@@ -26,6 +26,9 @@ ME, PEER = "codex@alice", "human@alice"
 
 class Live(unittest.TestCase, _LiveWebServerMixin):
     def setUp(self):
+        window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
+        window.start()
+        self.addCleanup(window.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -567,6 +570,9 @@ class PrivacyBackoff(unittest.TestCase):
 
 class AgyLive(unittest.TestCase):
     def setUp(self):
+        window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
+        window.start()
+        self.addCleanup(window.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()

@@ -302,6 +302,13 @@ def sync(box, pull_only=False, bootstrap=False):
     store = open_box(box)
     with _sync_lock(store.home):
         recover_intent(store)
+        if team(box) and not (pull_only or bootstrap or box.get("observe")):
+            from .publish import flush_locked
+
+            ex = Exchange(box, store)
+            pending = json.loads(ex.queue.read_text()) if ex.queue.exists() else {}
+            if pending:
+                return flush_locked(ex, pending)
         return Exchange(box, store).run(
             pull_only or bool(box.get("observe")), bootstrap
         )
@@ -335,6 +342,10 @@ def recover_intent(store):
         queue = store.tmp_dir / "outbox.json"
         pending = json.loads(queue.read_text()) if queue.exists() else {}
         require(pending.get(mid, expected) == expected, "Conflicting send intent")
+        if not pending and team(store.mailbox):
+            from .publish import start
+
+            start(store)
         pending[mid] = expected
         store._atomic_write_json(queue, pending)
     # If the process died before publishing the message file, there is nothing to enqueue.
@@ -347,7 +358,12 @@ def deliver(store, msg):
         from .exchange import Exchange
 
         require(get(box["alias"]) == box, "Mailbox changed")
+        record = read_intent(store)
         recover_intent(store)
+        if team(box):
+            from .publish import ticket
+
+            return ticket(store, msg, record)
         Exchange(box, store).run()
         return dict(tag(box, msg), delivery="verified")
     except (ValidationError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

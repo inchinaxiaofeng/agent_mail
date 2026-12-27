@@ -1,4 +1,5 @@
 import unittest
+import unittest.mock
 
 from agent_mail import team
 from agent_mail.store import ValidationError
@@ -77,6 +78,9 @@ class LocalMount(unittest.TestCase):
 
 class Integration(unittest.TestCase):
     def setUp(self):
+        window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
+        window.start()
+        self.addCleanup(window.stop)
         import os
         import subprocess
         import tempfile

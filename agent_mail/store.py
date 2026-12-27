@@ -1582,8 +1582,10 @@ class ExternalStore(MailStore):
 
     def send_message(self, *args, **kwargs):
         from .sync import _sync_lock
+        from .publish import finish
         with _sync_lock(self.home):
-            return self._send_locked(*args, **kwargs)
+            result = self._send_locked(*args, **kwargs)
+        return finish(self, result)
 
     def _write_message(self, target: Path, content: str) -> None:
         from .exchange import digest

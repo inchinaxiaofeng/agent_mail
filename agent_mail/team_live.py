@@ -468,4 +468,5 @@ def respond(box, cfg, event):
             reply_to=mid,
             expects_reply=False,
         )
-        return "replied" if result["delivery"] == "verified" else "pending-sync"
+    from .publish import finish
+    return "replied" if finish(store, result)["delivery"] == "verified" else "pending-sync"

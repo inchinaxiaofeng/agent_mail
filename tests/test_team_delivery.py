@@ -340,6 +340,11 @@ class Delivery(unittest.TestCase):
 class MountedDelivery(unittest.TestCase):
     """Two independently signed accounts on a bare Git remote. No production services."""
 
+    def setUp(self):
+        window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
+        window.start()
+        self.addCleanup(window.stop)
+
     def test_refresh_scopes_devices_sessions_and_mcp(self):
         import subprocess
 
