@@ -1198,9 +1198,10 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     raise _HTTPError(400, "Invalid room request")
                 if segments[-1] == "subscription":
                     from .room_live import local
-                    if set(body) != {"url","op"}:
+                    if (set(body) not in ({"url","op"}, {"url","op","target"})
+                            or ("target" in body and not isinstance(body["target"], str))):
                         raise _HTTPError(400, "Invalid subscription request")
-                    self._send_json(200, local(body["url"], body["op"]))
+                    self._send_json(200, local(body["url"], body["op"], body.get("target")))
                     return
                 if set(body) != {"url"} or not isinstance(body["url"], str) or len(body["url"]) > 512:
                     raise _HTTPError(400, "仅接受 GitHub Issue 链接。")

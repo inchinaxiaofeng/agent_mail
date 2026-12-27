@@ -10,7 +10,7 @@ from typing import Any, ContextManager, Dict, Iterator, List, Optional, Union
 
 try:
     import fcntl
-except ImportError:  # Windows: no cross-process lock
+except ImportError:  # Windows uses msvcrt
     fcntl = None  # type: ignore[assignment]
 
 from .ids import default_node
@@ -184,9 +184,30 @@ def init_git_sync(
 
 @contextmanager
 def _file_lock(lock_path: Path) -> Iterator[None]:
-    if fcntl is None:
-        yield
+    if os.name == "nt":
+        import msvcrt
+        import time
+
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with lock_path.open("a+b") as stream:
+            deadline = time.monotonic() + 150
+            while True:
+                stream.seek(0)
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise SyncError("Agent Mail lock is busy") from None
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
         return
+    if fcntl is None:
+        raise SyncError("No file locking available")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)

@@ -19,8 +19,10 @@ from .team_delivery import VerifiedInbox
 from .team_live import PRIVATE, RECEIPT, _normal
 
 BRANCH = "refs/heads/amail-room-v1"
+AGENT_BRANCH = "refs/heads/amail-room-v2"
 ACTION = ".github/workflows/amail-room.yml"
 WORKFLOW = Path(__file__).with_name("room-action.yml").read_bytes()
+AGENT_WORKFLOW = Path(__file__).with_name("room-action-v2.yml").read_bytes()
 READY = re.compile(r"ready/([1-9][0-9]{0,18})\.json")
 TTL = 3600
 
@@ -49,7 +51,18 @@ def check_box(box):
     )
 
 
+def agent_route(sender, target):
+    return not (sender.startswith("human@") and target.startswith("codex@"))
+
+
 def sender_key(box, sender, target):
+    mb.require(
+        team.address(sender)
+        and team.address(target)
+        and sender != target
+        and not target.startswith("human@"),
+        "请指定不同的已登记身份，只能点名一个 Agent。",
+    )
     check_box(box)
     store = mb.open_box(box)
     inbox = VerifiedInbox(store)
@@ -64,10 +77,8 @@ def sender_key(box, sender, target):
     mb.require(
         anchor.get("verified_store") == box["store_id"]
         and sender in active
-        and target in active
-        and sender.startswith("human@")
-        and target.startswith("codex@"),
-        "请先同步团队通讯录，核对发送人和 Codex 收件地址。",
+        and target in active,
+        "请先同步团队通讯录，核对发送人和 Agent 收件地址。",
     )
     return anchor["keys"][sender.split("@")[1]]
 
@@ -77,17 +88,25 @@ def encode(obj):
 
 
 def payload(r):
-    return b"amail-room-v1\n" + encode({k: v for k, v in r.items() if k != "signature"})
+    domain = (
+        b"amail-room-v2\n"
+        if agent_route(r["sender"], r["target"])
+        else b"amail-room-v1\n"
+    )
+    return domain + encode({k: v for k, v in r.items() if k != "signature"})
 
 
-def question(body, target):
-    prefix = "/amail " + target + "\n"
+def question(body, target, sender):
+    prefix = "/amail " + target
+    if agent_route(sender, target):
+        prefix += " from " + sender
+    prefix += "\n"
     mb.require(
         isinstance(body, str)
         and body.startswith(prefix)
         and len(body) <= 1100
         and all(c.isprintable() or c == "\n" for c in body),
-        "第一行须为 /amail codex@账号，第二行开始写简短问题。",
+        f"第一行须为 {prefix.strip()}，第二行开始写简短问题。",
     )
     text = body[len(prefix) :].strip()
     mb.require(
@@ -97,10 +116,14 @@ def question(body, target):
     return text
 
 
-def signed(box, url, target, body):
+def signed(box, url, target, body, sender=None):
     n, c = coordinates(box, url, True)
-    question(body, target)
-    sender = box["me"]
+    sender = box["me"] if sender is None else sender
+    mb.require(
+        sender in mb.senders(box) and sender.split("@")[-1] == box["me"].split("@")[-1],
+        "只能使用本机当前账号已启用的身份。",
+    )
+    question(body, target, sender)
     trusted = sender_key(box, sender, target)
     key, pub = signing.account_key(sender.split("@")[1])
     mb.require(pub == trusted, "Team signing key mismatch")
@@ -151,7 +174,7 @@ def verify(box, event, cid):
         and hashlib.sha256(body.encode()).hexdigest() == r["digest"],
         "Invalid room event",
     )
-    text = question(body, r["target"])
+    text = question(body, r["target"], r["sender"])
     pub = sender_key(box, r["sender"], r["target"])
     with tempfile.TemporaryDirectory() as tmp:
         key, data, sig = (Path(tmp) / x for x in ("pub", "payload", "sig"))
@@ -176,8 +199,10 @@ def verify(box, event, cid):
 
 
 class Feed(Exchange):
-    def __init__(self, box):
+    def __init__(self, box, agents=False):
         check_box(box)
+        self.branch = AGENT_BRANCH if agents else BRANCH
+        self.workflow = AGENT_WORKFLOW if agents else WORKFLOW
         super().__init__(box, mb.open_box(box))
         self.cache = self.store.tmp_dir / "rooms.git"
         mb.require(not self.cache.is_symlink(), "Invalid room cache")
@@ -189,7 +214,7 @@ class Feed(Exchange):
     def fetch(self):
         if not (self.cache / "HEAD").exists():
             self.git("init", "--bare")
-        self.git("fetch", "--no-tags", self.url, BRANCH)
+        self.git("fetch", "--no-tags", self.url, self.branch)
         return self.git("rev-parse", "FETCH_HEAD")
 
     def files(self, head):
@@ -207,7 +232,8 @@ class Feed(Exchange):
             files[name] = sha
         mb.require(
             ACTION in files
-            and self.git("cat-file", "blob", files[ACTION], binary=True) == WORKFLOW,
+            and self.git("cat-file", "blob", files[ACTION], binary=True)
+            == self.workflow,
             "Room workflow mismatch. Check the installed version.",
         )
         return files
@@ -217,10 +243,16 @@ class Feed(Exchange):
             if request is None:
                 self.git("init", "--bare")
                 mb.require(
-                    not self.git("ls-remote", self.url, BRANCH), "Already installed"
+                    not self.git("ls-remote", self.url, self.branch),
+                    "Already installed",
                 )
-                base, path, raw = "", ACTION, WORKFLOW
+                base, path, raw = "", ACTION, self.workflow
             else:
+                mb.require(
+                    agent_route(request["sender"], request["target"])
+                    == (self.branch == AGENT_BRANCH),
+                    "Wrong room protocol",
+                )
                 base = self.fetch()
                 files = self.files(base)
                 path, raw = "request.json", encode(request)
@@ -248,9 +280,9 @@ class Feed(Exchange):
             try:
                 self.git(
                     "push",
-                    "--force-with-lease=" + BRANCH + ":" + base,
+                    "--force-with-lease=" + self.branch + ":" + base,
                     self.url,
-                    new + ":" + BRANCH,
+                    new + ":" + self.branch,
                 )
                 self.git("merge-base", "--is-ancestor", new, self.fetch())
             except ValidationError:

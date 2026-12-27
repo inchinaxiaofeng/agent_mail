@@ -135,11 +135,13 @@ def _build_parser() -> argparse.ArgumentParser:
     room.add_argument("url", nargs="?", help="GitHub issue URL, optionally ending in #issuecomment-ID")
     actions = room.add_mutually_exclusive_group()
     for flag, action in [("list","list"), ("subscribe","subscribe"), ("unsubscribe","unsubscribe"), ("signals","signals"),
-                         ("install-action","install"), ("check","check")]:
+                         ("install-action","install"), ("install-agent-action","install-agent"), ("check","check")]:
         actions.add_argument("--"+flag, dest="action", action="store_const", const=action)
-    actions.add_argument("--ping", metavar="codex@LOGIN", help="Sign your original Issue comment from stdin")
-    room.add_argument("--wake", default="", metavar="SESSION", help="Bind a local codex-live profile")
-    room.add_argument("--allow", default="", metavar="human@LOGIN", help="Allow this signed sender only")
+    actions.add_argument("--ping", metavar="AGENT@LOGIN", help="Sign your original Issue comment from stdin")
+    room.add_argument("--from", dest="room_sender", metavar="AGENT@LOGIN", help="Local sender for --ping only (default human)")
+    room.add_argument("--as", dest="room_target", metavar="AGENT@LOGIN", help="Local subscriber (default codex)")
+    room.add_argument("--wake", default="", metavar="SESSION", help="Local Codex/AGY Live session or claude:MODEL for cc")
+    room.add_argument("--allow", default="", metavar="ROLE@LOGIN", help="Allow this exact signed sender")
     actions.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
 
     p_afk = sub.add_parser("afk", parents=[common], help="Show local AFK status")
@@ -913,7 +915,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     node = getattr(args, "node", None)
     if args.command == "room":
         from . import issue_room
-        if args.action or args.ping or args.wake or args.allow:
+        if args.action or args.ping is not None or args.wake or args.allow or args.room_sender is not None or args.room_target is not None:
             if not args.mailbox or home or node:
                 raise ValueError("Specify --mailbox ALIAS before room")
             from . import room_live

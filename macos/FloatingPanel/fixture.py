@@ -36,7 +36,7 @@ def sample(path):
     raise ValueError("Unexpected test URL")
 issue_room._get = sample
 from agent_mail import room_live
-def signals(url, op):
+def signals(url, op, target=None):
     if op == "list":
         return dict(rooms=[dict(alias="demo", issue=42, mode="wake", url="https://github.com/example/project/issues/42")])
     return dict(mode="wake",session="fixture-live",peer="human@example",signals=[dict(

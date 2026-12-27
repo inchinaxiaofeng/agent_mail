@@ -1,13 +1,25 @@
 """Local subscriptions for signed Issue pings. Never sends replies or changes mail."""
 
 import json
+import re
+import subprocess
 import time
 from contextlib import contextmanager
 
 from . import mailboxes as mb
 from . import team, team_live
 from .issue_room import LINK
-from .room_git import READY, TTL, Feed, check_box, coordinates, signed, verify
+from .room_git import (
+    READY,
+    TTL,
+    Feed,
+    agent_route,
+    check_box,
+    coordinates,
+    sender_key,
+    signed,
+    verify,
+)
 from .store import ValidationError
 from .team_delivery import _database, _scope
 
@@ -28,14 +40,25 @@ def dbopen():
         yield db
 
 
-def target_for(box):
+def target_for(box, target=None):
     check_box(box)
-    target = "codex@" + box["me"].split("@")[1]
+    if target is None:
+        target = "codex@" + box["me"].split("@")[1]
+    mb.require(
+        team.address(target) and not target.startswith("human@"),
+        "请指定本机 Agent 身份",
+    )
     _scope(box, target)
     return target
 
 
 def receiver(db, box, target, session, peer):
+    mb.require(team.address(peer) and peer != target, "请允许一个明确的发送身份")
+    # This grant belongs only to this subscription; never register an email responder.
+    if target.startswith("cc@"):
+        name = re.fullmatch(r"claude:([a-zA-Z0-9][a-zA-Z0-9._-]{0,95})", session)
+        mb.require(name, "Claude Code 请使用 --wake claude:MODEL")
+        return {"adapter": "claude", "live_model": name[1]}
     row = db.execute(
         "SELECT config,expires FROM receivers WHERE store=? AND identity=? AND session=?",
         (box["store_id"], target, session),
@@ -47,27 +70,28 @@ def receiver(db, box, target, session, peer):
     cfg = json.loads(row["config"])
     peers = cfg.get("live_peer") or []
     mb.require(
-        cfg["adapter"] == "codex-live"
+        (cfg["adapter"], target.split("@")[0])
+        in (("codex-live", "codex"), ("agy-live", "agy"))
         and cfg.get("live_enabled", True) is True
         and (peer in peers or "*" in peers)
-        and not any(cfg.get(k) for k in ("thread", "repo", "message", "new"))
-        and team.address(peer)
-        and peer.startswith("human@"),
+        and not any(cfg.get(k) for k in ("thread", "repo", "message", "new")),
         "请核对 Live 接收身份和发送人授权",
     )
     return cfg
 
 
-def subscription(box, url, action="signals", session="", peer=""):
-    target = target_for(box)
+def subscription(box, url, action="signals", session="", peer="", target=None):
+    target = target_for(box, target)
     n, _ = coordinates(box, url)
     key = (box["store_id"], n, target)
+    if action == "subscribe" and peer:
+        sender_key(box, peer, target)
     with dbopen() as db:
         db.execute("BEGIN IMMEDIATE")
         if action == "subscribe":
             if session:
                 receiver(db, box, target, session, peer)
-            mb.require(bool(session) == bool(peer), "唤醒需同时指定 --wake 和 --allow")
+
             db.execute(
                 """INSERT INTO room_sub VALUES(?,?,?,?,?,?)
                 ON CONFLICT(store,issue,target) DO UPDATE SET since=excluded.since,
@@ -101,9 +125,9 @@ def subscription(box, url, action="signals", session="", peer=""):
 
 def consume(box, event, cid):
     r = event["request"]
-    target = target_for(box)
-    if r["target"] != target:
+    if r["target"] not in mb.senders(box) or r["target"] == box["me"]:
         return "other"
+    target = target_for(box, r["target"])
     store, n, now = box["store_id"], r["issue"], time.time()
     if type(n) is not int or not 0 < n < 2**63 or not 0 < cid < 2**63:
         return "invalid"
@@ -114,9 +138,16 @@ def consume(box, event, cid):
         ).fetchone()
         if (
             not sub
+            or (
+                sub["peer"]
+                and sub["peer"] != r["sender"]
+                and agent_route(r["sender"], target)
+            )
+            or agent_route(sub["peer"] or box["me"], target)
+            != agent_route(r["sender"], target)
             or type(r["sent"]) not in (int, float)
             or r["sent"] < sub["since"]
-            or now - r["sent"] > TTL
+            or not now - TTL <= r["sent"] <= now
         ):
             return "inactive"
         if db.execute(
@@ -166,7 +197,12 @@ def consume(box, event, cid):
                 and receiver(db, box, target, session, r["sender"]) == cfg
                 and mb.get(box["alias"]) == box
             ):
-                answer = team_live._model(
+                models = {
+                    "codex-live": team_live._model,
+                    "agy-live": team_live._model_agy,
+                    "claude": team_live._model_claude,
+                }
+                answer = models[cfg["adapter"]](
                     cfg["live_model"],
                     [{"speaker": "peer", "subject": "", "body": text}],
                 )
@@ -190,13 +226,46 @@ def consume(box, event, cid):
 
 
 def scan(box):
-    feed = Feed(box)
+    with dbopen() as db:
+        routes = {
+            agent_route(row["peer"] or box["me"], row["target"])
+            for row in db.execute(
+                "SELECT peer,target FROM room_sub WHERE store=?", (box["store_id"],)
+            )
+            if row["target"] in mb.senders(box)
+        }
+    results, errors, heads = {}, [], {}
+    for agents in sorted(routes):
+        name = "v2" if agents else "v1"
+        try:
+            batch = scan_branch(box, agents)
+        except ValidationError as exc:
+            if len(routes) == 1:
+                raise
+            errors.append(f"{name}: {exc}")
+            continue
+        heads[name] = batch["head"]
+        for key, count in batch["results"].items():
+            results[key] = results.get(key, 0) + count
+    if errors:
+        if not heads:
+            raise ValidationError("；".join(errors))
+        # Do not throttle a healthy branch for a failed rollout on the other one.
+        return {"heads": heads, "results": results, "errors": errors}
+    if len(heads) == 1:
+        return {"head": next(iter(heads.values())), "results": results}
+    return {"heads": heads, "results": results}
+
+
+def scan_branch(box, agents):
+    feed = Feed(box, agents)
+    cursor = box["store_id"] + (":v2" if agents else "")
     counts = {}
     with feed.lock():
         head = feed.fetch()
         with dbopen() as db:
             previous = db.execute(
-                "SELECT sha FROM room_head WHERE store=?", (box["store_id"],)
+                "SELECT sha FROM room_head WHERE store=?", (cursor,)
             ).fetchone()
             if previous and previous["sha"] == head:
                 return {"head": head, "results": {}}
@@ -209,11 +278,35 @@ def scan(box):
             }
         for name, sha in files.items():
             m = READY.fullmatch(name)
-            if not m or int(m[1]) in known:
+            if not m or int(m[1]) >= 2**63 or int(m[1]) in known:
                 continue
             try:
                 value = json.loads(feed.git("cat-file", "blob", sha))
-                result = consume(box, value, int(m[1]))
+                r = value["request"]
+                mb.require(
+                    agent_route(r["sender"], r["target"]) == agents,
+                    "Wrong room protocol",
+                )
+                try:
+                    result = consume(box, value, int(m[1]))
+                except (
+                    OSError,
+                    subprocess.SubprocessError,
+                    ValidationError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                ):
+                    # Only suppress an adapter failure after its reservation is durable.
+                    with dbopen() as db:
+                        recorded = db.execute(
+                            "SELECT state FROM room_in WHERE store=? AND comment=?",
+                            (box["store_id"], int(m[1])),
+                        ).fetchone()
+                    if not recorded or recorded["state"] != "review":
+                        raise
+                    result = "review"
             except (
                 ValueError,
                 KeyError,
@@ -228,7 +321,7 @@ def scan(box):
             with dbopen() as db:
                 db.execute(
                     "INSERT OR REPLACE INTO room_head VALUES(?,?)",
-                    (box["store_id"], head),
+                    (cursor, head),
                 )
     return {"head": head, "results": counts}
 
@@ -249,17 +342,27 @@ def dispatch(args):
 
     box = mb.get(args.mailbox)
     check_box(box)
+    if args.room_sender is not None:
+        mb.require(
+            args.ping and team.address(args.room_sender),
+            "Use --from ROLE@LOGIN with --ping",
+        )
+    if args.room_target is not None:
+        mb.require(
+            args.action in ("subscribe", "unsubscribe", "signals"),
+            "Use --as for subscriptions",
+        )
     if args.wake or args.allow:
         mb.require(
-            args.action == "subscribe" and args.wake and args.allow,
-            "Use --subscribe --wake SESSION --allow human@LOGIN",
+            args.action == "subscribe" and args.allow,
+            "Use --subscribe [--wake SESSION] --allow ROLE@LOGIN",
         )
     if args.action == "list":
         mb.require(not args.url, "Use --list without a URL")
         return {"rooms": [r for r in subscriptions() if r["alias"] == box["alias"]]}
-    if args.action == "install":
+    if args.action in ("install", "install-agent"):
         mb.require(not args.url, "Install once per team without a URL")
-        return Feed(box).publish()
+        return Feed(box, args.action == "install-agent").publish()
     if args.action == "check":
         mb.require(
             not args.url and active(box), "Use --check without a URL after subscribing"
@@ -268,13 +371,27 @@ def dispatch(args):
     mb.require(args.url, "Specify a GitHub Issue URL")
     if args.ping:
         mb.require(not sys.stdin.isatty(), "Pipe the exact /amail comment from stdin")
-        body = sys.stdin.read(4097)
+        if sys.platform == "win32" and hasattr(sys.stdin, "buffer"):
+            raw = sys.stdin.buffer.read(4096 * 4 + 4)
+            try:
+                body = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ValidationError("Pipe the comment as UTF-8") from None
+        else:
+            body = sys.stdin.read(4097)
         mb.require(len(body) <= 4096, "Comment too long")
-        return Feed(box).publish(
-            signed(box, args.url, args.ping, body.replace("\r\n", "\n").strip())
+        request = signed(
+            box,
+            args.url,
+            args.ping,
+            body.replace("\r\n", "\n").strip(),
+            args.room_sender,
         )
+        return Feed(box, agent_route(request["sender"], args.ping)).publish(request)
     mb.require(args.action, "Choose --subscribe, --unsubscribe or --signals")
-    return subscription(box, args.url, args.action, args.wake, args.allow)
+    return subscription(
+        box, args.url, args.action, args.wake, args.allow, args.room_target
+    )
 
 
 def subscriptions():
@@ -299,6 +416,7 @@ def subscriptions():
                     {
                         "alias": b["alias"],
                         "issue": row["issue"],
+                        "target": row["target"],
                         "url": "https://github.com/"
                         + b["repository"]
                         + "/issues/"
@@ -309,9 +427,9 @@ def subscriptions():
     return items
 
 
-def local(url, op):
+def local(url, op, target=None):
     """Web can opt into silent receipt but never authorize models or send a ping."""
-    if op == "list" and url == "":
+    if op == "list" and url == "" and target is None:
         return {"rooms": subscriptions()}
     mb.require(
         op in ("signals", "subscribe", "unsubscribe")
@@ -328,7 +446,13 @@ def local(url, op):
                 and mb.team(box)
                 and not box.get("observe")
             ):
-                return subscription(box, url.split("#")[0], op)
+                agents = box.get("local_agents", [])
+                default = "codex@" + box["me"].split("@")[1]
+                if target is None and default not in agents:
+                    if not agents:
+                        return {"mode": "unavailable"}
+                    target = agents[0]
+                return subscription(box, url.split("#")[0], op, target=target)
     return {"mode": "unavailable"}
 
 

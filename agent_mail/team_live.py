@@ -3,8 +3,10 @@
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -12,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 
 from . import mailboxes as mb
+from .store import ValidationError
+from .live_platform import agy_command as _agy_live_command, runtime_env
 from .sync import _sync_lock
 from .team import DIRECTORY
 from .team_delivery import VerifiedInbox, _database, active_addresses
@@ -127,7 +131,7 @@ def _model(model, rows):
     mb.require(cli, "Codex CLI not available")
     with tempfile.TemporaryDirectory(prefix="amail-live-") as temp:
         role = Path(temp) / "role.md"
-        role.write_text(INSTRUCTIONS)
+        role.write_text(INSTRUCTIONS, encoding="utf-8")
         schema = Path(temp) / "answer.json"
         schema.write_text(json.dumps(SCHEMA))
         cmd = [
@@ -146,7 +150,7 @@ def _model(model, rows):
             "-c",
             "project_doc_max_bytes=0",
             "-c",
-            "model_instructions_file=" + str(role),
+            "model_instructions_file=" + role.as_posix(),
             "-c",
             "web_search=disabled",
             "-c",
@@ -178,11 +182,11 @@ def _model(model, rows):
             [*cmd, "-"],
             input=_payload(rows),
             cwd=temp,
-            env={"HOME": temp, "CODEX_HOME": str(Path.home() / ".codex"),
+            env={**runtime_env(), "HOME": temp, "CODEX_HOME": str(Path.home() / ".codex"),
                  "PATH": os.environ.get("PATH", os.defpath)},
             capture_output=True,
             timeout=120,
-            text=True,
+            text=True, encoding="utf-8",
             check=True,
         )
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -212,19 +216,79 @@ _AGY_ALLOWED_STEPS = frozenset(
 )
 
 
+def _model_claude(model, rows):
+    """One isolated Claude Code draft. No mail access, tool use or follow-up turn."""
+    cli = shutil.which("claude")
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    mb.require(cli and key, "Claude Code CLI or API key unavailable")
+    with tempfile.TemporaryDirectory(prefix="amail-room-cc-") as temp:
+        proc = subprocess.run(
+            [
+                cli, "--bare", "--print", "--model", model, "--tools", "",
+                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                "--disable-slash-commands", "--no-session-persistence", "--max-turns", "1",
+                "--output-format", "json", "--system-prompt",
+                INSTRUCTIONS + ' 只输出 JSON 对象 {"answer":"..."}。',
+            ],
+            input=_payload(rows),
+            cwd=temp,
+            env={**runtime_env(), "HOME": temp, "PATH": os.environ.get("PATH", os.defpath),
+                 "ANTHROPIC_API_KEY": key},
+            capture_output=True, timeout=120, text=True, encoding="utf-8", check=True,
+        )
+    event = json.loads(proc.stdout)
+    mb.require(
+        event.get("type") == "result" and event.get("subtype") == "success"
+        and event.get("is_error") is False and event.get("num_turns") == 1
+        and not event.get("permission_denials"),
+        "Unexpected Claude Code activity",
+    )
+    data = json.loads(event["result"])
+    mb.require(isinstance(data, dict) and set(data) == {"answer"} and isinstance(data["answer"], str),
+               "Invalid Claude Code draft")
+    answer = Answer(data["answer"].strip())
+    usage = event.get("usage") or {}
+    answer.usage = {k: v for k, v in usage.items()
+                    if k in ("input_tokens", "output_tokens", "cache_read_input_tokens") and type(v) is int}
+    return answer
+
+
+def _agy_answer(pairs):
+    # Reject extra / duplicate keys, nested objects and non-string values.
+    mb.require(
+        len(pairs) == 1 and pairs[0][0] == "answer" and isinstance(pairs[0][1], str),
+        "Invalid AGY answer",
+    )
+    return dict(pairs)
+
+
 def _model_agy(model, rows):
     cli = shutil.which("agy")
     if not cli:
-        candidate = Path.home() / ".local" / "bin" / "agy"
+        candidate = Path.home() / ".local" / "bin" / ("agy.exe" if os.name == "nt" else "agy")
         if candidate.is_file() and os.access(candidate, os.X_OK):
             cli = str(candidate)
     mb.require(cli, "AGY CLI not available")
     with tempfile.TemporaryDirectory(prefix="amail-live-agy-") as temp:
-        schema = Path(temp) / "answer.json"
-        schema.write_text(json.dumps(SCHEMA))
-        prompt = INSTRUCTIONS + "\n\n" + _payload(rows)
+        # Use a fresh top-level CLI profile. Never load the coding agent's default
+        # prompt/tools or put untrusted mail in an instruction file.
+        name = "amail-qa-" + secrets.token_hex(6)
+        profile = Path(temp) / ".agents" / "agents" / (name + ".md")
+        profile.parent.mkdir(parents=True)
+        profile.write_text(
+            f"---\nname: {name}\ndescription: Answer a single mail question.\n"
+            "excludeDefaultComponents: true\ntools: []\n---\n"
+            + INSTRUCTIONS
+            + ' 只输出一个 JSON 对象 {"answer":"..."}，不要代码块。\n',
+            encoding="utf-8",
+        )
+        # --json-schema can force more generations even after a complete answer.
+        # Parse the one response here and leave invalid results for review.
+        prompt = _payload(rows)
         cmd = [
-            cli,
+            *_agy_live_command(cli, temp),
+            "--agent",
+            name,
             "--disable-slash-commands",
             "--no-server",
             "--sandbox",
@@ -234,8 +298,6 @@ def _model_agy(model, rows):
             "low",
             "--output-format",
             "stream-json",
-            "--json-schema",
-            str(schema),
             "--print-timeout",
             "110s",
             f"--print={prompt}",
@@ -245,10 +307,10 @@ def _model_agy(model, rows):
             cmd,
             stdin=subprocess.DEVNULL,
             cwd=temp,
-            env={"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath)},
+            env={**runtime_env(), "HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath)},
             capture_output=True,
             timeout=120,
-            text=True,
+            text=True, encoding="utf-8",
             check=True,
         )
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -263,12 +325,19 @@ def _model_agy(model, rows):
             "Unexpected AGY activity",
         )
     result = events[-1].get("result") or {}
-    mb.require(result.get("status") == "SUCCESS", "Incomplete AGY turn")
-    data = result.get("structured_output")
     mb.require(
-        isinstance(data, dict) and set(data) == {"answer"} and isinstance(data["answer"], str),
-        "Invalid output",
+        result.get("status") == "SUCCESS"
+        and type(result.get("num_turns")) is int and result["num_turns"] == 1
+        and sum(e.get("event") == "result" for e in events) == 1,
+        "Expected one completed AGY turn",
     )
+    raw = result.get("response")
+    mb.require(isinstance(raw, str), "Missing AGY answer")
+    try:
+        data = json.loads(raw, object_pairs_hook=_agy_answer)
+    except (ValueError, RecursionError):
+        raise ValidationError("Invalid AGY answer") from None
+    mb.require(isinstance(data, dict), "Expected a single AGY answer")
     answer = Answer(data["answer"].strip())
     usage = result.get("usage") or {}
     answer.usage = {

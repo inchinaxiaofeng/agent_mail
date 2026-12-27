@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-mail"
-version = "1.5.0"
+version = "1.6.0"
 description = "Conflict-free, cross-machine mailbox and coordination layer for AI coding agents"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = []
+dependencies = ["pywin32>=306; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 desktop = ["websocket-client>=1.6"]
@@ -24,4 +24,4 @@ amail-monitor = "agent_mail.monitor:main"
 include = ["agent_mail*"]
 
 [tool.setuptools.package-data]
-agent_mail = ["static/*", "static/vendor/*", "room-action.yml"]
+agent_mail = ["static/*", "static/vendor/*", "room-action.yml", "room-action-v2.yml"]

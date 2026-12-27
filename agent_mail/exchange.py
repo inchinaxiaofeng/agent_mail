@@ -117,6 +117,8 @@ class Exchange:
             for k, v in os.environ.items()
             if k in ("HOME", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LANG")
         }
+        from .live_platform import runtime_env
+        env.update(runtime_env())
         env.update(
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,

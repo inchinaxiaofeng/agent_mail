@@ -14,7 +14,12 @@ const path = require("node:path");
       page.on("request", r=>{if(r.url().endsWith("/api/room")) requests.push(r.postDataJSON())});
       let mode="off";
       await page.route("**/api/room/subscription",async route=>{
-        const {url,op}=route.request().postDataJSON();
+        const {url,op,target}=route.request().postDataJSON();
+        if (op==="list") return route.fulfill({json:{rooms:[
+          {alias:"demo",issue:42,mode:"wake",target:"cc@bob",url:"https://github.com/team/project/issues/42"}
+        ]}});
+        if (target==="cc@bob") return route.fulfill({json:{mode:"wake",target,session:"claude:sonnet",
+          peer:"codex@alice",signals:[]}});
         if(op==="subscribe") mode="silent";
         if(op==="unsubscribe") mode="off";
         await route.fulfill({json:{mode:url.includes("other/")?"unavailable":mode,
@@ -58,6 +63,10 @@ const path = require("node:path");
       await page.keyboard.press("Escape");
       assert(!await $("#room").isVisible());
       assert(requests.length===4 && requests.every(x=>Object.keys(x).join()==="url"));
+      await $("#btn-room").click();
+      await $("#room-list").getByRole("button",{name:/cc@bob/}).click();
+      await $("#room-signals").getByText("cc@bob · 定向唤醒 · claude:sonnet").waitFor();
+      await $("#room-signals").getByText(/codex@alice/).waitFor();
       assert.deepEqual(errors,[]);
       console.log("PASS room", width);
       await page.close();

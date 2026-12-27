@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import UUID
 
 from . import codex_transport
+from .live_platform import ensure_private_file
 from . import desktop, mailbox_events, mailboxes as mb, team_desktop
 from .frontmatter import parse_frontmatter
 from .models import Message
@@ -46,12 +47,7 @@ SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 def _database():
     path = mb.config().parent / "receivers.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        st = os.fstat(fd)
-        mb.require(st.st_uid == os.getuid() and st.st_mode & 0o077 == 0, "Unsafe receiver database")
-    finally:
-        os.close(fd)
+    ensure_private_file(path)
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     try:
@@ -598,7 +594,7 @@ def _drain_locked(box, store, scopes):
             pending = snapshot.list_inbox(identity, unread_only=True, unacked_only=True, limit=0)
             pending_ids = {msg["id"] for msg in pending if not msg.get("is_replied")}
             with db:
-                if fcntl is not None:
+                if fcntl is not None or os.name == "nt":
                     db.execute(
                         "UPDATE deliveries SET state='review',reason='adapter-interrupted',updated=? "
                         "WHERE store=? AND identity=? AND state='reserved'",

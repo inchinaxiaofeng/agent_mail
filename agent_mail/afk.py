@@ -1,13 +1,13 @@
 """Local availability preference. Never interpret received mail as a command."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .models import utc_now_iso
+from .sync import _file_lock
 
 COMMANDS = {"/afk:on": True, "/afk:off": False}
 NOTICE = (
@@ -31,19 +31,20 @@ def switch(home: Path, command: str) -> dict:
         raise ValueError("Expected /afk:on or /afk:off")
     folder = home / "tmp"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / "afk.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _file_lock(folder / "afk.lock"):
         current = status(home)
         if current["enabled"] == COMMANDS[command]:
             return current
         updated = {"enabled": COMMANDS[command], "changed_at": utc_now_iso()}
-        with NamedTemporaryFile(dir=folder, mode="w", delete=False) as temp:
-            name = Path(temp.name)
-            try:
+        name = None
+        try:
+            with NamedTemporaryFile(dir=folder, mode="w", delete=False) as temp:
+                name = Path(temp.name)
                 json.dump(updated, temp)
                 temp.flush()
                 os.fsync(temp.fileno())
-                os.replace(name, folder / "afk.json")
-            finally:
+            os.replace(name, folder / "afk.json")
+        finally:
+            if name:
                 name.unlink(missing_ok=True)
         return updated

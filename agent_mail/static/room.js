@@ -86,13 +86,13 @@
       if (seq!==listSeq || !res.ok || !Array.isArray(data.rooms)) return;
       list.replaceChildren(element("small","本机订阅"));
       for (const r of data.rooms) {
-        const label=r.alias+" #"+r.issue+(r.mode==="wake"?" · 唤醒":" · 静默");
-        list.append(button(label,()=>load(r.url)));
+        const label=r.alias+" #"+r.issue+(r.target?" · "+r.target:"")+(r.mode==="wake"?" · 唤醒":" · 静默");
+        list.append(button(label,()=>load(r.url,r.target)));
       }
       list.hidden=!data.rooms.length;
     } catch { if(seq===listSeq) list.hidden=true; }
   }
-  let localURL = "", localSeq = 0;
+  let localURL = "", localSeq = 0, receiver;
   async function subscription(url, op="signals") {
     const seq = ++localSeq;
     const endpoint = url.split("#")[0];
@@ -103,13 +103,14 @@
     try {
       const res = await fetch("/api/room/subscription", {
         method:"POST", headers:{"Content-Type":"application/json","X-Amail":"room"},
-        body:JSON.stringify({url:endpoint,op})
+        body:JSON.stringify({url:endpoint,op,target:receiver?.startsWith("codex@") ? undefined : receiver})
       });
       const data = await res.json();
       if (seq !== localSeq || input.value.split("#")[0] !== endpoint) return;
       if (!res.ok) throw Error(data.error || "订阅操作失败");
       if (!["off","silent","wake"].includes(data.mode)) return;
       localURL = endpoint;
+      receiver = data.target || receiver;
       if (op!=="signals") subscriptions();
       const enabled = data.mode!=="off", bar=element("div","");
       const mode = data.mode==="wake" ? "定向唤醒 · "+data.session :
@@ -118,7 +119,7 @@
         toggle.disabled = true;
         subscription(endpoint,enabled?"unsubscribe":"subscribe");
       });
-      bar.append(element("strong",mode), original(endpoint), toggle);
+      bar.append(element("strong",(receiver?receiver+" · ":"")+mode), original(endpoint), toggle);
       signals.replaceChildren(bar);
       signals.append(element("small", data.mode==="wake" ? "仅接收 "+data.peer+" 的签名点名，草稿仅本机可见。" :
         "仅接收签名点名，普通评论不唤醒。开启推理需本机 CLI 授权。"));
@@ -148,9 +149,10 @@
       }
     }
   }
-  input.addEventListener("input",()=>{++localSeq; signals.hidden=true; localURL="";});
-  async function load(url) {
+  input.addEventListener("input",()=>{++localSeq; signals.hidden=true; localURL=""; receiver=undefined;});
+  async function load(url, selected) {
     if (!url) return;
+    receiver = selected || (localURL===url.split("#")[0] ? receiver : undefined);
     request?.abort();
     const active = request = new AbortController();
     input.value = url;

@@ -2,11 +2,11 @@
 
 import hashlib
 import json
-import os
 import sqlite3
 from contextlib import closing
 
 from . import desktop, mailboxes as mb
+from .live_platform import ensure_private_file
 from .store import _build_reply_lookup, message_requires_reply
 from .team_delivery import VerifiedInbox
 from .team_live import RECEIPT, _normal
@@ -147,7 +147,6 @@ def review_action(store, body):
         markers = store.tmp_dir / "web-reviewed"
         markers.mkdir(mode=0o700, exist_ok=True)
         # Each version has its own marker, so parallel reviews cannot erase one another.
-        fd = os.open(markers / item["version"], os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
+        ensure_private_file(markers / item["version"])
         return {"ok": True}
     raise mb.ValidationError("审查记录已变更，请刷新")

@@ -610,7 +610,8 @@ class AgyLive(unittest.TestCase):
                     "event": "result",
                     "result": {
                         "status": status,
-                        "structured_output": {"answer": answer},
+                        "num_turns": 1,
+                        "response": json.dumps({"answer": answer}),
                         "usage": {
                             "input_tokens": 120,
                             "cache_read_tokens": 80,
@@ -654,11 +655,57 @@ class AgyLive(unittest.TestCase):
                 default=True,
             )
 
+    def test_agy_mcp_isolation_is_per_process_and_platform(self):
+        cli = "/opt/agy"
+        with patch.object(live.sys, "platform", "darwin"), patch.object(live.os, "access", return_value=True):
+            self.assertEqual(live._agy_live_command(cli), [cli])
+            config = Path.home() / ".gemini" / "config" / "mcp_config.json"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("fixture")
+            argv = live._agy_live_command(cli)
+            self.assertEqual(argv[:4], ["/usr/bin/sandbox-exec", "-D", "MCP=" + str(config.resolve()), "-p"])
+            self.assertIn('deny file-read-data file-write* (literal (param "MCP"))', argv[4])
+            self.assertNotIn(str(config), argv[4])
+            self.assertEqual(argv[5:], [cli])
+            with patch.object(live.sys, "platform", "linux"):
+                self.assertEqual(live._agy_live_command(cli), [cli])
+            with patch.object(live.os, "access", return_value=False):
+                self.assertEqual(live._agy_live_command(cli), [cli])
+            self.assertEqual(config.read_text(), "fixture")
+
+    @unittest.skipUnless(os.access("/usr/bin/sandbox-exec", os.X_OK), "requires macOS sandbox-exec")
+    def test_agy_sandbox_denies_mcp_config_only(self):
+        base = Path.home() / ".gemini" / "config"
+        base.mkdir(parents=True, exist_ok=True)
+        config = base / "mcp_config.json"
+        config.write_text("fixture")
+        (base / "hooks.json").write_text("other")
+        command = live._agy_live_command("/bin/cat")
+        blocked = subprocess.run([*command, str(config)], capture_output=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(blocked.stdout, b"")
+        self.assertEqual(subprocess.check_output([*command, str(base / "hooks.json")]), b"other")
+        self.assertEqual(config.read_text(), "fixture")
+
     def test_model_agy_parsing_and_tool_rejection(self):
         ok = self._agy_stream("42")
+
+        def check_profile(cmd, **kwargs):
+            self.assertNotIn("--json-schema", cmd)
+            name = cmd[cmd.index("--agent") + 1]
+            profile = Path(kwargs["cwd"]) / ".agents" / "agents" / (name + ".md")
+            content = profile.read_text(encoding="utf-8")
+            self.assertIn(f"name: {name}\n", content)
+            self.assertIn("excludeDefaultComponents: true\n", content)
+            self.assertIn("tools: []\n", content)
+            self.assertIn(live.INSTRUCTIONS, content)
+            self.assertNotIn("6*7?", content)
+            self.assertEqual(json.loads(cmd[-1].split("=", 1)[1]), [["P", "Q", "6*7?"]])
+            return ok
+
         with (
             patch.object(live.shutil, "which", return_value="/usr/local/bin/agy"),
-            patch.object(live.subprocess, "run", return_value=ok) as run,
+            patch.object(live.subprocess, "run", side_effect=check_profile) as run,
         ):
             ans = live._model_agy("gemini-4-carbon-low", [{"speaker": "peer", "subject": "Q", "body": "6*7?"}])
         self.assertEqual(str(ans), "42")
@@ -666,6 +713,8 @@ class AgyLive(unittest.TestCase):
             ans.usage,
             {"input_tokens": 120, "cached_input_tokens": 80, "output_tokens": 5, "reasoning_output_tokens": 0},
         )
+        run.assert_called_once()
+        self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
         cmd = run.call_args.args[0]
         self.assertIn("--disable-slash-commands", cmd)
         self.assertIn("--no-server", cmd)
@@ -690,6 +739,53 @@ class AgyLive(unittest.TestCase):
             self.assertRaises(ValidationError),
         ):
             live._model_agy("gemini-4-carbon-low", [])
+
+    def test_agy_rejects_bad_json_or_repeated_turns_without_retry(self):
+        for changes in [
+            {"response": "plain text"},
+            {"response": '{"answer":"x","answer":"y"}'},
+            {"response": '{"answer":"x","to":"human@eve"}'},
+            {"response": '{"answer":null}'},
+            {"response": '{"answer":"x"}\n{"answer":"y"}'},
+            {"response": '["x"]'},
+            {"num_turns": 2},
+            {"num_turns": True},
+        ]:
+            result = self._agy_stream("42")
+            lines = result.stdout.splitlines()
+            last = json.loads(lines.pop())
+            last["result"].update(changes)
+            result.stdout = "\n".join([*lines, json.dumps(last)])
+            with (
+                self.subTest(changes=changes),
+                patch.object(live.shutil, "which", return_value="/usr/local/bin/agy"),
+                patch.object(live.subprocess, "run", return_value=result) as run,
+            ):
+                with self.assertRaises(ValidationError):
+                    live._model_agy("gemini-4-carbon-low", [])
+                run.assert_called_once()
+
+    def test_agy_bad_response_requires_review_and_is_not_resent(self):
+        td.register(
+            self.box, "agy@alice", "agy-live", "agy-live",
+            live_peer=["human@alice"], live_model="gemini-4-carbon-low", default=True,
+        )
+        question = self.store.send_message(
+            "human@alice", ["agy@alice"], "Math", "2+2?", msg_type="question", expects_reply=True
+        )
+        stream = self._agy_stream("4").stdout
+        lines = stream.splitlines()
+        event = json.loads(lines.pop())
+        event["result"]["response"] = "4"
+        malformed = "\n".join([*lines, json.dumps(event)])
+        script = self.root / "agy"
+        script.write_text(f"#!/usr/bin/env python3\nprint({malformed!r})\n")
+        script.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            results = td.drain(self.box, self.store, ["agy@alice"])
+            self.assertEqual([r["state"] for r in results], ["review"])
+            self.assertEqual(td.drain(self.box, self.store, ["agy@alice"]), [])
+        self.assertFalse(any(m.reply_to == question["id"] for m in self.store._iter_messages()))
 
     def _write_fake_agy(self, answer):
         bindir = self.root / "bin"

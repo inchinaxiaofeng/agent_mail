@@ -10,6 +10,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .live_platform import ensure_private_file
 from .models import REPLY_REQUIRED_TYPES, parse_recipient_address
 from .store import AgentMailError, ValidationError
 
@@ -139,8 +140,7 @@ class Desktop:
             require(self.path.is_file() and not self.path.is_symlink(), "No local Desktop registry")
             return
         root.mkdir(mode=0o700, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
+        ensure_private_file(self.path)
         with closing(self.connect()) as db:
             db.executescript(SCHEMA)
 
@@ -159,11 +159,7 @@ class Desktop:
             yield db
 
     def notify(self):
-        fd = os.open(self.signal, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            os.utime(fd, None)
-        finally:
-            os.close(fd)
+        ensure_private_file(self.signal, touch=True)
 
     def _sessions(self, db):
         return {

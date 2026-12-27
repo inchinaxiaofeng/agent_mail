@@ -30,7 +30,9 @@
       const allowed = url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :
         url.pathname === '/api/room/subscription' ?
-        (typeof payload.url === 'string' && Object.keys(payload).length === 2 &&
+        (typeof payload.url === 'string' &&
+          (Object.keys(payload).length === 2 || (Object.keys(payload).length === 3 &&
+            typeof payload.target === 'string' && payload.op !== 'list')) &&
           ['list','signals','subscribe','unsubscribe'].includes(payload.op)) :
         url.pathname === '/api/mailboxes' ?
         (controls || (canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
