@@ -129,9 +129,11 @@ class Batch(unittest.TestCase):
             private.assert_called_once()
         self.assertEqual(self.calls["push"], 0)
         with (
-            patch("time.time", return_value=until + 1),
+            patch("agent_mail.exchange.time", wraps=time) as transport_time,
             patch("agent_mail.exchange.private") as check,
         ):
+            # Never advance the process-wide monotonic ID generator during atomic writes.
+            transport_time.time.return_value = until + 1
             self.assertEqual(mb.sync(self.box)["published"], 2)
             check.assert_called_once()
         self.assertEqual(self.calls["push"], 1)
