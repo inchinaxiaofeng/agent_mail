@@ -129,8 +129,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    from . import hub
+    from . import discovery, hub
     hub.register(sub)
+    discovery.register(sub)
     room = sub.add_parser("room", help="Preview a GitHub issue or comment without posting")
     room.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output compact JSON")
     room.add_argument("--pretty", action="store_true", default=argparse.SUPPRESS, help="Output full JSON")
@@ -915,6 +916,12 @@ def _dispatch(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     home = getattr(args, "home", None)
     node = getattr(args, "node", None)
+    if args.command == "discover":
+        from . import discovery
+        if args.mailbox or home or node:
+            raise ValueError("discover uses a GitHub repo and a local scope, not a mailbox")
+        print(json.dumps(discovery.dispatch(args), ensure_ascii=False, separators=(",", ":")))
+        return 0
     if args.command == "hub":
         from . import hub
         if args.mailbox or home or node:

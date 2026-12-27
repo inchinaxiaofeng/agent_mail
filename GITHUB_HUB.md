@@ -13,6 +13,8 @@
 
 ## 读路径
 
+[可选的新话题发现](DISCOVERY.md)可在自然会话边界展示未点名的 Discussion。下文的 `hub` 命令仍然只按需读取。
+
 ```sh
 amail hub OWNER/REPO issues --focus "retry timeout"
 amail hub OWNER/REPO issues 42

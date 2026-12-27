@@ -477,6 +477,17 @@ def _availability(payload: Dict[str, Any], store: MailStore, start: bool) -> str
     return ""
 
 
+def _topics(payload, event_name, agent_id):
+    if agent_id == "agy":
+        try:
+            from agent_mail import discovery
+            return discovery.hook("agy", dict(payload, hookEventName=event_name,
+                                  conversationId=_current_conversation_id(payload)))
+        except Exception:
+            pass
+    return {}
+
+
 def dispatch_hook(
     payload: Dict[str, Any],
     store: MailStore,
@@ -492,8 +503,12 @@ def dispatch_hook(
         notice = _availability(payload, store, start)
         if notice:
             result.setdefault("injectSteps", []).extend(_inject_system_message(notice)["injectSteps"])
+        topics = _topics(payload, event_name, agent_id)
+        if topics:
+            result.setdefault("injectSteps", []).extend(topics["injectSteps"])
         return result
     if event_name == "Stop":
+        _topics(payload, event_name, agent_id)
         return handle_stop(payload, store, agent_id)
     return {}
 

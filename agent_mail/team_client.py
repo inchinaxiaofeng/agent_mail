@@ -465,11 +465,19 @@ def run(aliases=(), once=False, interval=180, live=()):
     # stamp, so a blocked adapter cannot accumulate work or delay the next fetch.
     from .room_live import Scheduler
     rooms = Scheduler()
+    from . import discovery
+    topic_task = None
+    next_check = 0
     routing = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as room_pool, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
         while True:
+            # Separate read credential and opt-in. Never use mailbox credentials to fetch topics.
+            if (os.getenv("AMAIL_HUB_REPO") and os.getenv("AMAIL_HUB_TOKEN")
+                    and time.monotonic() >= next_check and (topic_task is None or topic_task.done())):
+                next_check = time.monotonic() + 15
+                topic_task = network.submit(discovery.background)
             selected = {
                 a: b for a, b in mb.entries().items()
                 if b["enabled"] and mb.team(b) and b.get("autosync") and (not aliases or a in aliases)
