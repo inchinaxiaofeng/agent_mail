@@ -137,12 +137,7 @@ def signed(box, url, target, body, sender=None):
         "sent": time.time(),
         "digest": hashlib.sha256(body.encode()).hexdigest(),
     }
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "payload"
-        path.write_bytes(payload(r))
-        r["signature"] = signing.b64(
-            signing.openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", path)
-        )
+    r["signature"] = signing.b64(signing.sign_bytes(key, payload(r)))
     return r
 
 

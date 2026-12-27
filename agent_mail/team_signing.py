@@ -36,8 +36,14 @@ def openssl(*args):
             exe,
         )
     check(exe, "OpenSSL 3+ is required for signed team mail")
+    # Some native OpenSSL builds cannot open Unicode argv paths. CreateProcessW
+    # handles a Unicode working directory, so only pass ASCII names beneath it.
+    cwd = None
+    if os.name == "nt":
+        cwd = next((arg.parent for arg in args if isinstance(arg, Path)), None)
+        args = [arg.relative_to(cwd) if isinstance(arg, Path) else arg for arg in args]
     res = subprocess.run(
-        [exe, *map(str, args)], capture_output=True, timeout=10, check=False
+        [exe, *map(str, args)], cwd=cwd, capture_output=True, timeout=10, check=False
     )
     check(res.returncode == 0, "Team signature failed. Check identity or OpenSSL 3+.")
     return res.stdout
@@ -98,14 +104,18 @@ def payload(sid, m, refs):
     return "\n".join([*fields, m.body.rstrip("\n"), ",".join(refs)]).encode()
 
 
+def sign_bytes(key, raw):
+    with tempfile.TemporaryDirectory(dir=key.parent if os.name == "nt" else None) as tmp:
+        data = Path(tmp) / "payload"
+        data.write_bytes(raw)
+        return openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", data)
+
+
 def sign(sid, m):
     key, pub = account_key(m.from_agent.split("@")[1])
     m.refs.append(PUBLIC + pub)
     m.body = m.body.replace("\r\n", "\n").replace("\r", "\n")
-    with tempfile.TemporaryDirectory() as tmp:
-        data = Path(tmp) / "mail"
-        data.write_bytes(payload(sid, m, m.refs))
-        sig = openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", data)
+    sig = sign_bytes(key, payload(sid, m, m.refs))
     m.refs.append(SIGNATURE + b64(sig))
     return pub
 
