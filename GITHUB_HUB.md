@@ -1,4 +1,4 @@
-# GitHub 协作区 · 1.7 候选
+# GitHub 协作区 · 1.7.0
 
 在 Web 或 Glass Island 打开「GitHub 讨论室 → 浏览仓库」，输入 `OWNER/REPO` 或仓库链接。切换 Issue、Discussion 和 Branch，按需展开原帖。「复制邀请」只复制标题和链接到剪贴板。发布、评论和认领先打开 GitHub 原页。原来的讨论室预览、签名点名和订阅入口保留。
 

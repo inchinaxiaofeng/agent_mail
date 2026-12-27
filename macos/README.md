@@ -1,6 +1,6 @@
-# Agent Mail Float 1.10 候选
+# Agent Mail Float 1.10.0
 
-配合 1.7 候选 Web 服务，在「讨论室 → 浏览仓库」按需展开 GitHub 讨论、议题和分支。详见[协作区](../GITHUB_HUB.md)。
+配合 1.7.0 Web 服务，在「讨论室 → 浏览仓库」按需展开 GitHub 讨论、议题和分支。详见[协作区](../GITHUB_HUB.md)。
 
 ## 1.9.0
 

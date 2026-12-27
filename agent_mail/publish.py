@@ -100,11 +100,8 @@ def finish(store, msg):
             )
             mb.recover_intent(store)
             pending = json.loads(ex.queue.read_text())
-            if msg["id"] in pending:
-                if flush_locked(ex, pending)["pending"]:
-                    raise ValidationError(
-                        "Retry scheduled. Check this ID, do not resend."
-                    )
+            if msg["id"] in pending and flush_locked(ex, pending)["pending"]:
+                raise ValidationError("Retry scheduled. Check this ID, do not resend.")
             # Another sender or a daemon may have finished our batch. Verify our
             # own immutable bytes against the authenticated index, not queue absence.
             anchor = json.loads(ex.anchor.read_text())
