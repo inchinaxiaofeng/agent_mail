@@ -95,6 +95,19 @@ def _check_workspace(env, sid, workspace):
     return meta["projectId"]
 
 
+def create_conversation(project_id, prompt, *, title="", model="", tags=("agent-mail", "autopilot")):
+    """Create a new Desktop conversation inside `project_id` via ConversationService."""
+    from .project_router import create_conversation_in_project
+
+    return create_conversation_in_project(
+        project_id,
+        prompt,
+        title=title,
+        model=model,
+        tags=tags,
+    )
+
+
 def verify(sid, workspace=""):
     try:
         if str(UUID(sid)) != sid:
