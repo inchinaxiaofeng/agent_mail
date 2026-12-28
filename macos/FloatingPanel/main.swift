@@ -312,7 +312,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         switch m["action"] as? String {
         case "roomLink":
             guard let text = m["url"] as? String, text.count <= 512,
-                text.range(of: #"^https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+/(issues(/[0-9]+(#issuecomment-[0-9]+)?|/new)?|discussions(/[0-9]+(#discussioncomment-[0-9]+)?|/new)?|branches|tree/[A-Za-z0-9_./-]+|commit/[0-9a-f]{40})$"#,
+                text.range(of: #"^https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+/(issues(/[0-9]+(#issuecomment-[0-9]+)?|/new)?|discussions(/[0-9]+(#discussioncomment-[0-9]+)?|/new)?|pull/[0-9]+|actions/runs/[0-9]+|branches|tree/[A-Za-z0-9_./-]+|commit/[0-9a-f]{40})$"#,
                            options: .regularExpression) != nil,
                 !text.contains("/../"), !text.contains("/./"), let url = URL(string:text), url.host == "github.com" else { return }
             #if !TEST

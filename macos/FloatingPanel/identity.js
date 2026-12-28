@@ -30,9 +30,19 @@
         ? review && actor === 'human' && ['codex','agy'].includes(payload.receiver)
         : owner && !box.observe && payload.identity === box.me && box.identities.includes(payload.receiver)
           && (review || payload.action === 'live-settings');
-      const allowed = url.pathname === '/api/room/hub' ?
-        (typeof payload.repo === 'string' && ['issues','discussions','branches'].includes(payload.kind) &&
-          Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus'].includes(k))) :
+      const allowed = url.pathname === '/api/room/invite' ?
+        ((payload.store_id === 'internal' ? actor === 'human' : owner && !box.observe) &&
+          ['list','open','accept','decline','defer','narrow','cancel','finish','leave'].includes(payload.op) &&
+          Object.keys(payload).every(k=>['store_id','identity','op','confirm','mid','head','subject','to','scope','ttl'].includes(k))) :
+        url.pathname === '/api/room/discovery' ?
+        (['issues','discussions'].includes(payload.source) &&
+          ['follow','unfollow','subscribe','unsubscribe','inbox','refresh'].includes(payload.op) &&
+          Object.keys(payload).every(k=>['repo','source','op','number','key','by','rev'].includes(k))) :
+        url.pathname === '/api/room/hub' && payload.kind === 'compare' ?
+        Object.keys(payload).every(k=>['repo','kind','issue','base','workflow','budget','candidates'].includes(k)) :
+        url.pathname === '/api/room/hub' ?
+        (typeof payload.repo === 'string' && ['issues','discussions','branches','board'].includes(payload.kind) &&
+          Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus','source'].includes(k))) :
         url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :
         url.pathname === '/api/room/subscription' ?

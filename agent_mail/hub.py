@@ -46,7 +46,9 @@ def request(path, token, payload=None, *, writing=False):
     req = urllib.request.Request("https://api.github.com/" + path, headers=headers,
                                  data=json.dumps(payload).encode() if payload is not None else None)
     if token:
-        require(re.fullmatch(r"[A-Za-z0-9_]+", token), "无效的 GitHub 凭据格式")
+        # Hosted runners may supply an opaque, segmented bearer token.
+        require(isinstance(token, str) and len(token) <= 8192 and
+                re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token), "无效的 GitHub 凭据格式")
         req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as response:
@@ -357,6 +359,7 @@ def _publish(api, plan, login):
         return dict(url=url)
     obj = api.query("discussion(number:$n){id number url locked}", ",$n:Int!", n=n)["discussion"]
     require(obj and obj["number"] == n and obj["url"].lower() == f"{base}/{n}".lower() and not obj["locked"])
+    require(plan.get("discussion_id",obj["id"]) == obj["id"], "目标讨论已变更")
     result = api.graphql("mutation($i:AddDiscussionCommentInput!){addDiscussionComment(input:$i)"
                          "{comment{url}}}", {"i": dict(discussionId=obj["id"], body=plan["body"])},
                          writing=True)["addDiscussionComment"]["comment"]

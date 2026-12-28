@@ -604,7 +604,7 @@ def cli(sub, common):
     mount_cmd.add_argument(
         "--local", action="append", default=[], help="Enable local sender, repeatable"
     )
-    for name in ("directory", "register", "group", "autosync", "refresh"):
+    for name in ("directory", "clients", "register", "group", "autosync", "refresh"):
         p = ops.add_parser(name)
         p.add_argument("alias")
         if name == "register":
@@ -705,7 +705,10 @@ def dispatch(args):
     else:
         box = mb.get(args.alias)
         mb.require(mb.team(box), "Select a team workspace")
-        if op == "register":
+        if op == "clients":
+            from .team_delivery import clients
+            result = {"clients": clients(box)}
+        elif op == "register":
             result = register(
                 box,
                 args.name,

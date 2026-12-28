@@ -71,6 +71,8 @@ function deliveryControls(mail, {
     return box.team && !box.observe && box.me !== box.owner && box.owner.startsWith("human@") &&
       box.identities.includes(box.owner) ? "请在收件列表把团队身份切回 human，再查看待审。" : "";
   }
+  const bindings = scope => (scope.clients || []).filter(row =>
+    row.client === "desktop" || (row.client === "cli" && !["agy-live", "codex-live"].includes(row.adapter)));
 
   function refresh() {
     const visible = mail.deliveryScopes(persona());
@@ -96,10 +98,10 @@ function deliveryControls(mail, {
     resultBadge.hidden = !confirmations;
     const text = confirmations ? "待确认 " + countText(confirmations) : "";
     if (resultBadge.textContent !== text) resultBadge.textContent = text;
-    $("btn-live-settings").hidden = !receivers.length;
+    $("btn-live-settings").hidden = !receivers.length && !visible.some(s => bindings(s).length);
     $("count-reviews").textContent = String(count);
     $("count-reviews").classList.toggle("has-items", count > 0);
-    $("live-state").textContent = enabled ? enabled + " 已开" : "已关";
+    $("live-state").textContent = receivers.length ? (enabled ? "CLI " + enabled + " 已开" : "CLI 已关") : "";
     const current = visible.find(scope => scope.id === mail.id);
     $("team-delivery").hidden = !current;
     if (!current) return;
@@ -108,9 +110,9 @@ function deliveryControls(mail, {
     $("team-reviews").textContent = (local ? "人工审查 " + local : "人工审查") +
       (check ? " · 待确认 " + check : "");
     $("team-reviews").classList.toggle("has-items", local > 0);
-    $("team-live").hidden = !current.receivers.length;
+    $("team-live").hidden = !current.receivers.length && !bindings(current).length;
     const localEnabled = current.receivers.filter(row => row.enabled && !row.expired).length;
-    $("team-live").textContent = "自动问答 · " + (localEnabled ? localEnabled + " 已开" : "已关");
+    $("team-live").textContent = "客户端" + (current.receivers.length ? (localEnabled ? " · CLI " + localEnabled : " · CLI 关") : "");
   }
 
   function error(id, message = "") {
@@ -146,7 +148,7 @@ function deliveryControls(mail, {
     mail.picker.disabled = true;
     currentOnly = scoped;
     $(id === "modal-live" ? "live-title" : "review-title").textContent =
-      (id === "modal-live" ? "自动问答" : "人工审查") + " · " + (scoped ? mail.name(mail.id) : "所有邮箱");
+      (id === "modal-live" ? "接收客户端" : "人工审查") + " · " + (scoped ? mail.name(mail.id) : "所有邮箱");
     tab = "active";
     render();
     openModal(id);
@@ -178,16 +180,17 @@ function deliveryControls(mail, {
 
   function receiverCard(scope, row) {
     const card = element("section", "live-receiver");
+    card.dataset.client = "cli";
     card.dataset.receiver = row.identity;
     card.dataset.session = row.session;
     const header = element("div", "delivery-row");
     const title = element("div", "delivery-info");
-    title.append(element("strong", "", row.identity),
+    title.append(element("strong", "", "CLI 自动问答 · " + row.identity),
       element("small", "", [mail.name(scope.id), row.session, row.model].join(" · ")));
     const toggle = choice("checkbox", "live-enabled", "enabled", "开启", row.enabled && !row.expired);
     const enabled = toggle.firstChild;
     enabled.setAttribute("role", "switch");
-    enabled.setAttribute("aria-label", row.identity + " · " + row.session + " 自动问答");
+    enabled.setAttribute("aria-label", row.identity + " · " + row.session + " CLI 自动问答");
     enabled.disabled = row.expired;
     header.append(title, toggle);
 
@@ -219,7 +222,7 @@ function deliveryControls(mail, {
     card.append(header, summary, editor);
 
     async function update(activate, peers) {
-      const result = await request(scope, "live-settings", row, { session: row.session, enabled: activate, peers });
+      const result = await request(scope, "live-settings", row, { client: "cli", session: row.session, enabled: activate, peers });
       if (!result) {
         enabled.checked = row.enabled;
         return;
@@ -242,8 +245,19 @@ function deliveryControls(mail, {
 
   function settings() {
     error("live");
-    $("live-list").replaceChildren(...scopes().flatMap(scope =>
-      scope.receivers.map(row => receiverCard(scope, row))));
+    $("live-list").replaceChildren(...scopes().flatMap(scope => {
+      const cards = bindings(scope).map(row => {
+        const card = element("section", "live-receiver delivery-info");
+        card.dataset.client = row.client;
+        const label = row.client === "desktop" ? "Desktop" : "CLI";
+        const type = row.adapter === "codex-router" ? "桌面总台" : row.adapter;
+        const state = row.expired ? "已过期" : row.enabled ? "已登记" : "未授权";
+        card.append(element("strong", "", label + " · " + row.identity),
+          element("small", "", [mail.name(scope.id), type, state].join(" · ")));
+        return card;
+      });
+      return cards.concat(scope.receivers.map(row => receiverCard(scope, row)));
+    }));
   }
 
   const states = {

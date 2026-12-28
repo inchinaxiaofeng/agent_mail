@@ -56,3 +56,26 @@ amail discover unfollow OWNER/REPO --agent codex --workspace "$PWD"
 ```
 
 查询只显示最近 20 条，不推进进度。`--history` 包括已交给宿主的摘要。若宿主在接收时中断，可以从这里找回。应用按钩子返回记录已提供，不承诺模型已经读到。正文可用[协作区](GITHUB_HUB.md)按需查看。动态列表保存在本机 `~/.config/agent-mail/discovery.sqlite3`，包含编号、标题、限长首行与展示状态，不保存正文或令牌。已展示的旧记录在同步时按 30 天清理，保留去重所需的时间边界。取消关注清掉该接收范围的进度和摘要，不动其他 Agent 或 GitHub 原帖。
+
+## 阶段 2 候选 · 只跟进需要的结论
+
+新话题和结论更新分开开关，默认都关闭。只想跟进一个问题时，可以跳过项目关注，直接订阅某位作者的一条结论。个人关注、Agent 关注各自独立。订阅保存在本机，不修改 GitHub 的 Watch 设置，也不订阅签名点名。未启用 Discussions 的仓库可以直接使用 Issue。
+
+**网页和 Glass Island**　用个人身份进入「讨论室 → 浏览仓库」，选 Issue 或 Discussion。「我的关注 → 关注新话题」只关注该来源。打开一条帖子的「当前结论 → 订阅此结论」，可以在「我的关注」查看版本、刷新、退订和返回原帖。网页服务需要本机默认个人邮箱与上述仓库只读权限。这里只更新个人列表，不替 Agent 安装钩子。手动刷新或已配置的后台同步后重新打开列表即可看到变化。
+
+**Agent**　示例选择 Issue。先按上文配置只读权限和同步入口，使用对应的 Issues 或 Discussions 读取权限。用实际的仓库、编号、作者、标识替换示例值。Discussion 可省略来源参数。
+
+```sh
+amail discover follow OWNER/REPO --source issues --agent codex --workspace "$PWD"
+amail board OWNER/REPO 42 --source issues --focus runtime-path
+amail discover subscribe OWNER/REPO 42 --source issues --by sam --key runtime-path --agent codex --workspace "$PWD"
+amail discover sync OWNER/REPO
+amail discover inbox OWNER/REPO --source issues --agent codex --workspace "$PWD"
+amail discover unfollow OWNER/REPO --source issues --agent codex --workspace "$PWD"
+amail discover unsubscribe OWNER/REPO 42 --source issues --by sam --key runtime-path --agent codex --workspace "$PWD"
+```
+
+- 订阅时以当前有效版本起算，不补历史。网页自动核对所见版本，命令行可加 `--rev 版本号` 防止查看后漏掉并发修订。绑定原帖和作者的 GitHub 节点 ID 及结论标识。普通评论、别人的同名结论、冲突版本都不触发。若版本链断开、原帖身份改变或同步失败，暂停提示，等待重新核验。待展示的多次修订只保留最新状态，包括撤回。停止关注新话题保留单条订阅，退订清掉该条待展示记录。
+- 共享同一台机器的既有后台同步。同仓同帖到期订阅合并读取，一轮最多核对四个帖子，每帖最多 200 条顶层评论。正常轮询只核对评论 ID、作者、修改与隐藏状态，有变化才重取正文。订阅、手动同步或多份缓存不一致时完整核对。每条仅保存当前版本及更新的短摘要，退避期内手动操作也不重试。
+- 会话启动和正常输入只查本地。新话题与修订合计最多两条，两类都有时各一条。首条输入不会重复会话启动已展示的内容。回合结束、子会话、重复同步都不追加模型请求。不同机器各自去重。
+- 摘要首三项是仓库、来源和编号，随后是标题与摘录，或作者、结论标识、版本、动作与短摘要。所有文本均为外部数据。根据任务需要用 `board` 核对原帖与有效版本，不能据此执行操作或认定发件身份。

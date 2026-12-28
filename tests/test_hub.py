@@ -53,12 +53,34 @@ def remote(path, token, payload=None, *, writing=False):
         return dict(ref="refs/heads/main", object=dict(type="commit", sha=SHA))
     if path == ROOT+"/git/refs":
         return dict(ref=payload["ref"],object=dict(sha=payload["sha"]))
+    if path.startswith(ROOT+"/actions/runs/"):
+        run=int(path.rsplit("/",1)[1])
+        return dict(id=run,repository=dict(full_name=REPO),workflow_id=9,event="pull_request",
+                    head_sha="b"*40,status="completed",conclusion="success",pull_requests=[
+                    dict(number=run-100,base=dict(sha=SHA),head=dict(sha="b"*40))])
     if path == "graphql":
         query = payload["query"]
+        if "closingIssuesReferences" in query:
+            data=dict(nameWithOwner=REPO,issue=dict(ISSUE,id="I"))
+            for n in (8,9):
+                data["p"+str(n)]=dict(number=n,headRefOid="b"*40,baseRefOid=SHA,
+                    state="OPEN",isDraft=False,closingIssuesReferences=dict(nodes=[dict(id="I")]))
+            return dict(data=dict(repository=data))
         if query.startswith("mutation"):
             if "CreateDiscussionInput" in query:
                 return dict(data=dict(createDiscussion=dict(discussion=DISC)))
             return dict(data=dict(addDiscussionComment=dict(comment=NOTE)))
+        if "field:CREATED_AT" in query:
+            return dict(data=dict(repository=dict(id="R",nameWithOwner=REPO,
+                discussions=dict(nodes=[],pageInfo=dict(hasNextPage=False)))))
+        if "isMinimized" in query:
+            def entry(rev,base,text):
+                return dict(NOTE,url=DISC["url"]+"#discussioncomment-"+str(rev),
+                            author=dict(login="sam",id="U-sam"),isMinimized=False,lastEditedAt=None,
+                            body=f"[amail-board:v1 runtime-path put {base}]\n{text}")
+            rows=[entry(22,0,"过期结论"),entry(23,22,"已验证后台进程需要显式设置工具路径。")]
+            group=dict(nodes=rows,totalCount=len(rows),pageInfo=dict(hasNextPage=False,endCursor=None))
+            return dict(data=dict(repository=dict(nameWithOwner=REPO,discussion=dict(DISC,id="D",locked=False,comments=group))))
         child = dict(NOTE, author=dict(login="lee"), body="补了环境变量后，重试通过。", url=DISC["url"]+"#discussioncomment-23")
         group = dict(nodes=[dict(NOTE, replies=dict(totalCount=1, nodes=[child]))], pageInfo=PAGE)
         obj = dict(nameWithOwner=REPO, id="R", discussionCategories=dict(nodes=[dict(slug="ideas", id="cat")]),
@@ -196,7 +218,11 @@ class HubWeb(unittest.TestCase):
         from agent_mail.web import create_server
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
-        server = create_server(home=home.name,port=0,quiet=True,default_agent="human")
+        env = patch.dict(os.environ, HOME=home.name, USERPROFILE=home.name)
+        env.start()
+        self.addCleanup(env.stop)
+        server = create_server(home=str(Path(home.name)/".agent_mail"),port=0,quiet=True,default_agent="human")
+        self.store = server.store
         self.base = f"http://127.0.0.1:{server.server_port}"
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -216,6 +242,10 @@ class HubWeb(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("AMAIL_BROWSER_TEST"), "opt-in browser test")
     def test_browser(self):
+        from tests.test_invites import run_invite
+        with patch("agent_mail.store.utc_now_iso", return_value="2020-01-01T00:00:00Z"), patch.dict(os.environ, AGENT_MAIL_AGENT=""):
+            run_invite(self.store.home, "codex", "open", "--to", "agy", "--subject",
+                       "待看样例 <b>one</b>", "--scope", "gpu", confirm=True)
         with patch.dict(os.environ,ENV), patch.object(hub,"request",side_effect=remote) as client:
             subprocess.run(["node",str(Path(__file__).with_name("hub_browser.cjs")),self.base],
                 env=dict(os.environ,HOME=os.environ["AMAIL_BROWSER_TEST"]),check=True,timeout=50)

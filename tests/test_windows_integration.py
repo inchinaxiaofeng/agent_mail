@@ -90,12 +90,13 @@ class ManagedDelivery(unittest.TestCase):
         # Advance just the poll deadline. Both import and delivery run in the
         # background child. No manual refresh on the receiving profile.
         sync, route = tmp / "last-sync.json", tmp / "last-route.json"
-        previous = route.stat().st_mtime_ns
+        # Desktop registration invalidates the routing marker before the first poll.
+        previous = route.stat().st_mtime_ns if route.exists() else None
         sync.unlink()
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             self.assertIsNone(child.poll(), "Daemon exited before import")
-            if sync.exists() and route.stat().st_mtime_ns != previous:
+            if sync.exists() and route.exists() and route.stat().st_mtime_ns != previous:
                 self.assertTrue(team_runtime.running())
                 return json.loads(route.read_bytes())["route_states"]
             time.sleep(0.2)

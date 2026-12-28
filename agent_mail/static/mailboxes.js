@@ -43,7 +43,7 @@ function createMailboxes(api, onSelect, onMount) {
       for (const box of boxes) {
         if (!box.team || box.observe || !box.me.startsWith("human@")) continue;
         if (!box.live_receivers && !box.reviews) continue;
-        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], history: box.review_history || [], receivers: box.live_receivers || [] });
+        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], history: box.review_history || [], clients: box.clients || [], receivers: box.live_receivers || [] });
       }
       return scopes;
     },
@@ -54,6 +54,7 @@ function createMailboxes(api, onSelect, onMount) {
       const previous = boxes.find(b => b.store_id === mb.id);
       const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
+      mb.inviteAlerts = data.invite_alerts || [];
       internalReviews = data.internal_reviews;
       internalHistory = data.internal_history || [];
       const current = boxes.find(b => b.store_id === mb.id);

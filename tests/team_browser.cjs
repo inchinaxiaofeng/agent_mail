@@ -24,6 +24,7 @@ function box(alias) {
     identity_peers: Object.fromEntries(identities.map(id => [id, all.filter(a => a !== id)])),
     unread: 2, counts_by_identity: { [human]: { unread: 2 }, [agent]: { unread: 5 }, [receiver]: { unread: 1 } },
     reviews: alias === "de" ? [review] : [],
+    clients: alias === "de" ? [{identity: receiver, adapter: "codex-router", client: "desktop", enabled: true}] : [],
     live_receivers: alias === "de" ? [{
       identity: receiver, session: "live", adapter: "codex-live", model: "test-model",
       enabled: true, expired: false, peers: [contact], available: [human, agent, contact], version: "v1",
@@ -162,12 +163,16 @@ async function exercise(browser, float, narrow = false) {
   const toggle = liveCard.locator(".live-enabled");
   assert.equal(await $("#count-reviews").textContent(), "1");
   await settingsButton.click();
+  const desktop = $('#live-list [data-client="desktop"]');
+  assert.match(await desktop.innerText(), /Desktop.*codex@alice/);
+  assert.equal(await desktop.locator("input").count(), 0);
+  assert.match(await liveCard.innerText(), /CLI 自动问答/);
   assert(await toggle.isChecked());
   await toggle.uncheck();
-  await page.waitForFunction(() => document.querySelector("#live-state").textContent === "已关");
+  await page.waitForFunction(() => document.querySelector("#live-state").textContent === "CLI 已关");
   assert.deepEqual(last("live-settings"), {
     action: "live-settings", store_id: "de-store", identity: human, receiver,
-    session: "live", version: "v1", enabled: false, peers: [contact],
+    client: "cli", session: "live", version: "v1", enabled: false, peers: [contact],
   });
   await liveCard.locator(".live-edit").click();
   assert(await $('.live-scope[value="selected"]').isChecked());

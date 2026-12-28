@@ -186,6 +186,7 @@ class Delivery(unittest.TestCase):
             "test",
             "--adapter",
             "cli",
+            "--client", "cli",
             "--default",
             "--command",
             sys.executable,

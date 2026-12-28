@@ -1255,7 +1255,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if segments in (["api", "room"], ["api","room","subscription"], ["api","room","hub"]) and method == "POST":
+            if segments in (["api", "room"], ["api","room","subscription"], ["api","room","hub"], ["api","room","discovery"], ["api","room","invite"]) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
@@ -1267,10 +1267,25 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 if not isinstance(body, dict):
                     raise _HTTPError(400, "Invalid room request")
+                if segments[-1] in ("discovery","invite"):
+                    from . import discovery, invitations
+                    if (self.web_server.store.home != (Path.home()/".agent_mail").resolve()
+                            or self.web_server.default_agent != "human"):
+                        raise _HTTPError(403, "仅限本机个人邮箱")
+                    self._send_json(200, invitations.web_local(self.web_server.store, body)
+                                    if segments[-1]=="invite" else discovery.web_local(body))
+                    return
                 if segments[-1] == "hub":
                     from .hub import browse, repository
                     from .mailboxes import entries, team
-                    if (not set(body) <= {"repo", "kind", "number", "page", "cursor", "focus"}
+                    if body.get("kind") == "compare":
+                        from .comparison import compare
+                        if set(body) != {"kind","repo","issue","base","workflow","budget","candidates"}:
+                            raise _HTTPError(400, "请核对方案字段")
+                        self._send_json(200,compare(body["repo"],body["issue"],body["base"],
+                                                    body["workflow"],body["budget"],body["candidates"]))
+                        return
+                    if (not set(body) <= {"repo", "kind", "number", "page", "cursor", "focus","source"}
                             or not isinstance(body.get("repo"), str)):
                         raise _HTTPError(400, "只允许按仓库浏览")
                     repo = repository(body["repo"])
@@ -1279,6 +1294,15 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                             and not (os.getenv("AMAIL_HUB_TOKEN") and
                                      os.getenv("AMAIL_HUB_REPO", "").lower() == repo.lower())):
                         raise _HTTPError(403, "私有团队仓请单独配置协作区只读凭据。")
+                    if body.get("kind") == "board":
+                        from . import board
+                        if "number" not in body or "cursor" in body:
+                            raise _HTTPError(400, "请选择一条讨论")
+                        self._send_json(200, board.browse(repo, body["number"],
+                                        body.get("focus",""), body.get("page",1), source=body.get("source","discussions")))
+                        return
+                    if "source" in body:
+                        raise _HTTPError(400, "只允许在结论视图选择来源")
                     self._send_json(200, browse(**body))
                     return
                 if segments[-1] == "subscription":

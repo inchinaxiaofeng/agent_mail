@@ -108,6 +108,21 @@ class TeamDesktop(unittest.TestCase):
         self.assertEqual(self.calls[-1][0], "project")
         self.assertEqual(self.live.drain(), [])
 
+    def test_router_and_cli_are_separate_without_implicit_fallback(self):
+        self.live.ask("Before Desktop registration?")
+        self.enable()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["team", "clients", "work"]), 0)
+        rows = json.loads(out.getvalue())["clients"]
+        self.assertEqual({r["client"] for r in rows}, {"desktop", "cli"})
+        self.assertNotIn("hub", out.getvalue())
+        self.live.ask("New Desktop question?")
+        with patch("agent_mail.team_live._model") as model:
+            self.live.drain()
+            model.assert_not_called()
+        self.assertEqual([sid for sid, _ in self.calls], ["hub"])
+
     def test_override_and_fyi(self):
         self.enable("project")
         self.live.ask("FYI", kind="note", expects=False)

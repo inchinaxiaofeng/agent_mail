@@ -68,7 +68,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             "live",
             "codex-live",
             live_peer=[peer],
-            live_model="test-model",
+            client="cli", live_model="test-model",
             default=True,
         )
 
@@ -94,9 +94,45 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
         return config
 
     def set_live(self, config, **changes):
-        data = dict(receiver=ME, session=config["session"], version=config["version"],
+        data = dict(client="cli", receiver=ME, session=config["session"], version=config["version"],
                     enabled=config["enabled"], peers=config["peers"])
         return self.web("live-settings", **{**data, **changes})
+
+    def test_legacy_entry_and_stale_ui_cannot_authorize_cli(self):
+        with td._database() as db, db:
+            cfg = json.loads(db.execute("SELECT config FROM receivers").fetchone()[0])
+            cfg.pop("client")
+            cfg["live_enabled"] = True
+            db.execute("UPDATE receivers SET config=?", (json.dumps(cfg),))
+        row = self.live_config()
+        self.assertEqual((row["client"], row["enabled"]), ("cli", False))
+        with self.assertRaises(ValidationError):
+            self.web("live-settings", receiver=ME, session="live", version=row["version"],
+                     enabled=True, peers=row["peers"])
+        self.ask("Earlier question?")
+        with patch.object(live, "_model", return_value="One answer") as model:
+            self.assertEqual(self.drain(), ["quiet"])
+            model.assert_not_called()
+            self.set_live(row, enabled=True)
+            self.ask("New question?")
+            self.assertEqual(self.drain(), ["replied"])
+            model.assert_called_once()
+
+    def test_client_registration_checks_and_offline_desktop(self):
+        for client in (None, "desktop"):
+            with self.assertRaises(ValidationError):
+                td.register(self.box, ME, "another", "codex-live", client=client, live_model="test")
+        sid = "00000000-0000-4000-8000-000000000012"
+        td.register(self.box, ME, sid, "codex-desktop", client="desktop", default=True)
+        with self.assertRaises(ValidationError):
+            td.register(self.box, ME, sid, "codex-live", client="cli", live_model="test")
+        self.assertEqual({c["client"] for c in td.clients(self.box)}, {"desktop", "cli"})
+        with td._database() as db, db:
+            db.execute("UPDATE receivers SET expires=1 WHERE session=?", (sid,))
+        self.ask("Desktop unavailable?")
+        with patch.object(live, "_model") as model:
+            self.assertEqual(self.drain(), ["waiting"])
+            model.assert_not_called()
 
     def test_web_live_settings_apply_to_new_mail_only(self):
         config = self.live_config()
@@ -160,7 +196,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
         self.addCleanup(self._stop_server, server, thread)
         config = self.live_config()
         payload = json.dumps(dict(
-            action="live-settings", store_id=self.box["store_id"], identity=PEER, receiver=ME,
+            action="live-settings", client="cli", store_id=self.box["store_id"], identity=PEER, receiver=ME,
             session=config["session"], version=config["version"], enabled=False, peers=[PEER],
         )).encode()
         headers = {"X-Amail": "mailboxes", "Content-Type": "application/json"}
@@ -690,7 +726,7 @@ class AgyLive(unittest.TestCase):
             "agy-live",
             "agy-live",
             live_peer=["human@alice"],
-            live_model="gemini-4-carbon-low",
+            client="cli", live_model="gemini-4-carbon-low",
             default=True,
         )
         with self.assertRaises(ValidationError):
@@ -700,7 +736,7 @@ class AgyLive(unittest.TestCase):
                 "bad-codex",
                 "agy-live",
                 live_peer=["human@alice"],
-                live_model="gemini-4-carbon-low",
+                client="cli", live_model="gemini-4-carbon-low",
                 default=True,
             )
         with self.assertRaises(ValidationError):
@@ -710,7 +746,7 @@ class AgyLive(unittest.TestCase):
                 "bad-agy",
                 "codex-live",
                 live_peer=["human@alice"],
-                live_model="test-model",
+                client="cli", live_model="test-model",
                 default=True,
             )
 
@@ -827,7 +863,7 @@ class AgyLive(unittest.TestCase):
     def test_agy_bad_response_requires_review_and_is_not_resent(self):
         td.register(
             self.box, "agy@alice", "agy-live", "agy-live",
-            live_peer=["human@alice"], live_model="gemini-4-carbon-low", default=True,
+            live_peer=["human@alice"], client="cli", live_model="gemini-4-carbon-low", default=True,
         )
         question = self.store.send_message(
             "human@alice", ["agy@alice"], "Math", "2+2?", msg_type="question", expects_reply=True
@@ -862,7 +898,7 @@ class AgyLive(unittest.TestCase):
             "agy-live",
             "agy-live",
             live_peer=["human@alice"],
-            live_model="gemini-4-carbon-low",
+            client="cli", live_model="gemini-4-carbon-low",
             default=True,
         )
         q = self.store.send_message(
@@ -894,7 +930,7 @@ class AgyLive(unittest.TestCase):
             "agy@alice",
             "agy-live",
             "agy-live",
-            live_model="gemini-4-carbon-low",
+            client="cli", live_model="gemini-4-carbon-low",
             default=True,
         )
         with td._database() as db:
@@ -940,7 +976,7 @@ class AgyLive(unittest.TestCase):
             "agy-live",
             "agy-live",
             live_peer=["*"],
-            live_model="gemini-4-carbon-low",
+            client="cli", live_model="gemini-4-carbon-low",
             default=True,
         )
         with patch.dict(os.environ, HOME=other):
@@ -978,7 +1014,7 @@ class AgyLive(unittest.TestCase):
             "agy-live",
             "agy-live",
             live_peer=["*"],
-            live_model="gemini-4-carbon-low",
+            client="cli", live_model="gemini-4-carbon-low",
             default=True,
         )
         # 2,000-char technical answer (> old 900-char cap) is accepted
@@ -1018,7 +1054,7 @@ class AgyLive(unittest.TestCase):
             "agy-live",
             "agy-live",
             live_peer=["*"],
-            live_model="gemini-4-carbon-low",
+            client="cli", live_model="gemini-4-carbon-low",
             default=True,
         )
         self.store.send_message(

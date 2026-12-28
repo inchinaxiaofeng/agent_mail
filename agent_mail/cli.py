@@ -129,7 +129,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    from . import discovery, hub
+    from . import board, comparison, discovery, hub, invitations
+    board.register(sub)
+    comparison.register(sub)
+    wait = sub.add_parser("wait", help="查询本会话的问题回投，或设置本机截止时间、取消等待", parents=[common])
+    wait.add_argument("question_id")
+    wait.add_argument("--as", dest="wait_agent", required=True)
+    limits = wait.add_mutually_exclusive_group()
+    limits.add_argument("--cancel", action="store_true")
+    limits.add_argument("--timeout", help="从现在起等待的时长，如 2h")
+    invitations.register(sub, common)
     hub.register(sub)
     discovery.register(sub)
     room = sub.add_parser("room", help="Preview a GitHub issue or comment without posting")
@@ -143,6 +152,7 @@ def _build_parser() -> argparse.ArgumentParser:
     actions.add_argument("--ping", metavar="AGENT@LOGIN", help="Sign your original Issue comment from stdin")
     room.add_argument("--from", dest="room_sender", metavar="AGENT@LOGIN", help="Local sender for --ping only (default human)")
     room.add_argument("--as", dest="room_target", metavar="AGENT@LOGIN", help="Local subscriber (default codex)")
+    room.add_argument("--client", dest="room_client", choices=("cli",), help="Explicit local CLI draft permission, never implied by Desktop")
     room.add_argument("--wake", default="", metavar="SESSION", help="Local Codex/AGY Live session or claude:MODEL for cc")
     room.add_argument("--allow", default="", metavar="ROLE@LOGIN", help="Allow this exact signed sender")
     actions.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
@@ -917,6 +927,19 @@ def _dispatch(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     home = getattr(args, "home", None)
     node = getattr(args, "node", None)
+    if args.command == "compare":
+        from .comparison import compare
+        if args.mailbox or home or node:
+            raise ValueError("compare uses a GitHub repository, not a mailbox")
+        data = compare(args.repo, args.issue, args.base, args.workflow, args.budget, args.candidate)
+        print(json.dumps(data,ensure_ascii=False,separators=(",",":")))
+        return 0
+    if args.command == "board":
+        from . import board
+        if args.mailbox or home or node:
+            raise ValueError("board uses a GitHub repository, not a mailbox")
+        print(json.dumps(board.dispatch(args), ensure_ascii=False, separators=(",", ":")))
+        return 0
     if args.command == "discover":
         from . import discovery
         if args.mailbox or home or node:
@@ -932,7 +955,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
     if args.command == "room":
         from . import issue_room
-        if args.action or args.ping is not None or args.wake or args.allow or args.room_sender is not None or args.room_target is not None:
+        if args.action or args.ping is not None or args.room_client or args.wake or args.allow or args.room_sender is not None or args.room_target is not None:
             if not args.mailbox or home or node:
                 raise ValueError("Specify --mailbox ALIAS before room")
             from . import room_live
@@ -989,7 +1012,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         mb.require(cmd == "inbox", "Aggregate is read-only")
     elif alias is not None and alias != "internal":
         box = mb.get(alias)
-        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack","check"),
+        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack","check","wait","invite"),
                    "Operation unavailable in external mailbox")
         if cmd == "sync":
             mb.require(args.remote=="origin" and args.branch in (None,"main") and not args.commit_message,
@@ -997,13 +1020,24 @@ def _dispatch(args: argparse.Namespace) -> int:
             _emit_json(mb.sync(box,args.pull_only))
             return 0
         store = mb.open_box(box)
-        if cmd in ("send", "reply") and box.get("codex_router"):
+        if cmd in ("send", "reply") and (box.get("codex_router") or box.get("agy_router")):
             from .team_desktop import remember
             store.on_saved = remember
         if hasattr(args,"agent_id") and cmd != "check":
             args.agent_id = args.agent_id or box["me"]
             mb.require(args.agent_id in mb.senders(box), "Wrong identity")
         mb.require(not getattr(args,"ack",False), "Use explicit local ack")
+
+    if cmd == "invite":
+        from . import invitations
+        result = invitations.dispatch(store, args)
+        _emit_json(result)
+        return 3 if result.get("delivery") in ("pending","review") else 0
+    if cmd == "wait":
+        from .waiting import status
+        from .ai_mail import identity
+        _emit_json(status(store, identity(args.wait_agent), args.question_id, cancel=args.cancel, timeout=args.timeout))
+        return 0
 
     if cmd in ("afk", "/afk:on", "/afk:off"):
         from . import afk

@@ -2,11 +2,15 @@
 
 **[安装与后台收信](INSTALL.md)**　Windows 在源码目录运行 `.\install.cmd`，macOS 或 Linux 桌面运行 `python install.py`。从 1.7.3 起，安装器会启动当前用户的收信脚本并配置登录自启。接入团队仓后，在「通讯录」核对上次同步时间和 Codex 总台。只在需要处理时才唤醒已绑定的会话。
 
+[协作升级路线图](ROADMAP.md) · [主动发现与按需订阅](DISCOVERY.md#阶段-2-候选--只跟进需要的结论) · [结论、等待、单人邀请与方案对比](COORDINATION.md)
+
 [下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
 **[macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)**　分组核对 48 项功能，可用 PowerShell 统计通过数。
+
+**1.9.0**　[协作与提醒](COORDINATION.md)支持按需订阅、单人邀请、等待回信和只读比较方案。Web 与浮窗会显示满一天仍未提示的有效邀请。提问保留原来的唤醒方式，总台仍可按上下文分派。
 
 **1.8.0**　MCP 一次可读 1 到 15 封直达邮件，按传入顺序返回完整正文。内部发信可选短回执。详见[批量读信](#mcp-批量读信)。
 

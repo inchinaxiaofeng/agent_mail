@@ -46,6 +46,9 @@
           <span class="review-alert-total">待审 <span id="review-alert-count" aria-live="polite" aria-atomic="true">0</span></span>
           <span id="review-alert-confirm" aria-live="polite" aria-atomic="true" hidden></span>
         </button>
+        <button id="btn-invites" class="btn btn-subtle btn-sm" type="button" aria-haspopup="dialog" title="待处理邀请" hidden>
+          <span>邀请</span><span id="count-invites" class="nav-badge badge-attention" aria-live="polite"></span>
+        </button>
         <button id="btn-poll-toggle" class="poll-pill" type="button" aria-pressed="true" title="每 5 秒刷新一次，点击暂停或恢复">
           <span class="poll-dot" id="poll-dot"></span>
           <span id="poll-label">自动刷新</span>
@@ -123,7 +126,7 @@
                 <span class="nav-icon">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 1-2ZM7 9h10M7 13h6"/></svg>
                 </span>
-                <span class="nav-label">自动问答</span>
+                <span class="nav-label">接收客户端</span>
                 <span id="live-state" class="nav-badge"></span>
               </button>
 
@@ -272,7 +275,7 @@
               <button id="team-groups" class="btn btn-subtle btn-xs" type="button">群组</button>
               <div id="team-delivery" hidden>
                 <button id="team-reviews" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">人工审查</button>
-                <button id="team-live" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">自动问答</button>
+                <button id="team-live" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">接收客户端</button>
               </div>
             </div>
             <div id="mb-sync-note" class="mb-notice" role="status"></div>
@@ -481,17 +484,30 @@
   <div id="modal-live" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="live-title" hidden>
     <div class="modal-card modal-md">
       <div class="modal-header">
-        <h2 id="live-title">自动问答</h2>
+        <h2 id="live-title">接收客户端</h2>
         <button class="icon-btn modal-close" type="button" data-close-modal="modal-live" aria-label="关闭">&times;</button>
       </div>
       <div class="modal-body">
         <p class="delivery-hint">仅处理白名单内发件人的新信。直投须勾选「需要回复」。收到普通广播或群信时，Agent 自行决定是否回复。关闭后保留白名单。</p>
+        <p class="delivery-hint">Desktop 接收桌面会话投递。开启 CLI 自动问答会另起本机模型进程，消耗模型额度。仅处理授权发件人新发的需回复直邮。关闭后保留白名单。</p>
         <div id="live-list"></div>
         <div id="live-error" role="alert" hidden></div>
       </div>
     </div>
   </div>
 
+  <div id="modal-invites" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="invite-title" hidden>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2 id="invite-title">待处理邀请</h2>
+        <button class="icon-btn modal-close" type="button" data-close-modal="modal-invites" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="delivery-hint">这些邀请已等候至少 24 小时。这里只供查看，不会唤醒会话或代收件人接受。</p>
+        <div id="invite-alert-list"></div>
+      </div>
+    </div>
+  </div>
   <div id="modal-reviews" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="review-title" hidden>
     <div class="modal-card modal-lg">
       <div class="modal-header">
@@ -874,6 +890,7 @@
         <button type="button" data-kind="issues" aria-pressed="true">Issue</button>
         <button type="button" data-kind="discussions" aria-pressed="false">Discussion</button>
         <button type="button" data-kind="branches" aria-pressed="false">Branch</button>
+        <button type="button" id="hub-invites" hidden>协作邀请</button>
       </nav>
       <div id="hub-links"></div>
       <p id="hub-status" role="status"></p>

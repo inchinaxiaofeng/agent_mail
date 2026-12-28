@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import mailboxes as mb
 from . import team, team_client
-from .store import ValidationError
+from .store import MailStore, ValidationError
 from .web_reviews import ACTIONS
 
 CONTROL_ACTIONS = ("live-settings", *ACTIONS)
@@ -79,6 +79,9 @@ def request(server, body, method):
         from . import team_runtime
 
         daemon = team_runtime.owner() if enabled else {}
+        from . import quiet
+        from .invitations import LOCAL
+        alerts = quiet.alerts(internal, LOCAL, "内部") if enabled and isinstance(internal, MailStore) else []
         data = []
         for b in boxes:
             row = {k: b[k] for k in ("alias", "store_id", "me", "peers", "repository")}
@@ -92,7 +95,7 @@ def request(server, body, method):
             counts = {identity: _mail_counts(store, identity, messages, replies) for identity in ids}
             row.update(counts[b["me"]])
             if mb.team(b):
-                from .team_delivery import VerifiedInbox, live_receivers, presence
+                from .team_delivery import VerifiedInbox, live_receivers, presence, clients
 
                 status = presence(b)
                 row.update(team.view(b, store, roster))
@@ -109,11 +112,12 @@ def request(server, body, method):
                 )
                 if not b.get("observe") and b["me"].startswith("human@"):
                     snapshot = VerifiedInbox(store)
-                    row.update(live_receivers=live_receivers(snapshot))
+                    alerts.extend(quiet.alerts(snapshot, ids, b["alias"]))
+                    row.update(live_receivers=live_receivers(snapshot), clients=clients(b))
                     row["reviews"], row["review_history"] = lists(snapshot)
             data.append(row)
         active, history = lists(internal) if enabled else ([], [])
-        return {"boxes": data, "can_mount": enabled, "internal_reviews": active, "internal_history": history}
+        return {"boxes": data, "invite_alerts": alerts, "can_mount": enabled, "internal_reviews": active, "internal_history": history}
     action = body.get("action")
     sid = body.get("store_id")
     if action in ACTIONS and sid == "internal":

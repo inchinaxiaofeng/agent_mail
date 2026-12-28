@@ -3490,6 +3490,7 @@ html:not([data-theme]) #icon-sun { display: none; }
   .web .topbar { padding-inline: 10px; gap: 6px; }
   .web .topbar-left { gap: 6px; }
   .web .topbar-right { gap: 5px; }
+  .web #btn-invites { padding-inline: 4px; gap: 3px; }
   .web .brand-title { font-size: 19px; }
   .web .brand-mark { width: 30px; height: 30px; }
   .web .sidebar { z-index: 40; box-shadow: none; }

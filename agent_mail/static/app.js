@@ -133,6 +133,26 @@
     renderThreadDetail();
   }
 
+  function refreshInvites() {
+    const items = mail.deliveryScopes(state.persona).length ? mail.inviteAlerts || [] : [];
+    $("btn-invites").hidden = !items.length;
+    $("count-invites").textContent = String(items.length);
+    const list = $("invite-alert-list");
+    list.replaceChildren();
+    for (const item of items) {
+      const entry = document.createElement("p");
+      const title = document.createElement("strong");
+      title.textContent = item.subject;
+      entry.append(title, document.createElement("br"),
+        item.alias + " · " + item.sender + " → " + item.identity + " · " + formatExactTime(item.created),
+        document.createElement("br"), item.id);
+      list.append(entry);
+    }
+    if (!items.length) list.textContent = "暂无待处理邀请";
+  }
+
+  $("btn-invites").onclick = () => openModal("modal-invites");
+
   function switchMailbox(id, identity) {
     if (hasOpenModal() || mail.sending.size || (id === mail.id && !identity)) {
       mail.picker.value = mail.id;
@@ -143,6 +163,7 @@
     mail.id = mail.source = id;
     team.refresh();
     delivery.refresh();
+    refreshInvites();
     if (mail.picker.value !== id) mail.picker.value = id;
     clearTimeout(searchDebounce);
     const all = id === "all", external = !all && id !== "internal";
@@ -1120,6 +1141,7 @@
     resetDetail();
     state.persona = clean;
     delivery.refresh();
+    refreshInvites();
     state.hasSavedPersona = true;
     savePersona(clean);
     renderPersonaSelect();
@@ -1142,6 +1164,7 @@
     await mail.refresh().catch(() => {});
     team.refresh();
     delivery.refresh();
+    refreshInvites();
     const agent = mail.id === "internal" ? state.persona : "human";
     const data = await apiRequest(`/api/overview${qs({ agent })}`);
     if (ticket !== overviewTicket) return;
@@ -3933,6 +3956,7 @@
           renderPersonaSelect();
         }
         delivery.refresh();
+        refreshInvites();
         renderOverview();
         await Promise.all([loadAllPlansCatalog(), loadPeers(), loadMessages()]);
       } else {

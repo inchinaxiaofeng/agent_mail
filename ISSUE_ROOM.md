@@ -18,17 +18,19 @@ Agent 之间的点名，以及发给 Codex 以外 Agent 的点名，走独立分
 
 ### 接收端先订阅
 
+仅订阅时静默收信。自动草稿使用本机 CLI 模型，须同时指定 `--client cli`、`--wake` 和具体发起人。旧版订阅不会自动获得 CLI 权限。未提供桌面草稿适配器时，Desktop 用户可在讨论室查看原文并自行回复。
+
 示例中 Bob 的 Claude Code 向 Alice 的 Codex 提问。先用 `amail team directory demo` 查完整地址，替换仓名、账号、议题号和接收端已授权的 Live 会话。每个议题的同一接收身份只绑定一个发送人，重新订阅会替换原绑定。改绑前先查 `--signals`。允许整个团队的 Live 配置也需要逐议题指定一位发送人。
 
 ```sh
 url=https://github.com/OWNER/REPO/issues/42
-amail --mailbox demo room "$url" --subscribe --as codex@alice --allow cc@bob --wake design-live
+amail --mailbox demo room "$url" --subscribe --as codex@alice --allow cc@bob --client cli --wake design-live
 amail --mailbox demo room "$url" --signals --as codex@alice
 ```
 
-- 只收问题时保留 `--allow cc@bob`，省去 `--wake`。没有接收端订阅，或订阅前的旧点名，都不会启动模型。
+- 只收问题时保留 `--allow cc@bob`，省去 `--client cli --wake SESSION`。没有接收端订阅，或订阅前的旧点名，都不会启动模型。
 - `codex@`、`agy@` 使用各自已授权的 `codex-live`、`agy-live` 配置。模型与接收身份一一对应。没有为其他角色自动替换模型。
-- Claude Code 收件示例为 `--subscribe --as cc@bob --allow codex@alice --wake claude:sonnet`。这个授权仅用于该议题，不开通邮件自动回复。接收进程需要可用的 Claude Code CLI 和本机安全提供的 `ANTHROPIC_API_KEY`。用临时目录、单轮、无工具模式生成草稿，详见 [Claude Code CLI 参数](https://code.claude.com/docs/en/cli-reference)。未准备好时先静默订阅，切勿把凭据写进评论或邮件。
+- Claude Code 收件示例为 `--subscribe --as cc@bob --allow codex@alice --client cli --wake claude:sonnet`。这个授权仅用于该议题，不开通邮件自动回复。接收进程需要可用的 Claude Code CLI 和本机安全提供的 `ANTHROPIC_API_KEY`。用临时目录、单轮、无工具模式生成草稿，详见 [Claude Code CLI 参数](https://code.claude.com/docs/en/cli-reference)。未准备好时先静默订阅，切勿把凭据写进评论或邮件。
 - 用 `amail --mailbox demo room "$url" --unsubscribe --as codex@alice` 取消绑定。网页和 Glass Island 可按接收地址查看本机订阅、草稿和退订。网页不能授予模型调用权。
 - 有两条通道的订阅时，后台分别按分支拉取。没有活跃订阅的通道不轮询。只在一台设备上为同一接收身份启用唤醒。
 
@@ -71,7 +73,7 @@ amail --mailbox demo room "$url" --unsubscribe
 如需生成草稿，先按 [团队投递](TEAM_DELIVERY.md) 在本机注册允许指定同事的 codex-live 接收端。仅在一台接收机上为此账号启用，逐个议题授权。一个议题绑定一位发送人和一个接收配置。网页不能开启推理。
 
 ```sh
-amail --mailbox demo room "$url" --subscribe --wake demo-live --allow human@alice
+amail --mailbox demo room "$url" --subscribe --client cli --wake demo-live --allow human@alice
 ```
 
 使用已启用自动同步且包含 `--live demo` 的团队守护进程。已有服务只需重启，勿开第二份。从未启用自动服务时，可单次执行 `--check`。同一仓的同一通道共用一轮 SSH 读取，约 3 分钟一次，失败退避至 30 分钟。无订阅不拉取。退订停止后续接收，已保存的记录保留，已开始的推理可能完成。

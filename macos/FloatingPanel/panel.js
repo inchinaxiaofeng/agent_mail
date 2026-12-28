@@ -41,6 +41,12 @@
     openRoom.onclick = () => $('btn-room').click();
     nav.append(openRoom);
   }
+  const invites = document.createElement('button');
+  invites.id = 'am-invites';
+  invites.title = '待处理邀请';
+  invites.hidden = true;
+  invites.onclick = () => $('btn-invites').click();
+  nav.append(invites);
   const reviews = document.createElement('button');
   reviews.id = 'am-reviews';
   reviews.title = '人工审查';
@@ -143,6 +149,11 @@
     const detail=view.classList.contains('mobile-detail-open') || view.hidden;
     const unread=Number($('count-unread').textContent)||0;
     const attention=Number($('count-attention').textContent)||0;
+    if ($('btn-invites')) {
+      invites.hidden = $('btn-invites').hidden;
+      invites.textContent = '邀请 ' + $('count-invites').textContent;
+      invites.disabled = modal;
+    }
     if ($('btn-reviews')) {
       const count = Number($('count-reviews').textContent) || 0;
       const badge = $('review-alert') || $('btn-reviews');
@@ -197,7 +208,7 @@
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }
   const obs=new MutationObserver(schedule);
-  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
+  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('count-invites'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
   // A handoff can finish without changing the total pending count.
