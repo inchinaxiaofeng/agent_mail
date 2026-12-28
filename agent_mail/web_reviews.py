@@ -1,16 +1,20 @@
-"""Local review queue. A human review never changes a delivery or a mail cursor."""
+"""Local review decisions. Never use a review action as an ACK or an inbox cursor."""
 
 import hashlib
 import json
 import sqlite3
+import time
 from contextlib import closing
+from pathlib import Path
+from threading import Thread
 
-from . import desktop, mailboxes as mb
+from . import ai_mail, desktop, outgoing
+from . import mailboxes as mb
 from .live_platform import ensure_private_file
 from .store import _build_reply_lookup, message_requires_reply
+from .sync import SyncError, _file_lock, _sync_lock
 from .team_delivery import VerifiedInbox
 from .team_live import RECEIPT, _normal
-
 
 REASONS = {
     "adapter-interrupted": "投递中断，需核对是否已处理",
@@ -48,9 +52,13 @@ def _deliveries(store, box):
     if not path.is_file():
         return []
     mb.require(not path.is_symlink(), "Unsafe review database")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
+    ) as db:
         db.row_factory = sqlite3.Row
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone():
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'"
+        ).fetchone():
             return []
         return db.execute(query, (scope,)).fetchall()
 
@@ -62,14 +70,24 @@ def _reason(row, msg, messages, read):
         if RECEIPT.fullmatch(_normal(msg.body)):
             return None
         if needs_reply:
-            return "需要回复，未自动处理" if msg.expects_reply else "需要回复，发件人未勾选「需要回复」"
+            return (
+                "需要回复，未自动处理"
+                if msg.expects_reply
+                else "需要回复，发件人未勾选「需要回复」"
+            )
         # A receipt may already have closed the parent. A later answer from
         # the same peer still deserves a notification in the originating inbox.
         parent = messages.get(msg.reply_to)
-        if (msg.id not in read and msg.type in ("note", "status", "review.result")
-                and parent and parent.thread_id == msg.thread_id
-                and parent.from_agent == identity and parent.to == [msg.from_agent]
-                and not parent.cc and message_requires_reply(parent, msg.from_agent)):
+        if (
+            msg.id not in read
+            and msg.type in ("note", "status", "review.result")
+            and parent
+            and parent.thread_id == msg.thread_id
+            and parent.from_agent == identity
+            and parent.to == [msg.from_agent]
+            and not parent.cc
+            and message_requires_reply(parent, msg.from_agent)
+        ):
             return "原问题收到答复，未自动提醒"
         return None
     historical = row["reason"] == "legacy" or row["state"] == "triaged"
@@ -80,23 +98,166 @@ def _reason(row, msg, messages, read):
     return REASONS.get(row["reason"], "投递结果待核对")
 
 
+ACTIONS = (
+    "review-preview",
+    "review-done",
+    "review-later",
+    "review-ignore",
+    "review-reopen",
+    "review-reply",
+    "review-assign",
+    "review-confirm",
+    "review-cover",
+)
+HISTORY = {"reviewed", "ignored", "handled", "closed", "covered", "snoozed"}
+BLOCKED = {"sending", "pending", "assigning", "uncertain", "awaiting"}
+
+
+def _hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _events(path):
+    mb.require(not path.is_symlink(), "Unsafe review state")
+    return json.loads(path.read_text())["events"] if path.exists() else []
+
+
+def _record(store, path, state, **detail):
+    events = _events(path)
+    events.append(dict(state=state, at=time.time(), **detail))
+    store._atomic_write_json(path, {"events": events})
+    return len(events)
+
+
+def _internal_receipts(store, mids):
+    """Read the cached Git tree once per list. Never fetch or start a sender."""
+    try:
+        if not ai_mail._remote(store):
+            return dict.fromkeys(mids, "local")
+        published = outgoing._published(store.home)
+        paths = [
+            str(p.relative_to(store.home))
+            for p in store.messages_dir.glob("*.md")
+            if p.name[:26] in mids and not p.is_symlink() and p.is_file()
+        ]
+        return {
+            Path(rel).name[:26]: "cached"
+            for rel, sha in zip(paths, outgoing._hashes(store.home, paths))
+            if published.get(rel) == sha
+        }
+    except (SyncError, OSError):
+        return {}
+
+
+def _other_answers(inbox, msg, identity):
+    """Only offer actual replies in the same conversation to the same person."""
+    candidates = {
+        m.id: m for m in inbox._iter_messages() if m.thread_id == msg.thread_id
+    }
+    for answer in candidates.values():
+        parent = candidates.get(answer.reply_to)
+        if (
+            not parent
+            or parent.id == msg.id
+            or parent.from_agent != msg.from_agent
+            or parent.to != [identity]
+            or parent.cc
+            or answer.from_agent != identity
+            or answer.to != [msg.from_agent]
+            or answer.cc
+            or not answer.body.strip()
+            or (answer.created_at, answer.id) <= (msg.created_at, msg.id)
+            or answer.type not in ("note", "status", "review.result")
+            or answer.expects_reply
+            or RECEIPT.fullmatch(_normal(answer.body))
+        ):
+            continue
+        receipt = (
+            "verified" if inbox.mailbox else ai_mail._local_delivery(inbox, answer.id)
+        )
+        if receipt in ("verified", "local", "cached"):
+            yield {
+                "id": answer.id,
+                "body": answer.body,
+                "at": answer.created_at,
+                "receipt": receipt,
+            }
+
+
+def resolved_ids(store, identity, messages):
+    """Local work queue only. Never forge a reply, ACK, or shared cursor."""
+    root = store.tmp_dir / "review-decisions"
+    if not root.is_dir() or root.is_symlink() or store.tmp_dir.is_symlink():
+        return set()
+    scope = store._read_json(store.meta_path)["store_id"]
+    names = {p.stem for p in root.glob("*.json")}
+    resolved = set()
+    inbox = None
+    for msg in messages:
+        if msg.to != [identity] or msg.cc or msg.from_agent == identity:
+            continue
+        key = _hash([scope, identity, msg.to_dict()])
+        if key not in names:
+            continue
+        events = _events(root / (key + ".json"))
+        last = events[-1] if events else {}
+        state = last.get("state")
+        if state == "ignored" or (state == "handled" and not last.get("reply")):
+            resolved.add(msg.id)
+        elif state == "covered":
+            if inbox is None:
+                inbox = (
+                    VerifiedInbox(store)
+                    if store.mailbox and not isinstance(store, VerifiedInbox)
+                    else store
+                )
+            if any(
+                a["id"] == last["reply"] for a in _other_answers(inbox, msg, identity)
+            ):
+                resolved.add(msg.id)
+    return resolved
+
+
 def _entries(store):
     box = getattr(store, "mailbox", None)
     rows = _deliveries(store, box)
     if not rows:
         return
-    inbox = VerifiedInbox(store) if box and not isinstance(store, VerifiedInbox) else store
+    inbox = (
+        VerifiedInbox(store) if box and not isinstance(store, VerifiedInbox) else store
+    )
     identities = inbox.local if box else desktop.ENV
     messages = {msg.id: msg for msg in inbox._iter_messages()}
     replies = _build_reply_lookup(list(messages.values()))
+    direct = {
+        (m.reply_to, m.from_agent, m.thread_id, m.to[0]): m.id
+        for m in messages.values()
+        if m.reply_to and len(m.to) == 1 and not m.cc
+    }
+    local_receipts = None
+    queued = {}
+    if box:
+        for identity in identities:
+            for m in ai_mail._pending(store, identity):
+                if m.reply_to and m.id not in messages:
+                    queued[m.reply_to, identity, m.thread_id, m.to[0]] = m.id
     cursors = {identity: inbox._load_merged_cursor(identity) for identity in identities}
     markers = store.tmp_dir / "web-reviewed"
-    mb.require(not store.tmp_dir.is_symlink() and not markers.is_symlink(), "Unsafe review directory")
+    root = store.tmp_dir / "review-decisions"
+    mb.require(
+        not any(p.is_symlink() for p in (store.tmp_dir, markers, root)),
+        "Unsafe review directory",
+    )
     for row in rows:
         identity, mid = row["identity"], row["message_id"]
         msg = messages.get(mid)
-        if (identity not in cursors or not msg or msg.thread_id != row["thread"]
-                or not mb.ID.fullmatch(mid) or msg.from_agent == identity):
+        if (
+            identity not in cursors
+            or not msg
+            or msg.thread_id != row["thread"]
+            or not mb.ID.fullmatch(mid)
+            or msg.from_agent == identity
+        ):
             continue
         if box:
             if msg.to != [identity] or msg.cc:
@@ -104,48 +265,315 @@ def _entries(store):
         elif not desktop.one_peer(msg.to_dict(include_body=False), identity):
             continue
         read, acked, archived = cursors[identity]
-        if mid in acked or mid in archived or replies.is_replied(msg, identity):
-            continue
+        legacy = _hash([dict(row), msg.to_dict()])
+        marker = markers / legacy
+        old = marker.is_file() and not marker.is_symlink()
+        path = root / (_hash([row["store"], identity, msg.to_dict()]) + ".json")
+        events = _events(path)
         reason = _reason(row, msg, messages, read)
-        if not reason:
+        if not reason and not (old or events):
             continue
-        # Bind the review to this exact delivery and message, including the
-        # real internal store ID even though the browser uses the internal alias.
-        key = [dict(row), msg.to_dict()]
-        version = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-        if (markers / version).is_file():
-            continue
+        last = events[-1] if events else {}
+        state = last.get("state", "reviewed" if old else "open")
+        key = mid, identity, msg.thread_id, msg.from_agent
+        reply = direct.get(key)
+        receipt = ""
+        if reply:
+            if not box and local_receipts is None:
+                local_receipts = _internal_receipts(store, set(direct.values()))
+            receipt = "verified" if box else local_receipts.get(reply, "pending")
+            state = (
+                "handled" if receipt in ("local", "verified", "cached") else "pending"
+            )
+        elif key in queued:
+            state, reply, receipt = "pending", queued[key], "pending"
+        elif state == "covered":
+            reply = last["reply"]
+            match = next(
+                (a for a in _other_answers(inbox, msg, identity) if a["id"] == reply),
+                None,
+            )
+            if match:
+                receipt = match["receipt"]
+            else:
+                state = "uncertain"
+        elif state in ("pending", "handled", "uncertain") and last.get("reply"):
+            state, reply = "uncertain", last["reply"]
+        elif mid in acked or mid in archived or replies.is_replied(msg, identity):
+            state = "closed"
+        elif state in ("sending", "assigning") and time.time() - last["at"] > 420:
+            state = "uncertain"
+        remind_at = last.get("remind_at") if state == "snoozed" else None
+        if remind_at and remind_at <= time.time():
+            state = "due"
+        version = _hash([legacy, old, len(events), last, state, reply, receipt])
         item = {
             "store_id": row["store"] if box else "internal",
             "identity": identity,
             "id": mid,
             "thread_id": msg.thread_id,
             "subject": msg.subject,
-            "from": msg.from_agent,
-            "reason": reason,
             "created_at": msg.created_at,
+            "reason": reason or "历史审查记录",
             "session": row["session"],
             "version": version,
+            "state": state,
+            "target": last.get("target"),
+            "turn_id": last.get("turn_id"),
+            "remind_at": remind_at,
+            "needs_reply": message_requires_reply(msg, identity),
+            "informational": row["state"] == "quiet"
+            and not message_requires_reply(msg, identity),
+            "reply": reply,
+            "receipt": receipt,
+            "updated": last.get(
+                "at", marker.stat().st_mtime if old else row["updated"]
+            ),
         }
-        yield item, msg
+        item["from"] = msg.from_agent
+        yield item, msg, path, events, row
+
+
+def lists(store):
+    items = [row[0] for row in _entries(store)]
+    return (
+        sorted(
+            (it for it in items if it["state"] not in HISTORY),
+            key=lambda it: it["created_at"],
+            reverse=True,
+        ),
+        sorted(
+            (it for it in items if it["state"] in HISTORY),
+            key=lambda it: it["updated"],
+            reverse=True,
+        ),
+    )
 
 
 def reviews(store):
-    return sorted((item for item, _ in _entries(store)), key=lambda item: item["created_at"], reverse=True)
+    return lists(store)[0]
+
+
+def _lookup(store, body):
+    for entry in _entries(store):
+        item = entry[0]
+        if (
+            item["store_id"] == body.get("store_id")
+            and item["identity"] == body.get("receiver")
+            and item["id"] == body.get("id")
+            and item["version"] == body.get("version")
+        ):
+            return entry
+    raise mb.ValidationError("原信或处理状态已变化，请刷新并核对原记录，勿重复提交。")
+
+
+def _note(body):
+    note = body.get("note")
+    mb.require(
+        isinstance(note, str) and 0 < len(note.strip()) <= 300,
+        "请填写原因，最多 300 字。",
+    )
+    return note.strip()
+
+
+def _reply(store, item, msg, path, body):
+    from . import publish
+
+    text = body.get("body")
+    identity = item["identity"]
+    mb.require(
+        body.get("confirm") is True
+        and body.get("from_agent") == identity
+        and body.get("to") == msg.from_agent
+        and body.get("reply_to") == msg.id
+        and not body.get("cc")
+        and isinstance(text, str)
+        and 0 < len(text.strip()) <= 32000,
+        "请确认发件身份、原发件人、原信和回复正文。",
+    )
+    with _sync_lock(store.home):
+        _lookup(store, body)
+        if store.mailbox:
+            mb.require(mb.get(store.mailbox["alias"]) == store.mailbox, "邮箱已变更")
+        else:
+            existing = ai_mail._remote_reply(store, identity, msg.to_dict())
+            if existing:
+                _record(
+                    store,
+                    path,
+                    "uncertain",
+                    reply=existing,
+                    note="远端已有直接回复，请同步原邮箱并核对，勿重复发送。",
+                )
+                return {"state": "uncertain", "reply": existing}
+        _record(store, path, "sending")
+        try:
+            args = {
+                "from_agent": identity,
+                "to": [msg.from_agent],
+                "reply_to": msg.id,
+                "subject": "",
+                "body": text,
+                "msg_type": "status",
+                "expects_reply": False,
+            }
+            if store.mailbox:
+                sent = store._send_locked(**args)
+            else:
+                sent = store.send_message(**args)
+        except Exception as exc:  # noqa: BLE001 - persist uncertainty across adapters
+            # Resolve an interrupted write from the signed outbox before any retry.
+            state = "failed" if isinstance(exc, mb.ValidationError) else "uncertain"
+            _record(store, path, state, note="回复未确认，请核对原线程和待发记录。")
+            return {"state": state}
+    try:
+        if store.mailbox:
+            receipt = publish.finish(store, sent)["delivery"]
+        else:
+            receipt = ai_mail._local_delivery(store, sent["id"])
+    except Exception:  # noqa: BLE001 - preserve the original ID even if receipt lookup fails
+        receipt = "pending"
+    state = "handled" if receipt in ("local", "verified", "cached") else "pending"
+    _record(store, path, state, reply=sent["id"], receipt=receipt)
+    return {"state": state, "reply": sent["id"], "receipt": receipt}
 
 
 def review_action(store, body):
-    """A stale tab cannot review a replacement message or a different identity."""
+    """All decisions are compare-and-set against the exact original, scope and previous decision."""
+    from .review_sessions import targets, transfer
+
     action = body.get("action")
-    mb.require(action in ("review-preview", "review-done"), "Unknown review action")
-    for item, msg in _entries(store):
-        if (item["store_id"] != body.get("store_id") or item["identity"] != body.get("receiver")
-                or item["id"] != body.get("id") or item["version"] != body.get("version")):
-            continue
-        if action == "review-preview":
-            return {"body": msg.body}
-        markers = store.tmp_dir / "web-reviewed"
-        # Each version has its own marker, so parallel reviews cannot erase one another.
-        ensure_private_file(markers / item["version"])
-        return {"ok": True}
-    raise mb.ValidationError("审查记录已变更，请刷新")
+    mb.require(action in ACTIONS, "Unknown review action")
+    item, msg, path, events, row = _lookup(store, body)
+    if action == "review-preview":
+        options = []
+        if item["state"] not in HISTORY | BLOCKED | {"assigned"}:
+            options = targets(store, msg, row)
+        trail = [{k: v for k, v in event.items() if k != "grant"} for event in events]
+        answers = []
+        if item["needs_reply"] and item["state"] in (
+            "open",
+            "failed",
+            "later",
+            "due",
+            "assigned",
+        ):
+            inbox = VerifiedInbox(store) if store.mailbox else store
+            answers = list(_other_answers(inbox, msg, item["identity"]))
+        return {
+            "answers": answers,
+            "body": msg.body,
+            "events": trail,
+            "targets": options,
+            "state": item["state"],
+        }
+    lock = path.with_suffix(".lock")
+    mb.require(not lock.is_symlink(), "Unsafe review lock")
+    with _file_lock(lock):
+        item, msg, path, events, row = _lookup(store, body)
+        state = item["state"]
+        if action == "review-reopen":
+            mb.require(
+                state in ("reviewed", "ignored", "snoozed", "covered")
+                or (state == "handled" and not item["reply"]),
+                "当前记录不能恢复。",
+            )
+            _record(store, path, "open")
+            return {"state": "open"}
+        if action == "review-confirm":
+            mb.require(
+                state in ("uncertain", "awaiting", "assigned"), "当前无需人工核对。"
+            )
+            decision = body.get("decision")
+            mb.require(decision in ("open", "handled"), "请确认核对结果。")
+            _record(
+                store,
+                path,
+                decision,
+                note=_note(body),
+                target=item.get("target"),
+                turn_id=item.get("turn_id"),
+            )
+            return {"state": decision}
+        if action == "review-cover":
+            mb.require(
+                state in ("open", "failed", "later", "due", "assigned")
+                and item["needs_reply"]
+                and body.get("confirm") is True,
+                "请确认这封回复也解决了当前问题。",
+            )
+            inbox = VerifiedInbox(store) if store.mailbox else store
+            match = next(
+                (
+                    a
+                    for a in _other_answers(inbox, msg, item["identity"])
+                    if a["id"] == body.get("reply")
+                ),
+                None,
+            )
+            mb.require(match, "未找到已核实的同一对话回复。")
+            _record(
+                store,
+                path,
+                "covered",
+                reply=match["id"],
+                note="已核对同一对话中的回复。",
+            )
+            return {"state": "covered", "reply": match["id"]}
+        mb.require(
+            state not in HISTORY | BLOCKED
+            and (state != "assigned" or action == "review-reply"),
+            "请先核对已有处理记录。",
+        )
+        if action == "review-done":
+            # Older clients only acknowledge the review. It remains recoverable.
+            ensure_private_file(
+                store.tmp_dir / "web-reviewed" / _hash([dict(row), msg.to_dict()])
+            )
+            _record(store, path, "reviewed")
+            return {"ok": True}
+        if action == "review-ignore":
+            _record(store, path, "ignored", note=_note(body))
+            return {"state": "ignored"}
+        if action == "review-later":
+            minutes = body.get("minutes")
+            mb.require(
+                type(minutes) is int and minutes in (5, 15, 60, 240, 1440),
+                "请选择提醒时间。",
+            )
+            remind_at = time.time() + minutes * 60
+            _record(store, path, "snoozed", remind_at=remind_at)
+            return {"state": "snoozed", "remind_at": remind_at}
+        if action == "review-reply":
+            return _reply(store, item, msg, path, body)
+        option = next(
+            (
+                o
+                for o in targets(store, msg, row)
+                if o["token"] == body.get("target")
+                and o["session"] == body.get("session")
+            ),
+            None,
+        )
+        mb.require(
+            option and body.get("confirm") is True,
+            "接收会话已变化或没有权限，请重新选择。",
+        )
+        number = _record(
+            store, path, "assigning", target=option["session"], grant=option["token"]
+        )
+        worker = Thread(
+            target=transfer, args=(store, item, option, path, number), daemon=True
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            _record(
+                store,
+                path,
+                "failed",
+                target=option["session"],
+                note="无法启动转交，未通知会话。",
+            )
+            return {"state": "failed"}
+        return {"state": "assigning"}

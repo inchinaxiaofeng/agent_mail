@@ -1145,6 +1145,13 @@ class MailStore:
     def _write_message(self, target: Path, content: str) -> None:
         self._atomic_write_text(target, content)
 
+    def _resolved_reviews(self, agent_id, messages):
+        if not (self.tmp_dir / "review-decisions").is_dir():
+            return set()
+        from .web_reviews import resolved_ids
+
+        return resolved_ids(self, agent_id, messages)
+
     def list_inbox(
         self,
         agent_id: str,
@@ -1173,6 +1180,7 @@ class MailStore:
         all_messages = list(self._iter_messages(reverse=True))
         reply_lookup = _build_reply_lookup(all_messages)
 
+        resolved = self._resolved_reviews(clean_agent, all_messages)
         thread_prefix = thread_id.strip().upper() if thread_id else None
         results: List[Dict[str, Any]] = []
 
@@ -1223,7 +1231,7 @@ class MailStore:
             is_acked = msg.id in acked_ids
             is_archived = msg.id in archived_ids
             is_replied = reply_lookup.is_replied(msg, clean_agent)
-            needs_reply = message_requires_reply(msg, clean_agent) and not is_replied
+            needs_reply = msg.id not in resolved and message_requires_reply(msg, clean_agent) and not is_replied
 
             if is_archived and not include_archived:
                 continue
@@ -1286,7 +1294,8 @@ class MailStore:
             reply_lookup = _build_reply_lookup(list(self._iter_messages(reverse=False)))
             is_replied = reply_lookup.is_replied(msg, clean_agent)
             data["is_replied"] = is_replied
-            data["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
+            data["needs_reply"] = (message_requires_reply(msg, clean_agent) and not is_replied
+                                   and msg.id not in self._resolved_reviews(clean_agent, [msg]))
         return data
 
     def get_thread(
@@ -1348,6 +1357,7 @@ class MailStore:
             read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
             reply_lookup = _build_reply_lookup(all_messages)
 
+        resolved = self._resolved_reviews(clean_agent, thread_msgs) if clean_agent else set()
         rendered_msgs: List[Dict[str, Any]] = []
         plan_id: Optional[str] = None
         for msg in thread_msgs:
@@ -1366,7 +1376,7 @@ class MailStore:
                 assert reply_lookup is not None
                 is_replied = reply_lookup.is_replied(msg, clean_agent)
                 item["is_replied"] = is_replied
-                item["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
+                item["needs_reply"] = msg.id not in resolved and message_requires_reply(msg, clean_agent) and not is_replied
             rendered_msgs.append(item)
 
         return {

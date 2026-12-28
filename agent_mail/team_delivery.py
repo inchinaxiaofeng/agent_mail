@@ -417,7 +417,7 @@ def _codex(box, event, prompt):
     return _codex_turn(event["session"], str(root), prompt)
 
 
-def _codex_turn(session, project, prompt, ready=None):
+def _codex_turn(session, project, prompt, ready=None, *, receipt=None):
     with codex_transport.private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
         if not ready:
             thread = server.rpc("thread/read", threadId=session, includeTurns=False)["thread"]
@@ -432,7 +432,11 @@ def _codex_turn(session, project, prompt, ready=None):
                     return "waiting"
         except codex_transport.Busy:
             return "waiting"
-        server.send(session, previous, prompt)
+        turn_id = server.send(session, previous, prompt)
+        if receipt is not None:
+            mb.require(isinstance(turn_id, str) and desktop.SESSION.fullmatch(turn_id)
+                       and turn_id != previous, "Missing matching Desktop turn")
+            receipt["turn_id"] = turn_id
     return "completed"
 
 

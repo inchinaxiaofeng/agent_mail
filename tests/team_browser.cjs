@@ -75,10 +75,10 @@ async function exercise(browser, float, narrow = false) {
     }
     if (p.action === "review-preview")
       return route.fulfill({ json: { body: "<img src=x> 原信内容" } });
-    if (p.action === "review-done") {
+    if (p.action === "review-ignore") {
       if (p.store_id === "internal") internal_reviews = [];
       else target.reviews = [];
-      return route.fulfill({ json: { ok: true } });
+      return route.fulfill({ json: { state: "ignored" } });
     }
     if (p.store_id === review.store_id && p.identity === receiver && ["list", "thread"].includes(p.action)) {
       return route.fulfill({ json: { messages: [{
@@ -139,13 +139,16 @@ async function exercise(browser, float, narrow = false) {
   if (narrow) await $("#btn-sidebar-toggle").click();
   await $(float ? "#am-reviews" : "#btn-reviews").click();
   await $('.review-item[data-id="' + internal.id + '"] .review-open').click();
-  await page.waitForFunction(() => !document.querySelector("#review-done").disabled);
+  await page.waitForFunction(() => document.querySelector("#review-ignore") !== null);
   assert.deepEqual(last("review-preview"), {
     action: "review-preview", store_id: "internal", identity: "human", receiver: "codex",
     id: internal.id, version: internal.version,
   });
   if (float) assert(await $("#review-thread").isHidden());
-  await $("#review-done").click();
+  await $("#review-ignore").click();
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-input").fill("已线下处理");
+  await $("#review-submit").click();
   await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "1");
   await close();
   await picker.selectOption("de-store");
@@ -320,9 +323,12 @@ async function exercise(browser, float, narrow = false) {
   if (float) await $("#btn-thread-back").click();
   await act.selectOption(human);
   await preview();
-  await $("#review-done").click();
+  await $("#review-ignore").click();
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-input").fill("已线下处理");
+  await $("#review-submit").click();
   await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "0");
-  assert.deepEqual(last("review-done"), { ...last("review-preview"), action: "review-done" });
+  assert.deepEqual(last("review-ignore"), { ...last("review-preview"), action: "review-ignore", note:"已线下处理" });
   assert(!posts.slice(start).some(p => ["mark", "send"].includes(p.action)));
   await close();
   await $("#team-people").click();

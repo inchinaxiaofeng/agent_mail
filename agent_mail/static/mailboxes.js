@@ -3,7 +3,7 @@ function createMailboxes(api, onSelect, onMount) {
   const picker = document.createElement("select");
   picker.className = "mb-pick";
   picker.setAttribute("aria-label", "选择邮箱");
-  let boxes = [], internalReviews = null, epoch = 0;
+  let boxes = [], internalReviews = null, internalHistory = [], epoch = 0;
   const active = new Map();
   const labels = { internal: "内部", all: "所有邮箱" };
   const mb = {
@@ -38,12 +38,12 @@ function createMailboxes(api, onSelect, onMount) {
       }
       const scopes = [];
       if (internalReviews) {
-        scopes.push({ id: "internal", owner: "human", reviews: internalReviews, receivers: [] });
+        scopes.push({ id: "internal", owner: "human", reviews: internalReviews, history: internalHistory, receivers: [] });
       }
       for (const box of boxes) {
         if (!box.team || box.observe || !box.me.startsWith("human@")) continue;
         if (!box.live_receivers && !box.reviews) continue;
-        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], receivers: box.live_receivers || [] });
+        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], history: box.review_history || [], receivers: box.live_receivers || [] });
       }
       return scopes;
     },
@@ -55,6 +55,7 @@ function createMailboxes(api, onSelect, onMount) {
       const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
       internalReviews = data.internal_reviews;
+      internalHistory = data.internal_history || [];
       const current = boxes.find(b => b.store_id === mb.id);
       if (previous && current && (previousMe !== mb.context(mb.id).me || !!current.observe !== !!previous.observe)) {
         onSelect(mb.id, mb.context(mb.id).me);

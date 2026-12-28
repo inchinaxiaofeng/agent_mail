@@ -22,7 +22,10 @@
       const actor = payload.identity || box?.me;
       const registered = box && (actor === box.me || (box.team && box.identities.includes(actor)));
       const owner = box?.team && actor === box.me && actor.startsWith('human@');
-      const review = ['review-preview','review-done'].includes(payload.action);
+      const review = ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
+        'review-assign','review-cover','review-reply'].includes(payload.action) && (payload.action !== 'review-reply' ||
+          (payload.confirm === true && payload.from_agent === payload.receiver &&
+           payload.reply_to === payload.id && !payload.cc));
       const controls = payload.store_id === 'internal'
         ? review && actor === 'human' && ['codex','agy'].includes(payload.receiver)
         : owner && !box.observe && payload.identity === box.me && box.identities.includes(payload.receiver)

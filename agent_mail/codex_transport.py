@@ -132,8 +132,14 @@ class Server:
                 if item["type"] == "userMessage"
                 for part in item.get("content", [])
             )
-            if row.get("status") == "completed" and matches:
-                return
+            if (
+                row.get("status") == "completed"
+                and row.get("completedAt")
+                and row.get("id")
+                and row["id"] == last.get("id")
+                and matches
+            ):
+                return row["id"]
             raise RuntimeError("No matching completed turn")
         raise TimeoutError("Turn completion")
 

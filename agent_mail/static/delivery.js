@@ -3,7 +3,7 @@ function deliveryControls(mail, {
   apiRequest, openModal, closeModal, closeMobileSidebar, showToast, openReviewThread, persona, formatExactTime,
 }) {
   const $ = id => document.getElementById(id);
-  let pending = false, currentOnly = false;
+  let pending = false, currentOnly = false, tab = "active", watching = null;
   const scopes = () => mail.deliveryScopes(persona()).filter(scope => !currentOnly || scope.id === mail.id);
 
   function element(tag, cls, text) {
@@ -20,12 +20,62 @@ function deliveryControls(mail, {
     return el;
   }
 
+  let reminder, nextReminder = 0;
+  function scheduleReminders(visible) {
+    clearTimeout(reminder);
+    const deadlines = visible.flatMap(scope => (scope.history || [])
+      .filter(row => row.state === "snoozed").map(row => row.remind_at * 1000));
+    const due = visible.some(scope => scope.reviews.some(row =>
+      row.state === "due" && row.remind_at * 1000 >= nextReminder));
+    if (nextReminder && nextReminder <= Date.now() && due) {
+      showToast("稍后处理的邮件已到提醒时间，请查看待审。");
+    }
+    nextReminder = deadlines.length ? Math.min(...deadlines) : 0;
+    if (nextReminder) reminder = setTimeout(checkReminders, Math.max(1000, nextReminder - Date.now() + 100));
+  }
+
+  async function checkReminders() {
+    if (!nextReminder || document.hidden) return;
+    if (pending) {
+      reminder = setTimeout(checkReminders, 1500);
+      return;
+    }
+    try {
+      await reload();
+      if (!$("modal-reviews").hidden && $("review-detail").hidden && !pending) reviews();
+    } catch {
+      reminder = setTimeout(checkReminders, 15000);
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && nextReminder && nextReminder <= Date.now()) checkReminders();
+  });
+
+  // Keep the way back to the human view discoverable without exposing its queue.
+  function reviewHint() {
+    if (mail.id === "internal" && persona() !== "human") return "请在顶部把身份切回 human，再查看待审。";
+    if (mail.id === "all" || mail.id === "internal") return "";
+    const box = mail.context(mail.id);
+    return box.team && !box.observe && box.me !== box.owner && box.owner.startsWith("human@") &&
+      box.identities.includes(box.owner) ? "请在收件列表把团队身份切回 human，再查看待审。" : "";
+  }
+
   function refresh() {
     const visible = mail.deliveryScopes(persona());
+    scheduleReminders(visible);
     const count = visible.reduce((n, scope) => n + scope.reviews.length, 0);
     const receivers = visible.flatMap(scope => scope.receivers);
     const enabled = receivers.filter(row => row.enabled && !row.expired).length;
+    const badge = $("review-alert"), hint = visible.length ? "" : reviewHint();
     $("btn-reviews").hidden = !visible.length;
+    badge.hidden = !visible.length && !hint;
+    badge.classList.toggle("has-items", count > 0);
+    badge.title = hint || "所有邮箱 · 待审 " + count + " 封 · 查看审查记录";
+    badge.setAttribute("aria-haspopup", hint ? "false" : "dialog");
+    const total = $("review-alert-count");
+    total.hidden = !visible.length;
+    const label = count > 99 ? "99+" : String(count);
+    if (total.textContent !== label) total.textContent = label;
     $("btn-live-settings").hidden = !receivers.length;
     $("count-reviews").textContent = String(count);
     $("count-reviews").classList.toggle("has-items", count > 0);
@@ -75,6 +125,7 @@ function deliveryControls(mail, {
     currentOnly = scoped;
     $(id === "modal-live" ? "live-title" : "review-title").textContent =
       (id === "modal-live" ? "自动问答" : "人工审查") + " · " + (scoped ? mail.name(mail.id) : "所有邮箱");
+    tab = "active";
     render();
     openModal(id);
     $(id).querySelector(".modal-close").focus();
@@ -87,7 +138,8 @@ function deliveryControls(mail, {
     else {
       $("review-body").textContent = "";
       $("review-list").replaceChildren();
-      $("review-thread").onclick = $("review-done").onclick = null;
+      $("review-thread").onclick = null;
+      clearReview();
     }
     return true;
   }
@@ -172,16 +224,47 @@ function deliveryControls(mail, {
       scope.receivers.map(row => receiverCard(scope, row))));
   }
 
+  const states = {
+    snoozed: "稍后提醒", due: "提醒时间已到", covered: "同一对话已答复",
+    open: "待处理", later: "稍后处理", reviewed: "已审阅 · 未处理", ignored: "无需回复",
+    assigning: "等待投递", awaiting: "等待确认接手", assigned: "已分派 · 待跟进",
+    uncertain: "结果不明 · 请核对", failed: "未成功 · 待处理",
+    sending: "正在发送", pending: "待同步 · 请勿重发", handled: "已处理", closed: "原信已确认或归档",
+  };
+  const label = state => states[state] || states.open;
+  const timeLabel = at => formatExactTime(new Date(at * 1000).toISOString());
+
+  function clearReview() {
+    clearTimeout(watching);
+    $("review-actions").replaceChildren();
+    $("review-editor").replaceChildren();
+    $("review-editor").hidden = true;
+    $("review-log").open = false;
+    $("review-log").querySelector("ol").replaceChildren();
+    $("review-progress").textContent = "";
+  }
+
   function reviewInfo(row) {
     const info = element("div", "delivery-info");
     info.append(element("strong", "", row.subject || "（无主题）"),
       element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")),
-      element("span", "review-reason", row.reason));
+      element("span", "review-reason", label(row.state) + (row.state === "open" ? " · " : " · 原审查原因 · ") + row.reason));
+    if (row.remind_at) info.append(element("small", "", "提醒时间 " + timeLabel(row.remind_at)));
+    if (row.turn_id) info.append(element("small", "mono", "目标会话已响应 · 回合 " + row.turn_id));
+    if (row.target) info.append(element("small", "", "目标会话 " + row.target));
+    if (row.reply) info.append(element("small", "mono", "回复 " + row.reply));
     return info;
   }
 
+  async function reload() {
+    await mail.refresh();
+    refresh();
+  }
+
   async function preview(scope, row) {
-    $("review-list").hidden = true;
+    if (pending) return;
+    clearReview();
+    $("review-tabs").hidden = $("review-hint").hidden = $("review-list").hidden = true;
     $("review-detail").hidden = false;
     const info = reviewInfo(row);
     info.append(element("small", "mono", row.id));
@@ -189,48 +272,231 @@ function deliveryControls(mail, {
     $("review-body").textContent = "正在读取原信…";
     $("review-thread").textContent = "以 " + row.identity + " 打开对话";
     $("review-thread").hidden = row.store_id === "internal" && !document.documentElement.classList.contains("web");
-    $("review-done").disabled = $("review-thread").disabled = true;
+    $("review-thread").disabled = true;
     const result = await request(scope, "review-preview", row, { id: row.id });
     $("review-body").textContent = result?.body || "";
     if (!result) return;
-    $("review-done").disabled = $("review-thread").disabled = false;
+    $("review-thread").disabled = false;
     $("review-thread").onclick = () => {
       closeModal("modal-reviews");
       openReviewThread(row);
     };
-    $("review-done").onclick = async () => {
-      const done = await request(scope, "review-done", row, { id: row.id });
-      if (!done?.ok) return;
-      const index = scope.reviews.indexOf(row);
-      if (index !== -1) scope.reviews.splice(index, 1);
-      refresh();
-      reviews();
-      showToast("已标记为已审", "success");
-    };
+    const actions = $("review-actions"), editor = $("review-editor"), progress = $("review-progress");
+    const state = result.state || row.state || "open";
+    const events = result.events || [];
+    const log = $("review-log");
+    log.hidden = !events.length;
+    for (const e of events) {
+      log.querySelector("ol").append(element("li", "", [timeLabel(e.at), label(e.state), e.target,
+        e.turn_id, e.remind_at && timeLabel(e.remind_at), e.note, e.reply].filter(Boolean).join(" · ")));
+    }
+    const lastEvent = events.at(-1);
+    const note = lastEvent?.state === state && lastEvent.note;
+    progress.textContent = note || ({
+      covered: "已关联同一对话中的回复，没有重复发信。",
+      snoozed: "到时会重新显示在待审中。可提前恢复。",
+      reviewed: "旧版只记录了已查看。恢复后可继续处理，不会自动唤醒或发送。",
+      assigning: "正在核对目标会话。关闭窗口不会重复投递。",
+      pending: "请刷新原邮箱，按上面的回复 ID 核对同步进度。",
+      uncertain: "请先查看原线程或接收会话，核实结果后再选择。",
+      handled: row.receipt === "local" ? "回复已写入本机邮箱。" :
+        row.receipt === "cached" ? "回复已在本机缓存的远端记录中找到。" : "处理记录已保存。",
+    }[state] || "查看原信不会标为已读，也不会确认或归档。");
+
+    async function decide(action, data = {}) {
+      if (pending) return;
+      progress.textContent = action === "reply" ? "正在核对并发送，请勿重复提交…" : "正在保存…";
+      const done = await request(scope, "review-" + action, row, {id: row.id, ...data});
+      if (!done) {
+        progress.textContent = "操作未确认。请先刷新并核对处理记录，避免重复提交。";
+        return;
+      }
+      clearReview();
+      $("review-thread").disabled = true;
+      try {
+        await reload();
+        if ($("modal-reviews").hidden) return;
+        tab = done.state === "snoozed" ? "snoozed" :
+          ["ignored", "handled", "covered"].includes(done.state) ? "history" : "active";
+        reviews();
+        $("review-hint").textContent = done.remind_at ? "将于 " + timeLabel(done.remind_at) + " 重新提醒" :
+          label(done.state) + (done.reply ? " · " + done.reply : "");
+      } catch {
+        error("review", "操作已登记，请刷新核对结果，勿重复提交。");
+      }
+    }
+
+    function add(name, text, run, primary = false) {
+      const b = button(text, "", run);
+      b.id = "review-" + name;
+      if (primary) b.className = "btn btn-primary btn-sm";
+      actions.append(b);
+    }
+
+    function form(hint, input, title, run) {
+      editor.replaceChildren(element("label", "", hint), input);
+      input.id = "review-input";
+      editor.firstChild.htmlFor = input.id;
+      const submit = button(title, "", () => run(input.value));
+      submit.id = "review-submit";
+      submit.className = "btn btn-primary btn-sm";
+      const toggle = () => { submit.disabled = !input.value.trim(); };
+      input.oninput = input.onchange = toggle;
+      toggle();
+      const buttons = element("div", "review-actions");
+      buttons.append(submit, button("取消", "", () => {
+        editor.hidden = true; actions.hidden = false; error("review");
+      }));
+      editor.append(buttons);
+      actions.hidden = true; editor.hidden = false;
+      input.focus();
+    }
+    function explain(title, decision) {
+      const input = element("textarea");
+      input.maxLength = 300;
+      form("请记下原因或核对依据。仅本机可见，不会发送。", input, title, note =>
+        decide(decision ? "confirm" : "ignore", {note, ...(decision ? {decision} : {})}));
+    }
+    actions.hidden = false;
+    if (["reviewed","ignored","snoozed","covered"].includes(state) || (state === "handled" && !row.reply)) {
+      add("reopen", "恢复到待处理", () => decide("reopen"), true);
+    } else if (["uncertain","awaiting","assigned"].includes(state)) {
+      add("confirm", "已核实处理完成", () => explain("确认完成", "handled"), state !== "assigned");
+      add("return", "核实后重新处理", () => explain("确认尚未处理，返回待处理", "open"));
+    }
+    if (["open","failed","later","due","assigned"].includes(state)) {
+      if (row.informational && state !== "assigned") {
+        add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), true);
+      }
+      add("reply", "回复", () => {
+        const input = element("textarea");
+        input.maxLength = 32000;
+        input.rows = 5;
+        const route = row.identity + " → " + row.from;
+        function checkReply(body) {
+          input.readOnly = true;
+          const submit = $("review-submit");
+          const consent = element("input");
+          consent.type = "checkbox";
+          consent.id = "review-consent";
+          const line = element("label", "", " 我已核对发件身份、收件人和正文");
+          line.prepend(consent);
+          input.after(line);
+          submit.disabled = true;
+          consent.onchange = () => { submit.disabled = !consent.checked; };
+          const edit = button("修改", "", () => {
+            line.remove();
+            edit.remove();
+            submit.disabled = false;
+            input.readOnly = false;
+            submit.textContent = "核对回复";
+            submit.onclick = () => checkReply(input.value);
+            input.focus();
+          });
+          submit.textContent = "确认以 " + row.identity + " 发送";
+          submit.onclick = () => decide("reply", {body, confirm:true, from_agent:row.identity,
+            to:row.from, reply_to:row.id});
+          submit.before(edit);
+        }
+        form("仅回复原发件人 · " + route, input, "核对回复", checkReply);
+      }, !row.informational);
+      if (result.answers?.length) add("cover", "同一对话已答复", () => {
+        const select = element("select");
+        const body = element("pre", "review-answer");
+        select.add(new Option("请选择已发出的回复", ""));
+        for (const answer of result.answers) {
+          select.add(new Option(formatExactTime(answer.at) + " · " + answer.id, answer.id));
+        }
+        form("请核对这封回复是否也解答了当前问题。仅关联记录，不会再发信。", select,
+          "确认已答复", reply => decide("cover", {reply, confirm:true}));
+        select.after(body);
+        select.addEventListener("change", () => {
+          body.textContent = result.answers.find(a => a.id === select.value)?.body || "";
+        });
+      });
+    }
+    if (["open","failed","later","due"].includes(state)) {
+      add("assign", "转交会话", () => {
+        const select = element("select");
+        select.add(new Option("请选择已登记的会话", ""));
+        for (const t of result.targets || []) select.add(new Option(t.label + " · " + t.session, t.token));
+        form("只通知所选会话核对原信和拟稿，不授权代发或执行任务。", select, "确认转交",
+          token => decide("assign", {target:token, session:result.targets.find(t=>t.token===token).session, confirm:true}));
+      });
+      $("review-assign").disabled = !result.targets?.length;
+      if (!result.targets?.length) progress.textContent += " 当前没有符合权限的已登记会话。";
+      if (!row.informational) add("ignore", "无需回复", () => explain("确认无需回复"));
+      add("later", "稍后处理", () => {
+        const select = element("select");
+        for (const [minutes, text] of [[5,"5 分钟"], [15,"15 分钟"], [60,"1 小时"], [240,"4 小时"], [1440,"24 小时"]]) {
+          select.add(new Option(text + "后", String(minutes)));
+        }
+        select.value = "60";
+        form("到时重新显示在待审中。关闭应用后，下次打开时提醒。", select,
+          "设置提醒", minutes => decide("later", {minutes:Number(minutes)}));
+      });
+    }
     $("review-back").focus();
   }
 
   function reviews() {
+    clearReview();
     error("review");
     $("review-detail").hidden = true;
     $("review-body").textContent = "";
-    $("review-list").hidden = false;
-    const rows = scopes().flatMap(scope => scope.reviews.map(row => ({ scope, row })));
-    rows.sort((a, b) => Date.parse(b.row.created_at) - Date.parse(a.row.created_at));
-    const items = rows.map(({ scope, row }) => {
+    $("review-list").hidden = $("review-tabs").hidden = $("review-hint").hidden = false;
+    const groups = {active:[], snoozed:[], legacy:[], history:[]};
+    for (const scope of scopes()) {
+      for (const row of scope.reviews) groups.active.push({scope,row});
+      for (const row of scope.history || []) groups[row.state === "reviewed" ? "legacy" : row.state === "snoozed" ? "snoozed" : "history"].push({scope,row});
+    }
+    for (const [key,text] of Object.entries({active:"待处理",snoozed:"稍后提醒",legacy:"旧版已审",history:"处理历史"})) {
+      const btn = $("review-" + key);
+      btn.setAttribute("aria-pressed", String(key === tab));
+      btn.textContent = text + " " + groups[key].length;
+      btn.onclick = () => { tab = key; reviews(); };
+    }
+    $("review-hint").textContent = tab === "legacy" ? "这些信只标记了已审，未记录处理结果。可以逐封恢复。"
+      : tab === "snoozed" ? "到时回到待处理。点开原信可提前恢复。"
+      : tab === "history" ? "回复、无需回复和原信关闭记录。点开可查详情。"
+      : "转交后仍会保留，直到核实处理结果。";
+    const rows = groups[tab];
+    rows.sort((a,b) => tab === "snoozed" ? a.row.remind_at - b.row.remind_at
+      : tab === "active" ? (b.row.remind_at || Date.parse(b.row.created_at)/1000) -
+        (a.row.remind_at || Date.parse(a.row.created_at)/1000)
+      : b.row.updated-a.row.updated);
+    const items = rows.map(({scope,row}) => {
       const card = element("section", "review-item delivery-row");
       card.dataset.id = row.id;
-      card.append(reviewInfo(row), button("查看原信", "review-open", () => preview(scope, row)));
+      card.append(reviewInfo(row), button("查看原信", "review-open", () => preview(scope,row)));
       return card;
     });
     $("review-list").replaceChildren(...items);
-    if (!items.length) $("review-list").append(element("p", "team-empty", "暂无待审邮件"));
+    if (!items.length) $("review-list").append(element("p", "team-empty", "此处暂无记录"));
+    if (rows.some(({row}) => ["assigning","sending","pending","assigned","awaiting"].includes(row.state))) {
+      const fast = rows.some(({row}) => ["assigning","sending"].includes(row.state));
+      watching = setTimeout(async () => {
+        if ($("modal-reviews").hidden || !$("review-detail").hidden) return;
+        try {
+          await reload();
+          if (!$("modal-reviews").hidden && $("review-detail").hidden) reviews();
+        } catch { error("review","请刷新核对处理结果。"); }
+      }, fast ? 2500 : 15000);
+    }
   }
 
   $("btn-live-settings").onclick = () => open("modal-live", settings, false);
   $("team-live").onclick = () => open("modal-live", settings, true);
   $("btn-reviews").onclick = () => open("modal-reviews", reviews, false);
+  $("review-alert").onclick = () => {
+    if (!$("btn-reviews").hidden) return $("btn-reviews").click();
+    const hint = reviewHint();
+    if (hint) showToast(hint, "info");
+  };
   $("team-reviews").onclick = () => open("modal-reviews", reviews, true);
   $("review-back").onclick = reviews;
+  $("review-refresh").onclick = async () => {
+    try { await reload(); reviews(); } catch { error("review","刷新失败，请重试。"); }
+  };
   return { refresh, close };
 }

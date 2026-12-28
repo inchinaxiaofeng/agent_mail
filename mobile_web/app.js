@@ -205,10 +205,10 @@
 
   const state = {
     bootstrapped: false,
-    appVersion: "1.7.1",
+    appVersion: "1.7.2",
     bundleSource: "builtin",
     bundleSha: "",
-    bundleVersion: "1.7.1",
+    bundleVersion: "1.7.2",
     ota: defaultOta(),
     otaBanner: null,
     settings: defaultSettings(),
@@ -1896,7 +1896,7 @@
       '<div class="top-bar-subtitle">App v' +
       escapeHtml(state.appVersion) +
       " · UI " +
-      escapeHtml(state.bundleVersion || "1.7.1") +
+      escapeHtml(state.bundleVersion || "1.7.2") +
       " (" +
       (isOta ? "OTA" : "Built-in") +
       ")</div>" +
@@ -1915,7 +1915,7 @@
       "</div>" +
       '<div class="settings-kv-grid">' +
       '<div class="kv-item"><span class="kv-label">Bundle Version</span><span class="kv-value">' +
-      escapeHtml(state.bundleVersion || "1.7.1") +
+      escapeHtml(state.bundleVersion || "1.7.2") +
       "</span></div>" +
       '<div class="kv-item"><span class="kv-label">Bundle SHA</span><span class="kv-value mono">' +
       escapeHtml(state.bundleSha ? shortSha(state.bundleSha) : "built-in") +

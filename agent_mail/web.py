@@ -352,6 +352,7 @@ def _inherit_reply_recipients(parent: Message, from_agent: str) -> List[str]:
 def _mail_counts(store, agent_id, messages, replies):
     read, acked, archived = store._load_merged_cursor(agent_id)
     plans = store._plan_ids_for_agent(agent_id)
+    resolved = store._resolved_reviews(agent_id, messages)
     unread = attention = pending_ack = 0
     for msg in messages:
         if msg.id in archived or not _is_addressed_to(msg, agent_id, plans):
@@ -360,7 +361,7 @@ def _mail_counts(store, agent_id, messages, replies):
         unread += int(not seen)
         if replies.is_replied(msg, agent_id):
             pending_ack += int(not done)
-        elif not seen or (not done and (msg.expects_reply or msg.type in ATTENTION_TYPES)):
+        elif msg.id not in resolved and (not seen or (not done and (msg.expects_reply or msg.type in ATTENTION_TYPES))):
             attention += 1
     return {"unread": unread, "attention": attention, "awaiting_ack": pending_ack,
             "total_messages": len(messages)}
@@ -429,6 +430,7 @@ class AgentMailWebAPI:
 
         all_msgs = list(self.store._iter_messages(reverse=True))
         reply_lookup = _build_reply_lookup(all_msgs)
+        resolved = self.store._resolved_reviews(agent_id, all_msgs)
         thread_counts: Dict[str, int] = {}
         for msg in all_msgs:
             tid = msg.thread_id or msg.id
@@ -460,7 +462,7 @@ class AgentMailWebAPI:
                 if is_archived or not _is_addressed_to(msg, agent_id, agent_plans):
                     continue
             elif clean_view == "attention":
-                if not _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived, reply_lookup):
+                if msg.id in resolved or not _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived, reply_lookup):
                     continue
             elif clean_view == "sent":
                 if msg.from_agent != agent_id:
@@ -477,7 +479,7 @@ class AgentMailWebAPI:
             total += 1
             if limit <= 0 or len(matched) < limit:
                 is_replied = reply_lookup.is_replied(msg, agent_id)
-                needs_reply = message_requires_reply(msg, agent_id) and not is_replied
+                needs_reply = msg.id not in resolved and message_requires_reply(msg, agent_id) and not is_replied
                 summary = self.store._message_summary(
                     msg,
                     is_read=is_read,

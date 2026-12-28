@@ -202,7 +202,12 @@ def check(store, agent, mid):
                "Direct message to this identity required")
     state = _session_state(store, agent, msg)
     if state == "wrong-session":
-        return {"id": mid, "state": state}
+        # An owner-directed review gives only this worker a read-only view
+        # of this exact message. It never rebinds the thread or opens answer().
+        from .review_sessions import can_preview
+        if not can_preview(store, agent, msg):
+            return {"id": mid, "state": state}
+        state = "read-only"
     replies = _replies(store, msg, agent)
     result = _summary(msg, replies)
     result["refs"] = msg.get("refs")

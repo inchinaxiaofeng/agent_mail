@@ -8,9 +8,9 @@ from pathlib import Path
 from . import mailboxes as mb
 from . import team, team_client
 from .store import ValidationError
+from .web_reviews import ACTIONS
 
-
-CONTROL_ACTIONS = ("live-settings", "review-preview", "review-done")
+CONTROL_ACTIONS = ("live-settings", *ACTIONS)
 
 
 def revision(store):
@@ -18,12 +18,12 @@ def revision(store):
     paths = [store.home / x for x in ("messages", "cursors", "plans", "registry", "claims", "tmp/afk.json")]
     if store.home == (Path.home() / ".agent_mail").resolve():
         paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3",
-                      store.home / "tmp/web-reviewed", store.home / "tmp/desktop/desktop.sqlite3"))
+                      store.home / "tmp/web-reviewed", store.home / "tmp/review-decisions", store.home / "tmp/desktop/desktop.sqlite3"))
         for box in mb.entries().values():
             if box["enabled"]:
                 paths.extend(mb.location(box["store_id"]) / x for x in
                              ("messages", "cursors", "tmp/outbox.json", "tmp/verified.json",
-                              "tmp/web-reviewed"))
+                              "tmp/web-reviewed", "tmp/review-decisions"))
     stamps = []
     for path in paths:
         try:
@@ -70,7 +70,7 @@ def _quarantine(box, store, *, token=None, q="", msg_type=None):
 
 def request(server, body, method):
     from .web import AgentMailWebAPI, _build_reply_lookup, _mail_counts
-    from .web_reviews import review_action, reviews
+    from .web_reviews import lists, review_action
 
     internal = server.store
     enabled = internal.home == (Path.home() / ".agent_mail").resolve()
@@ -105,13 +105,14 @@ def request(server, body, method):
                 )
                 if not b.get("observe") and b["me"].startswith("human@"):
                     snapshot = VerifiedInbox(store)
-                    row.update(live_receivers=live_receivers(snapshot), reviews=reviews(snapshot))
+                    row.update(live_receivers=live_receivers(snapshot))
+                    row["reviews"], row["review_history"] = lists(snapshot)
             data.append(row)
-        return {"boxes": data, "can_mount": enabled,
-                "internal_reviews": reviews(internal) if enabled else []}
+        active, history = lists(internal) if enabled else ([], [])
+        return {"boxes": data, "can_mount": enabled, "internal_reviews": active, "internal_history": history}
     action = body.get("action")
     sid = body.get("store_id")
-    if action in ("review-preview", "review-done") and sid == "internal":
+    if action in ACTIONS and sid == "internal":
         mb.require(enabled and body.get("identity") == "human", "请选择本机 human 身份")
         return review_action(internal, body)
     if action == "discover":
