@@ -57,7 +57,7 @@ class AgentRooms(unittest.TestCase):
         self.assertEqual(
             self.command("work", "--install-agent-action")["state"], "installed"
         )
-        self.command("work", URL, "--subscribe", "--wake", "live", "--allow", CC)
+        self.command("work", URL, "--subscribe", "--client", "cli", "--wake", "live", "--allow", CC)
         self.command("work", URL[:-1] + "8", "--subscribe")
         with self.bob():
             args = ["peer", LINK, "--from", CC, "--ping", CDX]
@@ -111,12 +111,12 @@ class AgentRooms(unittest.TestCase):
         with self.assertRaises(ValidationError):
             git.signed(self.box, LINK, CC, f"/amail {CC}\nquestion?", CDX)
         with self.assertRaises(ValidationError):
-            live.subscription(self.box, URL, "subscribe", "live", "*")
+            live.subscription(self.box, URL, "subscribe", "live", "*", client="cli")
         with self.assertRaises(ValidationError):
             live.local(URL, "subscribe", CC)
         with self.assertRaises(ValidationError):
-            live.subscription(self.box, URL, "subscribe", "live", "agy@bob")
-        live.subscription(self.box, URL, "subscribe", "live", CC)
+            live.subscription(self.box, URL, "subscribe", "live", "agy@bob", client="cli")
+        live.subscription(self.box, URL, "subscribe", "live", CC, client="cli")
         with self.bob():
             other = BODY.replace(CC, "agy@bob")
             req = git.signed(self.peer, LINK, CDX, other, "agy@bob")
@@ -148,17 +148,17 @@ class AgentRooms(unittest.TestCase):
                         "agy",
                         "agy-live",
                         live_peer=[CDX],
-                        live_model="test",
+                        client="cli", live_model="test",
                     )
                 with self.assertRaises(ValidationError):
-                    live.subscription(self.peer, URL, "subscribe", "live", CDX, target)
+                    live.subscription(self.peer, URL, "subscribe", "live", CDX, target, client="cli")
                 self.command(
                     "peer",
                     URL,
                     "--as",
                     target,
                     "--subscribe",
-                    "--wake",
+                    "--client", "cli", "--wake",
                     session,
                     "--allow",
                     CDX,
@@ -275,14 +275,14 @@ class AgentRooms(unittest.TestCase):
 
     def test_new_sender_cannot_wake_old_subscriptions_or_inherit_a_grant(self):
         self.register("human@alice")
-        live.subscription(self.box, URL, "subscribe", "live", "human@alice")
+        live.subscription(self.box, URL, "subscribe", "live", "human@alice", client="cli")
         with self.bob():
             request = git.signed(self.peer, LINK, CDX, BODY, CC)
         with patch.object(team_live, "_model") as model:
             event = {"request": request, "body": BODY}
             self.assertEqual(live.consume(self.box, event, 123), "inactive")
             self.register(CC)
-            live.subscription(self.box, URL, "subscribe", "live", CC)
+            live.subscription(self.box, URL, "subscribe", "live", CC, client="cli")
             self.assertEqual(live.consume(self.box, event, 123), "inactive")
             self.command("work", URL, "--subscribe", "--allow", CC)
             with self.bob():

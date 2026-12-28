@@ -27,11 +27,18 @@
   for (const [key,label] of Object.entries(labels)) {
     const original = q('[data-nav="mail:'+key+'"]');
     const b = document.createElement('button');
-    b.textContent=label;
     b.id='am-'+key;
-    if (['attention','inbox'].includes(key)) b.append(document.createElement('small'));
+    if (key === 'archived') {
+      b.className = 'icon-btn icon-btn-sm';
+      b.title = label;
+      b.setAttribute('aria-label', label);
+      b.append(original.querySelector('svg')?.cloneNode(true) || label);
+    } else {
+      b.textContent=label;
+      if (['attention','inbox'].includes(key)) b.append(document.createElement('small'));
+      nav.append(b);
+    }
     b.onclick=() => { $('btn-thread-back').click(); original.click(); };
-    nav.append(b);
     buttons[key] = [b,original];
   }
   if ($('room') && $('btn-room')) {
@@ -41,6 +48,12 @@
     openRoom.onclick = () => $('btn-room').click();
     nav.append(openRoom);
   }
+  const invites = document.createElement('button');
+  invites.id = 'am-invites';
+  invites.title = '待处理邀请';
+  invites.hidden = true;
+  invites.onclick = () => $('btn-invites').click();
+  nav.append(invites);
   const reviews = document.createElement('button');
   reviews.id = 'am-reviews';
   reviews.title = '人工审查';
@@ -55,7 +68,7 @@
   $('am-compose').before(reviews);
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
-  toolbar.append($('filter-unread-btn'),$('btn-refresh-mail'));
+  toolbar.append($('filter-unread-btn'),buttons.archived[0],$('btn-refresh-mail'));
   $('filter-unread-btn').textContent='未读';
   $('mail-search-input').placeholder='搜索主题、正文或发件人';
   $('btn-refresh-mail').title='刷新邮件';
@@ -143,6 +156,11 @@
     const detail=view.classList.contains('mobile-detail-open') || view.hidden;
     const unread=Number($('count-unread').textContent)||0;
     const attention=Number($('count-attention').textContent)||0;
+    if ($('btn-invites')) {
+      invites.hidden = $('btn-invites').hidden;
+      invites.textContent = '邀请 ' + $('count-invites').textContent;
+      invites.disabled = modal;
+    }
     if ($('btn-reviews')) {
       const count = Number($('count-reviews').textContent) || 0;
       const badge = $('review-alert') || $('btn-reviews');
@@ -161,7 +179,8 @@
     for(const [k,[b]] of Object.entries(buttons)){
       b.setAttribute('aria-pressed',String(active===k));
       const n=k==='inbox'?unread:attention;
-      if(b.lastElementChild) b.lastElementChild.textContent=n>0?Math.min(99,n)+(n>99?'+':''):'';
+      const badge = b.querySelector('small');
+      if(badge) badge.textContent=n>0?Math.min(99,n)+(n>99?'+':''):'';
     }
     $('am-status').textContent=root.classList.contains('am-offline')?'离线':folded&&unread?unread+' 未读':'';
     $('am-fold').title=folded?'展开':'折叠';
@@ -197,7 +216,7 @@
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }
   const obs=new MutationObserver(schedule);
-  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
+  for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('count-invites'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
   // A handoff can finish without changing the total pending count.

@@ -65,7 +65,7 @@ const path = require("node:path");
       assert(requests.length===4 && requests.every(x=>Object.keys(x).join()==="url"));
       await $("#btn-room").click();
       await $("#room-list").getByRole("button",{name:/cc@bob/}).click();
-      await $("#room-signals").getByText("cc@bob · 定向唤醒 · claude:sonnet").waitFor();
+      await $("#room-signals").getByText("cc@bob · CLI 草稿 · claude:sonnet").waitFor();
       await $("#room-signals").getByText(/codex@alice/).waitFor();
       assert.deepEqual(errors,[]);
       console.log("PASS room", width);

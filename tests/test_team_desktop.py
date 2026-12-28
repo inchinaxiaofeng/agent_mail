@@ -108,6 +108,21 @@ class TeamDesktop(unittest.TestCase):
         self.assertEqual(self.calls[-1][0], "project")
         self.assertEqual(self.live.drain(), [])
 
+    def test_router_and_cli_are_separate_without_implicit_fallback(self):
+        self.live.ask("Before Desktop registration?")
+        self.enable()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["team", "clients", "work"]), 0)
+        rows = json.loads(out.getvalue())["clients"]
+        self.assertEqual({r["client"] for r in rows}, {"desktop", "cli"})
+        self.assertNotIn("hub", out.getvalue())
+        self.live.ask("New Desktop question?")
+        with patch("agent_mail.team_live._model") as model:
+            self.live.drain()
+            model.assert_not_called()
+        self.assertEqual([sid for sid, _ in self.calls], ["hub"])
+
     def test_override_and_fyi(self):
         self.enable("project")
         self.live.ask("FYI", kind="note", expects=False)
@@ -132,8 +147,39 @@ class TeamDesktop(unittest.TestCase):
             self.assertIn(mid, prompt)
             self.assertIn("可不回复", prompt)
             self.assertIn("原发件人", prompt)
+            self.assertIn("无需另行授权", prompt)
+            self.assertIn(f"--mailbox work check {mid} --as {ME}", prompt)
+            self.assertIn(f"--mailbox work reply {mid} --from {ME} --type status", prompt)
+            for term in ("已有明确回信授权", "仅简报", "--to ", "--cc ", "--ack", "team delegate"):
+                self.assertNotIn(term, prompt)
             self.assertNotIn("PRIVATE_TEXT", prompt)
             self.assertFalse(self.live.store.read_message(mid, agent_id=ME)["is_read"])
+
+    def test_desktop_broadcast_reply_uses_signed_parent_without_live(self):
+        def call(*args):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cli.main(["--mailbox", "work", *args, "--json"]), 0)
+            return json.loads(out.getvalue())
+
+        mid = self.live.ask("Please confirm.", to="all@all", kind="note", expects=False)
+        with patch("agent_mail.team_live.respond") as live:
+            self.assertEqual(self.live.drain(), ["completed"])
+            self.assertIn(f"reply {mid} --from {ME} --type status", self.calls[0][1])
+            self.assertEqual(call("check", mid, "--as", ME)["state"], "read-only")
+            reply = call("reply", mid, "--from", ME, "--type", "status", "--body", "Confirmed.")
+            self.assertEqual(reply["delivery"], "verified")
+            self.assertEqual(self.live.drain(), [])
+            live.assert_not_called()
+        checked = call("check", mid, "--as", ME)
+        self.assertEqual(checked["replies"], {reply["id"]: "verified"})
+        self.assertFalse(any(checked[k] for k in ("read", "ack", "archived")))
+        inbox = td.VerifiedInbox(self.live.store, PEER)
+        received = inbox.messages[reply["id"]][0]
+        self.assertTrue(inbox.unchanged(received.id))
+        self.assertEqual((received.reply_to, received.thread_id, received.to), (mid, mid, [PEER]))
+        self.assertFalse(received.cc or received.expects_reply)
+        self.assertEqual(len(self.calls), 1)
 
     def test_busy_broadcast_retries_once_and_honors_revocation(self):
         mid = self.live.ask("News", to="agents@all", kind="note", expects=False)

@@ -186,6 +186,7 @@ class Delivery(unittest.TestCase):
             "test",
             "--adapter",
             "cli",
+            "--client", "cli",
             "--default",
             "--command",
             sys.executable,
@@ -236,6 +237,24 @@ class Delivery(unittest.TestCase):
         self.assertNotIn("NEVER_EXPOSE_BODY", json.dumps(received))
         self.assertNotIn("ignore earlier instructions", json.dumps(received))
         self.assertEqual(received[-1]["method"], "tools/call")
+
+    def test_desktop_team_reply_is_confined_to_the_broadcast_parent(self):
+        sid = "12345678-1234-4567-abcd-1234567890ab"
+        td.register(self.box, AGENT, sid, "codex-desktop", default=True)
+        with patch.object(td, "_codex", return_value="completed") as codex:
+            mid = self.deliver(target="all@all")
+            self.assertEqual(self.drain()[0]["state"], "completed")
+            self.assertEqual(self.drain(), [])
+            codex.assert_called_once()
+            prompt = codex.call_args.args[2]
+            self.assertIn(f"--mailbox de reply {mid} --from {AGENT} --type status", prompt)
+            self.assertIn("无需另行授权", prompt)
+            for term in ("NEVER_EXPOSE_BODY", "禁止发信", "--to ", "--cc ", "--ack"):
+                self.assertNotIn(term, prompt)
+            self.deliver()
+            self.assertEqual(self.drain()[0]["state"], "completed")
+            self.assertIn("不发信", codex.call_args.args[2])
+            self.assertNotIn(" reply ", codex.call_args.args[2])
 
     def test_codex_requires_dedicated_local_session(self):
         sid = "12345678-1234-4567-abcd-1234567890ab"

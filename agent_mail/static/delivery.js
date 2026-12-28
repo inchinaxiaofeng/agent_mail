@@ -21,13 +21,20 @@ function deliveryControls(mail, {
   }
 
   let reminder, nextReminder = 0, previousResults;
-  const ready = row => row.state === "assigned" && row.has_result === true;
+  const ready = row => ["assigned", "followed"].includes(row.state) && row.has_result === true;
   const countText = count => count > 99 ? "99+" : String(count);
 
   function resultCount(visible) {
-    const results = new Set(visible.flatMap(scope => scope.reviews.filter(ready).map(row =>
-      [scope.id, row.identity, row.id, row.turn_id].join("/"))));
-    if (previousResults && [...results].some(key => !previousResults.has(key))) {
+    const results = new Set();
+    let newlyFollowed = false;
+    for (const scope of visible) for (const row of scope.reviews.filter(ready)) {
+      const key = [scope.id, row.identity, row.id, row.state, row.turn_id || row.version].join("/");
+      results.add(key);
+      if (row.state === "followed" && previousResults && !previousResults.has(key)) newlyFollowed = true;
+    }
+    if (newlyFollowed) {
+      showToast("原会话已返回跟进结论，请查看待确认邮件。", "warn");
+    } else if (previousResults && [...results].some(key => !previousResults.has(key))) {
       showToast("Agent 已返回处理结果，请查看待确认邮件。", "warn");
     }
     previousResults = visible.length ? results : null;
@@ -71,6 +78,8 @@ function deliveryControls(mail, {
     return box.team && !box.observe && box.me !== box.owner && box.owner.startsWith("human@") &&
       box.identities.includes(box.owner) ? "请在收件列表把团队身份切回 human，再查看待审。" : "";
   }
+  const bindings = scope => (scope.clients || []).filter(row =>
+    row.client === "desktop" || (row.client === "cli" && !["agy-live", "codex-live"].includes(row.adapter)));
 
   function refresh() {
     const visible = mail.deliveryScopes(persona());
@@ -96,10 +105,10 @@ function deliveryControls(mail, {
     resultBadge.hidden = !confirmations;
     const text = confirmations ? "待确认 " + countText(confirmations) : "";
     if (resultBadge.textContent !== text) resultBadge.textContent = text;
-    $("btn-live-settings").hidden = !receivers.length;
+    $("btn-live-settings").hidden = !receivers.length && !visible.some(s => bindings(s).length);
     $("count-reviews").textContent = String(count);
     $("count-reviews").classList.toggle("has-items", count > 0);
-    $("live-state").textContent = enabled ? enabled + " 已开" : "已关";
+    $("live-state").textContent = receivers.length ? (enabled ? "CLI " + enabled + " 已开" : "CLI 已关") : "";
     const current = visible.find(scope => scope.id === mail.id);
     $("team-delivery").hidden = !current;
     if (!current) return;
@@ -108,9 +117,9 @@ function deliveryControls(mail, {
     $("team-reviews").textContent = (local ? "人工审查 " + local : "人工审查") +
       (check ? " · 待确认 " + check : "");
     $("team-reviews").classList.toggle("has-items", local > 0);
-    $("team-live").hidden = !current.receivers.length;
+    $("team-live").hidden = !current.receivers.length && !bindings(current).length;
     const localEnabled = current.receivers.filter(row => row.enabled && !row.expired).length;
-    $("team-live").textContent = "自动问答 · " + (localEnabled ? localEnabled + " 已开" : "已关");
+    $("team-live").textContent = "客户端" + (current.receivers.length ? (localEnabled ? " · CLI " + localEnabled : " · CLI 关") : "");
   }
 
   function error(id, message = "") {
@@ -146,7 +155,7 @@ function deliveryControls(mail, {
     mail.picker.disabled = true;
     currentOnly = scoped;
     $(id === "modal-live" ? "live-title" : "review-title").textContent =
-      (id === "modal-live" ? "自动问答" : "人工审查") + " · " + (scoped ? mail.name(mail.id) : "所有邮箱");
+      (id === "modal-live" ? "接收客户端" : "人工审查") + " · " + (scoped ? mail.name(mail.id) : "所有邮箱");
     tab = "active";
     render();
     openModal(id);
@@ -178,16 +187,17 @@ function deliveryControls(mail, {
 
   function receiverCard(scope, row) {
     const card = element("section", "live-receiver");
+    card.dataset.client = "cli";
     card.dataset.receiver = row.identity;
     card.dataset.session = row.session;
     const header = element("div", "delivery-row");
     const title = element("div", "delivery-info");
-    title.append(element("strong", "", row.identity),
+    title.append(element("strong", "", "CLI 自动问答 · " + row.identity),
       element("small", "", [mail.name(scope.id), row.session, row.model].join(" · ")));
     const toggle = choice("checkbox", "live-enabled", "enabled", "开启", row.enabled && !row.expired);
     const enabled = toggle.firstChild;
     enabled.setAttribute("role", "switch");
-    enabled.setAttribute("aria-label", row.identity + " · " + row.session + " 自动问答");
+    enabled.setAttribute("aria-label", row.identity + " · " + row.session + " CLI 自动问答");
     enabled.disabled = row.expired;
     header.append(title, toggle);
 
@@ -219,7 +229,7 @@ function deliveryControls(mail, {
     card.append(header, summary, editor);
 
     async function update(activate, peers) {
-      const result = await request(scope, "live-settings", row, { session: row.session, enabled: activate, peers });
+      const result = await request(scope, "live-settings", row, { client: "cli", session: row.session, enabled: activate, peers });
       if (!result) {
         enabled.checked = row.enabled;
         return;
@@ -242,11 +252,23 @@ function deliveryControls(mail, {
 
   function settings() {
     error("live");
-    $("live-list").replaceChildren(...scopes().flatMap(scope =>
-      scope.receivers.map(row => receiverCard(scope, row))));
+    $("live-list").replaceChildren(...scopes().flatMap(scope => {
+      const cards = bindings(scope).map(row => {
+        const card = element("section", "live-receiver delivery-info");
+        card.dataset.client = row.client;
+        const label = row.client === "desktop" ? "Desktop" : "CLI";
+        const type = row.adapter === "codex-router" ? "桌面总台" : row.adapter;
+        const state = row.expired ? "已过期" : row.enabled ? "已登记" : "未授权";
+        card.append(element("strong", "", label + " · " + row.identity),
+          element("small", "", [mail.name(scope.id), type, state].join(" · ")));
+        return card;
+      });
+      return cards.concat(scope.receivers.map(row => receiverCard(scope, row)));
+    }));
   }
 
   const states = {
+    following: "原会话跟进中", followed: "跟进结论待确认", "follow-stopped": "已停止跟进",
     snoozed: "稍后提醒", due: "提醒时间已到", covered: "同一对话已答复",
     open: "待处理", later: "稍后处理", reviewed: "已审阅 · 未处理", ignored: "无需回复",
     assigning: "等待投递", awaiting: "等待确认接手", assigned: "已分派 · 待跟进",
@@ -255,8 +277,14 @@ function deliveryControls(mail, {
   };
   const label = state => states[state] || states.open;
   const timeLabel = at => formatExactTime(new Date(at * 1000).toISOString());
+  const isSession = id => typeof id === "string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id);
+  const routing = row => row.routed && row.state === "assigning";
 
+  // Invalidate pending list and decision callbacks on navigation. A refresh
+  // must not replace a newer detail or the draft the user started there.
+  let reviewEpoch = 0;
   function clearReview() {
+    reviewEpoch++;
     clearTimeout(watching);
     watching = null;
     $("review-feedback").replaceChildren();
@@ -273,15 +301,31 @@ function deliveryControls(mail, {
     const info = element("div", "delivery-info");
     info.append(element("strong", "", row.subject || "（无主题）"),
       element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")));
+    if (row.reply) info.append(element("small", "mono",
+      (row.receipt === "pending" ? "回复待同步 · " : "已回复 · ") + row.reply));
+    if (row.state === "handled" && row.confirmed) {
+      info.append(element("span", "review-reason", "已确认完成"));
+      return info;
+    }
+    if (row.reply && row.state === "handled" && !row.routed) return info;
     if (ready(row)) {
-      info.append(element("span", "review-reason review-ready", "待确认 · Agent 已返回结果"));
+      info.append(element("span", "review-reason review-ready", row.state === "followed" ?
+        "待确认 · 原会话已返回跟进结论" : row.routed ? "待确认 · Router 已返回汇总" : "待确认 · Agent 已返回结果"));
+      return info;
+    }
+    if (row.follow_note) {
+      info.append(element("span", "review-reason", label(row.state) + " · " + row.follow_note));
+      if (row.next_check) info.append(element("small", "", "下次核对 " + timeLabel(row.next_check)));
+      return info;
+    }
+    if (routing(row)) {
+      info.append(element("span", "review-reason", "Router 处理中 · 结果会显示在这里"));
       return info;
     }
     info.append(element("span", "review-reason", label(row.state) + (row.state === "open" ? " · " : " · 原审查原因 · ") + row.reason));
     if (row.remind_at) info.append(element("small", "", "提醒时间 " + timeLabel(row.remind_at)));
     if (row.turn_id && !row.has_result) info.append(element("small", "mono", "目标会话已响应 · 回合 " + row.turn_id));
     if (row.target && !row.has_result) info.append(element("small", "", "目标会话 " + row.target));
-    if (row.reply) info.append(element("small", "mono", "回复 " + row.reply));
     return info;
   }
 
@@ -291,7 +335,7 @@ function deliveryControls(mail, {
   }
 
   // Only poll a read-only detail while the worker is running. Never replace an editor.
-  function watchTransfer(scope, row) {
+  function watchTransfer(scope, row, delay = 2500) {
     const timer = watching = setTimeout(async () => {
       try {
         await reload();
@@ -299,15 +343,71 @@ function deliveryControls(mail, {
         const current = scopes().find(s => s.id === scope.id && s.owner === scope.owner);
         const updated = current?.reviews.find(r => r.id === row.id && r.identity === row.identity);
         if (!updated) return reviews();
-        if (updated.state === "assigning") watchTransfer(current, updated);
-        else await preview(current, updated);
+        const progressChanged = (routing(updated) || updated.state === "following") && updated.version !== row.version;
+        if (updated.state !== row.state || progressChanged) await preview(current, updated);
+        else watchTransfer(current, updated);
       } catch {
         if (timer === watching) error("review", "进度刷新失败，请返回列表重新核对。");
       }
-    }, 2500);
+    }, delay);
   }
 
-  function showFeedback(feedback) {
+  function sessionLink(parent, session, title, cls) {
+    if (!isSession(session)) return;
+    const link = element("a", "link-btn " + cls, title + " ↗");
+    link.href = "codex://threads/" + session;
+    link.title = session;
+    parent.append(link);
+  }
+
+  function showProjects(parent, projects) {
+    if (!Array.isArray(projects) || !projects.length) return;
+    const list = element("div", "review-projects");
+    for (const project of projects) {
+      if (!project?.label) continue;
+      const section = element("section", "review-project");
+      const bar = element("div", "review-feedback-bar");
+      bar.append(element("strong", "", project.label));
+      sessionLink(bar, project.session, "打开项目会话", "review-project-link");
+      section.append(bar);
+      if (project.summary) section.append(element("pre", "review-summary", project.summary));
+      list.append(section);
+    }
+    if (list.childElementCount) parent.append(list);
+  }
+
+  function showFollow(task, row) {
+    const box = $("review-feedback"), plan = task.plan;
+    const section = element("section", "review-follow-report");
+    const header = element("div", "review-feedback-bar");
+    const finished = row.state === "followed" || task.phase === "done";
+    header.append(element("strong", "", finished ? "跟进结论" : label(row.state)));
+    sessionLink(header, plan.session, "打开原负责会话", "review-follow-session");
+    const subject = task.question_subject || plan.subject || task.question || plan.anchor;
+    const relation = task.linked === false ? "不同对话" : task.linked ? "同一对话" : "跟进问题";
+    section.append(header, element("div", task.linked === false ? "review-reason" : "delivery-hint",
+      [relation, subject].filter(Boolean).join(" · ")));
+    const summary = element("pre", "review-summary", finished ? task.conclusion || row.follow_note :
+      row.follow_note || task.conclusion);
+    summary.tabIndex = 0;
+    const details = element("details", "review-draft");
+    const lines = [plan.identity + " → " + plan.peer, "完成条件 · " + plan.criteria];
+    if (task.rework) lines.push("打回要求 · " + task.rework);
+    if (plan.cold) lines.push("必须有空闲自动唤醒、无手动介入及无重复的直接证据。");
+    if (task.accepted) lines.push("已接手 · " + task.accepted);
+    if (task.question) lines.push((task.verified ? "已核实投递 · " : "跟踪问题 · ") + task.question);
+    if (task.seen?.length) lines.push("已核对回信 · " + task.seen.join(" / "));
+    if (task.quotes?.length) lines.push("回信依据", ...task.quotes);
+    if (task.conclusion && task.conclusion !== summary.textContent) lines.push(task.conclusion);
+    if (task.due) lines.push("下次核对 · " + timeLabel(task.due));
+    if (plan.subject) lines.push("批准的新题 · " + plan.subject, plan.body);
+    details.append(element("summary", "", "查看跟进依据和记录"), element("pre", "review-summary", lines.join("\n")));
+    section.append(summary, details);
+    box.append(section);
+    box.hidden = false;
+  }
+
+  function showFeedback(feedback, routed, original) {
     const box = $("review-feedback");
     const header = element("div", "review-feedback-bar");
     const summary = element("pre", "review-summary", feedback.summary);
@@ -321,15 +421,10 @@ function deliveryControls(mail, {
         showToast("请手动复制选中的结论。");
       }
     });
-    header.append(element("strong", "", "Agent 结论"), copy);
-    if (typeof feedback.session === "string" &&
-        /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(feedback.session)) {
-      const link = element("a", "link-btn review-session", "打开 Codex 会话 ↗");
-      link.href = "codex://threads/" + feedback.session;
-      link.title = feedback.session;
-      header.append(link);
-    }
+    header.append(element("strong", "", (original ? "原交办 · " : "") + (routed ? "Router 汇总" : "Agent 结论")), copy);
+    sessionLink(header, feedback.session, routed ? "打开 Router 会话" : "打开 Codex 会话", "review-session");
     box.append(header, summary);
+    showProjects(box, feedback.projects);
     if (feedback.truncated) box.append(element("p", "review-reason", "内容已截短，请在原会话查看完整结果。"));
     if (feedback.draft) {
       const draft = element("details", "review-draft");
@@ -353,7 +448,12 @@ function deliveryControls(mail, {
     $("review-thread").disabled = true;
     const result = await request(scope, "review-preview", row, { id: row.id });
     $("review-body").textContent = result?.body || "";
-    if (!result) return;
+    if (!result) {
+      // A project can start between listing and preview. Refresh the version,
+      // retrying only the read-only preview when a newer event is available.
+      if (routing(row) || row.state === "following") watchTransfer(scope, row, 250);
+      return;
+    }
     $("review-thread").disabled = false;
     $("review-thread").onclick = () => {
       closeModal("modal-reviews");
@@ -364,18 +464,32 @@ function deliveryControls(mail, {
     const feedback = result.feedback;
     const returned = state === "assigned" && ready(row) && feedback?.summary &&
       feedback.session === row.target && feedback.turn_id === row.turn_id;
-    if (returned || (["handled", "covered"].includes(state) && feedback?.summary)) showFeedback(feedback);
-    if (state === "assigning") watchTransfer(scope, row);
+    const followed = state === "followed" && ready(row) && result.follow;
+    const confirmed = state === "handled" && row.confirmed;
+    if (result.follow) showFollow(result.follow, row);
+    // Keep the verified project report visible while the owner resolves a
+    // separate reply failure. Never reuse that report as an outgoing draft.
+    const replyIssue = ["failed", "pending", "uncertain"].includes(state) &&
+      (result.events?.at(-1)?.during_handoff ||
+        (result.events?.at(-1)?.during_route && Array.isArray(feedback?.projects)));
+    if (returned || ((replyIssue || result.follow || ["handled", "covered"].includes(state)) && feedback?.summary)) {
+      showFeedback(feedback, row.routed || Array.isArray(feedback.projects), !!result.follow);
+    }
+    if (state === "assigning" || state === "following") watchTransfer(scope, row);
     const events = result.events || [];
     const log = $("review-log");
     log.hidden = !events.length;
     for (const e of events) {
-      log.querySelector("ol").append(element("li", "", [timeLabel(e.at), label(e.state), e.target,
-        e.turn_id, e.remind_at && timeLabel(e.remind_at), e.note, e.reply].filter(Boolean).join(" · ")));
+      const entry = element("li", "", [timeLabel(e.at), e.progress || label(e.state), e.target,
+        e.turn_id, e.remind_at && timeLabel(e.remind_at), e.note, e.reply].filter(Boolean).join(" · "));
+      if (e.instruction) entry.append(element("div", "review-instruction",
+        "给 Router 的要求 · " + (e.work ? "允许项目内修改文件" : "只读") + "\n" + e.instruction));
+      log.querySelector("ol").append(entry);
     }
     const lastEvent = events.at(-1);
     const note = lastEvent?.state === state && lastEvent.note;
-    progress.textContent = returned ? "确认完成会保留结论，不会向发件人发送邮件。" : note || ({
+    progress.textContent = returned || followed ? (returned && row.routed && note ? note + " " : "") +
+      "确认完成会保留结论，不会向发件人发送邮件。" : note || ({
       covered: "已关联同一对话中的回复，没有重复发信。",
       snoozed: "到时会重新显示在待审中。可提前恢复。",
       reviewed: "旧版只记录了已查看。恢复后可继续处理，不会自动唤醒或发送。",
@@ -385,6 +499,16 @@ function deliveryControls(mail, {
       handled: row.receipt === "local" ? "回复已写入本机邮箱。" :
         row.receipt === "cached" ? "回复已在本机缓存的远端记录中找到。" : "处理记录已保存。",
     }[state] || "查看原信不会标为已读，也不会确认或归档。");
+    if (state === "following") progress.textContent = row.next_check ? "下次核对 " + timeLabel(row.next_check) :
+      "跟进结论会回到这里，等你确认。";
+    if (routing(row)) {
+      progress.textContent = lastEvent?.progress || "Router 正在选择项目。处理结果会汇总到这封信。";
+      showProjects(progress, lastEvent?.projects);
+    } else if (state === "uncertain" && row.routed) {
+      // Don't link to a previous dispatch if this one never started a session.
+      const recent = events.findLast(e => e.instruction || e.projects?.length);
+      showProjects(progress, recent?.projects);
+    }
 
     async function decide(action, data = {}) {
       if (pending) return;
@@ -395,17 +519,22 @@ function deliveryControls(mail, {
         return;
       }
       clearReview();
+      const epoch = reviewEpoch;
       $("review-thread").disabled = true;
       try {
         await reload();
-        if ($("modal-reviews").hidden) return;
+        if (epoch !== reviewEpoch || $("modal-reviews").hidden) return;
         tab = done.state === "snoozed" ? "snoozed" :
-          ["ignored", "handled", "covered"].includes(done.state) ? "history" : "active";
+          ["ignored", "handled", "covered", "follow-stopped"].includes(done.state) ? "history" : "active";
         reviews();
-        $("review-hint").textContent = done.remind_at ? "将于 " + timeLabel(done.remind_at) + " 重新提醒" :
+        $("review-hint").textContent = data.rework && ["following", "assigning"].includes(done.state) ?
+          "已打回原会话。复核结果会回到待确认，不会自动发信。" :
+          action === "route" && done.state === "assigning" ?
+          "已交给 Router。可以关闭窗口，结果会在这里提醒你确认。" :
+          done.remind_at ? "将于 " + timeLabel(done.remind_at) + " 重新提醒" :
           label(done.state) + (done.reply ? " · " + done.reply : "");
       } catch {
-        error("review", "操作已登记，请刷新核对结果，勿重复提交。");
+        if (epoch === reviewEpoch) error("review", "操作已登记，请刷新核对结果，勿重复提交。");
       }
     }
 
@@ -437,25 +566,171 @@ function deliveryControls(mail, {
     function explain(title, decision) {
       const input = element("textarea");
       input.maxLength = 300;
-      if (returned && decision === "handled") input.value = "已核对本次 Agent 结论，确认处理完成。";
+      if ((returned || followed) && decision === "handled") input.value = followed ?
+        "已核对跟进结论，确认处理完成。" : "已核对本次 Agent 结论，确认处理完成。";
       form("请记下原因或核对依据。仅本机可见，不会发送。", input, title, note =>
         decide(decision ? "confirm" : "ignore", {note, ...(decision ? {decision} : {})}));
     }
+    function rework() {
+      const input = element("textarea");
+      input.maxLength = 300;
+      input.rows = 3;
+      input.required = true;
+      input.placeholder = "请写明还要核对什么，最多 300 字。";
+      const subject = result.follow?.question_subject || result.follow?.plan.subject || result.follow?.question;
+      const subjectHint = subject ? (result.follow.linked === false ? "不同对话 · " : "跟进问题 · ") + subject + "。" : "";
+      form(subjectHint + "请写给原负责会话的复核要求。不会自动发信。", input, "确认打回原会话", value => {
+        const note = value.trim();
+        if (note && note.length <= input.maxLength) decide("confirm", {decision:"open", note, rework:true});
+      });
+      editor.scrollIntoView({block:"nearest"});
+    }
     actions.hidden = false;
+    if (confirmed) {
+      progress.textContent = "已确认完成，结论已保留。";
+      return;
+    }
     if (["reviewed","ignored","snoozed","covered"].includes(state) || (state === "handled" && !row.reply)) {
       add("reopen", "恢复到待处理", () => decide("reopen"), true);
-    } else if (returned) {
+    } else if (returned || followed) {
       add("confirm", "确认完成", () => explain("确认完成", "handled"), true);
-      add("return", "继续处理", () => explain("返回待处理", "open"));
     } else if (["uncertain","awaiting","assigned"].includes(state)) {
       add("confirm", "已核实处理完成", () => explain("确认完成", "handled"), state !== "assigned");
       add("return", "核实后重新处理", () => explain("确认尚未处理，返回待处理", "open"));
     }
-    if (["open","failed","later","due","assigned"].includes(state)) {
-      if (row.informational && state !== "assigned") {
-        add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), true);
+    if (result.follow && !followed) {
+      if (state === "following") {
+        add("check-follow", "刷新进度", async () => {
+          const epoch = reviewEpoch;
+          await reload();
+          if (epoch !== reviewEpoch || $("modal-reviews").hidden) return;
+          const current = scopes().find(s => s.id === scope.id && s.owner === scope.owner);
+          const updated = current && [...current.reviews, ...(current.history || [])]
+            .find(r => r.id === row.id && r.identity === row.identity);
+          if (updated) await preview(current, updated); else reviews();
+        });
+        add("stop-follow", "停止跟进", () => {
+          if (window.confirm("停止后续跟进？已发出或正在投递的邮件无法撤回。"))
+            decide("stop-follow", {confirm:true});
+        });
       }
-      add("reply", returned ? "核对后发送" : "回复", () => {
+      return;
+    }
+    const followup = state === "handled" && row.reply;
+    const actionable = ["open","failed","later","due"].includes(state);
+    const priorRouter = Array.isArray(feedback?.projects);
+    const routeBack = (returned || followed) && priorRouter;
+    const router = (routeBack || followup || actionable) && isSession(result.router?.session) && result.router;
+    function offerFollow() {
+      add("follow", "交回原会话持续跟进", () => {
+        const criteria = element("textarea");
+        criteria.rows = 3;
+        criteria.maxLength = 1200;
+        criteria.value = "核对原问题和对方直接回信，确认问题得到实质答复，有明确依据才完成。";
+        const select = element("select"), mode = element("select");
+        select.id = "review-owner";
+        select.setAttribute("aria-label", "与此人联络的原问题及负责会话");
+        const same = result.owners.find(q => q.linked);
+        if (!same) select.add(new Option("没有同一对话的问题，请选择其他对话", ""));
+        for (const q of result.owners) {
+          const option = element("option", "", (q.linked ? "同一对话 · " : "不同对话 · ") + q.subject);
+          option.value = q.anchor;
+          select.append(option);
+        }
+        select.value = same?.anchor || "";
+        mode.id = "review-follow-mode";
+        mode.setAttribute("aria-label", "已批准的操作");
+        mode.add(new Option("跟进已发问题，不再发信", "track"));
+        mode.add(new Option("由该会话接手，并向原发件人发一封新问题", "send"));
+        const who = element("div", "delivery-hint");
+        const cold = choice("checkbox", "", "", "联测须核实空闲时自动唤醒、无手动介入、无重复", false);
+        cold.firstChild.id = "review-cold";
+        const subject = element("input"), body = element("textarea");
+        subject.placeholder = "新题标题，不能与旧题重复";
+        subject.maxLength = 240;
+        subject.id = "review-question-subject";
+        body.placeholder = "只会发送这里的正文，要求对方回信";
+        body.rows = 4;
+        body.maxLength = 8000;
+        body.id = "review-question-body";
+        const address = element("strong", "", row.identity + " → " + row.from);
+        const selected = () => result.owners.find(q => q.anchor === select.value);
+        form("批准后原负责会话将持续核验，关闭窗口也会跟进。请确认完成条件。", criteria, "OK，交给原会话", value => {
+          const q = selected();
+          if (!q) return;
+          const {session, grant, anchor} = q;
+          const fresh = mode.value === "send";
+          decide("follow", {session, grant, anchor, criteria:value, mode:mode.value,
+            ...(fresh ? {subject:subject.value, body:body.value} : {}), cold:cold.firstChild.checked, confirm:true});
+        });
+        const submit = $("review-submit");
+        const update = () => {
+          const q = selected(), fresh = mode.value === "send";
+          who.textContent = q ? [q.linked ? "同一对话" : "不同对话", q.subject, q.project,
+            timeLabel(Date.parse(q.created)/1000), q.anchor, q.session].join(" · ") :
+            "没有同一对话的原问题，请先核对要跟进的另一封信。";
+          subject.hidden = body.hidden = !fresh;
+          submit.textContent = fresh ? "批准发一封新题并持续跟进" : "OK，交给原会话持续跟进";
+          submit.disabled = !q || !criteria.value.trim() || (fresh && (!body.value.trim() || !subject.value.trim()));
+        };
+        for (const el of [select, mode, subject, body, criteria]) el.oninput = el.onchange = update;
+        editor.firstChild.before(address, select, who, mode, subject, body);
+        criteria.after(cold);
+        update();
+        editor.scrollIntoView({block:"nearest"});
+      }, !router && !returned);
+    }
+    if (router) {
+      const action = routeBack ? "打回 Router 继续处理" : followup ? "另交 Router 跟进" : "交给 Router";
+      add("route", action, () => {
+        const input = element("textarea");
+        input.rows = 4;
+        input.maxLength = 2000;
+        input.required = true;
+        input.placeholder = routeBack ? "例如，补查上次提到的兼容性风险，并汇总验证结果。" :
+          "例如，按项目分别核对这两个 PR，符合条件就准备合并并汇总风险。";
+        if (state === "failed" && row.routed) input.value = events.findLast(e => e.instruction)?.instruction || "";
+        const allow = choice("checkbox", "", "", "允许在选定项目内修改文件", false);
+        allow.firstChild.id = "review-route-work";
+        form("给 Router 的处理要求", input, routeBack ? "确认打回 Router" : "确认交给 Router", value => {
+          const instruction = value.trim();
+          if (!instruction || instruction.length > input.maxLength) return;
+          decide("route", {instruction, session:router.session, work:allow.firstChild.checked, confirm:true});
+        });
+        const hint = element("div", "delivery-hint", (router.label || "Router") +
+          (routeBack ? " 会结合上次结论，" : " 会") + "选择本机已配置的项目，按需新建会话，结果汇总到原信。");
+        hint.id = "review-route-hint";
+        hint.title = router.session;
+        const limits = element("div", "delivery-hint", "默认只读。只执行你写的要求，不会自动回信、推送或合并到远端。");
+        limits.id = "review-route-limits";
+        allow.firstChild.setAttribute("aria-describedby", limits.id);
+        const count = element("small", "review-route-count");
+        const update = () => { count.textContent = input.value.length + " / " + input.maxLength; };
+        input.addEventListener("input", update);
+        update();
+        editor.firstChild.append(count);
+        input.before(hint);
+        const description = [hint.id];
+        if (typeof router.context === "string" && router.context.trim()) {
+          const context = element("pre", "review-summary", router.context);
+          context.id = "review-route-context";
+          context.tabIndex = 0;
+          input.before(element("strong", "", "内部参考 · 请核对"), context);
+          description.push(context.id);
+        }
+        input.setAttribute("aria-describedby", [...description, limits.id].join(" "));
+        input.after(allow, limits);
+        editor.scrollIntoView({block:"nearest"});
+      }, !routeBack);
+    }
+    if (followed || (returned && !priorRouter && result.can_rework)) add("rework", "打回原会话继续处理", rework);
+    if (returned) add("return", "仅返回待处理", () => explain("返回待处理", "open"));
+    if (result.owners?.length && !followed) offerFollow();
+    if (actionable || state === "assigned") {
+      if (row.informational && state !== "assigned") {
+        add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), !router);
+      }
+      if (!row.reply) add("reply", router || row.routed ? "直接回复 " + row.from : returned ? "核对后发送" : "回复", () => {
         const input = element("textarea");
         input.maxLength = 32000;
         input.rows = 5;
@@ -489,7 +764,7 @@ function deliveryControls(mail, {
           submit.before(edit);
         }
         form("仅回复原发件人 · " + route, input, "核对回复", checkReply);
-      }, !returned && !row.informational);
+      }, !router && !row.routed && !returned && !row.informational);
       if (result.answers?.length) add("cover", "同一对话已答复", () => {
         const select = element("select");
         const body = element("pre", "review-answer");
@@ -505,7 +780,7 @@ function deliveryControls(mail, {
         });
       });
     }
-    if (["open","failed","later","due"].includes(state)) {
+    if (actionable && !row.reply) {
       add("assign", "转交会话", () => {
         const select = element("select");
         select.add(new Option("请选择已登记的会话", ""));
@@ -514,7 +789,9 @@ function deliveryControls(mail, {
           token => decide("assign", {target:token, session:result.targets.find(t=>t.token===token).session, confirm:true}));
       });
       $("review-assign").disabled = !result.targets?.length;
-      if (!result.targets?.length) progress.textContent += " 当前没有符合权限的已登记会话。";
+      if (!router && !result.targets?.length) progress.textContent += " 当前没有符合权限的已登记会话。";
+    }
+    if (actionable) {
       if (!row.informational) add("ignore", "无需回复", () => explain("确认无需回复"));
       add("later", "稍后处理", () => {
         const select = element("select");
@@ -561,12 +838,12 @@ function deliveryControls(mail, {
     const items = rows.map(({scope,row}) => {
       const card = element("section", "review-item delivery-row");
       card.dataset.id = row.id;
-      card.append(reviewInfo(row), button(ready(row) ? "查看结果" : "查看原信", "review-open", () => preview(scope,row)));
+      card.append(reviewInfo(row), button(ready(row) || row.confirmed ? "查看结果" : routing(row) || row.state === "following" ? "查看进度" : "查看原信", "review-open", () => preview(scope,row)));
       return card;
     });
     $("review-list").replaceChildren(...items);
     if (!items.length) $("review-list").append(element("p", "team-empty", "此处暂无记录"));
-    if (rows.some(({row}) => ["assigning","sending","pending","assigned","awaiting"].includes(row.state))) {
+    if (rows.some(({row}) => ["assigning","sending","pending","assigned","awaiting","following"].includes(row.state))) {
       const fast = rows.some(({row}) => ["assigning","sending"].includes(row.state));
       watching = setTimeout(async () => {
         if ($("modal-reviews").hidden || !$("review-detail").hidden) return;
@@ -583,11 +860,16 @@ function deliveryControls(mail, {
   // Glass Island opens the owner's review list. Do not dismiss an existing
   // modal, switch identity or replace a draft when the host is clicked.
   window.addEventListener("am-open-reviews", async () => {
-    const busy = () => pending || mail.sending.size || document.querySelector(".modal-overlay:not([hidden]), #room[open]");
-    if (busy()) return;
+    const busy = () => pending || mail.sending.size || document.querySelector(".modal-overlay:not(#modal-reviews):not([hidden]), #room[open]");
+    const listing = () => !$("modal-reviews").hidden && $("review-detail").hidden && !currentOnly && tab === "active";
+    const reopen = listing();
+    if (busy() || (!reopen && !$("modal-reviews").hidden)) return;
     try { await reload(); }
     catch { showToast("无法刷新待审，请稍后重试。", "warn"); return; }
-    if (!busy() && !$("review-alert").hidden) $("review-alert").click();
+    if (busy()) return;
+    if (reopen) {
+      if (listing()) reviews();
+    } else if ($("modal-reviews").hidden && !$("review-alert").hidden) $("review-alert").click();
   });
   $("btn-reviews").onclick = () => open("modal-reviews", reviews, false);
   $("review-alert").onclick = () => {
@@ -598,7 +880,13 @@ function deliveryControls(mail, {
   $("team-reviews").onclick = () => open("modal-reviews", reviews, true);
   $("review-back").onclick = reviews;
   $("review-refresh").onclick = async () => {
-    try { await reload(); reviews(); } catch { error("review","刷新失败，请重试。"); }
+    const epoch = reviewEpoch;
+    try {
+      await reload();
+      if (epoch === reviewEpoch && !$("modal-reviews").hidden && $("review-detail").hidden && !pending) reviews();
+    } catch {
+      if (epoch === reviewEpoch) error("review","刷新失败，请重试。");
+    }
   };
   return { refresh, close };
 }

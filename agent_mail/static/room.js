@@ -86,7 +86,7 @@
       if (seq!==listSeq || !res.ok || !Array.isArray(data.rooms)) return;
       list.replaceChildren(element("small","本机订阅"));
       for (const r of data.rooms) {
-        const label=r.alias+" #"+r.issue+(r.target?" · "+r.target:"")+(r.mode==="wake"?" · 唤醒":" · 静默");
+        const label=r.alias+" #"+r.issue+(r.target?" · "+r.target:"")+(r.mode==="wake"?" · CLI 草稿":" · 静默");
         list.append(button(label,()=>load(r.url,r.target)));
       }
       list.hidden=!data.rooms.length;
@@ -113,8 +113,8 @@
       receiver = data.target || receiver;
       if (op!=="signals") subscriptions();
       const enabled = data.mode!=="off", bar=element("div","");
-      const mode = data.mode==="wake" ? "定向唤醒 · "+data.session :
-                   enabled ? "静默订阅" : "未订阅";
+      const mode = data.mode==="wake" ? "CLI 草稿 · "+data.session :
+                   data.paused ? "静默订阅 · CLI 未启用" : enabled ? "静默订阅" : "未订阅";
       const toggle = button(enabled?"退订":"静默订阅", () => {
         toggle.disabled = true;
         subscription(endpoint,enabled?"unsubscribe":"subscribe");

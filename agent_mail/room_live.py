@@ -21,7 +21,7 @@ from .room_git import (
     verify,
 )
 from .store import ValidationError
-from .team_delivery import _database, _scope
+from .team_delivery import _database, _scope, client_enabled
 
 
 @contextmanager
@@ -72,7 +72,7 @@ def receiver(db, box, target, session, peer):
     mb.require(
         (cfg["adapter"], target.split("@")[0])
         in (("codex-live", "codex"), ("agy-live", "agy"))
-        and cfg.get("live_enabled", True) is True
+        and client_enabled(cfg)
         and (peer in peers or "*" in peers)
         and not any(cfg.get(k) for k in ("thread", "repo", "message", "new")),
         "请核对 Live 接收身份和发送人授权",
@@ -80,10 +80,32 @@ def receiver(db, box, target, session, peer):
     return cfg
 
 
-def subscription(box, url, action="signals", session="", peer="", target=None):
+# "/" cannot occur in a receiver ID or Claude model name. Old readers also
+# fail closed on this qualified binding. Bare v1.6 sessions remain silent.
+CLI_PREFIX = "cli/"
+
+
+def _binding(db, box, sub):
+    if not sub:
+        return {"mode": "off", "session": "", "client": None}
+    stored = sub["session"]
+    if stored.startswith(CLI_PREFIX):
+        session = stored[len(CLI_PREFIX):]
+        try:
+            receiver(db, box, sub["target"], session, sub["peer"])
+            return {"mode": "wake", "session": session, "client": "cli"}
+        except ValidationError:
+            pass
+    return {"mode": "silent", "session": "", "client": None, "paused": bool(stored)}
+
+
+def subscription(box, url, action="signals", session="", peer="", target=None, *, client=None):
     target = target_for(box, target)
     n, _ = coordinates(box, url)
     key = (box["store_id"], n, target)
+    mb.require((not session and client is None) or
+               (action == "subscribe" and session and client == "cli"),
+               "讨论室自动草稿须明确指定 --client cli --wake SESSION。静默接收请省略两项")
     if action == "subscribe" and peer:
         sender_key(box, peer, target)
     with dbopen() as db:
@@ -91,6 +113,7 @@ def subscription(box, url, action="signals", session="", peer="", target=None):
         if action == "subscribe":
             if session:
                 receiver(db, box, target, session, peer)
+                session = CLI_PREFIX + session
 
             db.execute(
                 """INSERT INTO room_sub VALUES(?,?,?,?,?,?)
@@ -113,8 +136,7 @@ def subscription(box, url, action="signals", session="", peer="", target=None):
         )
         return {
             "target": target,
-            "mode": ("wake" if sub["session"] else "silent") if sub else "off",
-            "session": sub["session"] if sub else "",
+            **_binding(db, box, sub),
             "peer": sub["peer"] if sub else "",
             "signals": [
                 dict(row, url=url + "#issuecomment-" + str(row["comment"]))
@@ -163,7 +185,7 @@ def consume(box, event, cid):
             ).fetchone()
         ):
             return "inactive"
-        session = sub["session"]
+        session = _binding(db, box, sub)["session"]
         state = "silent"
         if session and sub["peer"] == r["sender"]:
             try:
@@ -352,6 +374,7 @@ def dispatch(args):
             args.action in ("subscribe", "unsubscribe", "signals"),
             "Use --as for subscriptions",
         )
+    mb.require(not args.room_client or args.wake, "Use --client cli with --wake SESSION")
     if args.wake or args.allow:
         mb.require(
             args.action == "subscribe" and args.allow,
@@ -390,7 +413,7 @@ def dispatch(args):
         return Feed(box, agent_route(request["sender"], args.ping)).publish(request)
     mb.require(args.action, "Choose --subscribe, --unsubscribe or --signals")
     return subscription(
-        box, args.url, args.action, args.wake, args.allow, args.room_target
+        box, args.url, args.action, args.wake, args.allow, args.room_target, client=args.room_client
     )
 
 
@@ -421,7 +444,7 @@ def subscriptions():
                         + b["repository"]
                         + "/issues/"
                         + str(row["issue"]),
-                        "mode": "wake" if row["session"] else "silent",
+                        **_binding(db, b, row),
                     }
                 )
     return items

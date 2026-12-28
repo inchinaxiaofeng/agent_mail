@@ -1255,7 +1255,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if segments in (["api", "room"], ["api","room","subscription"], ["api","room","hub"]) and method == "POST":
+            if segments in (["api", "room"], ["api","room","subscription"], ["api","room","hub"], ["api","room","discovery"], ["api","room","invite"]) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
@@ -1267,19 +1267,48 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 if not isinstance(body, dict):
                     raise _HTTPError(400, "Invalid room request")
+                if segments[-1] in ("discovery","invite"):
+                    from . import discovery, invitations
+                    if (self.web_server.store.home != (Path.home()/".agent_mail").resolve()
+                            or self.web_server.default_agent != "human"):
+                        raise _HTTPError(403, "仅限本机个人邮箱")
+                    self._send_json(200, invitations.web_local(self.web_server.store, body)
+                                    if segments[-1]=="invite" else discovery.web_local(body))
+                    return
                 if segments[-1] == "hub":
-                    from .hub import browse, repository
-                    from .mailboxes import entries, team
-                    if (not set(body) <= {"repo", "kind", "number", "page", "cursor", "focus"}
+                    from .hub import PermissionDenied, browse, repository
+                    from .hub_access import web_client
+                    if body.get("kind") == "compare":
+                        from .comparison import compare
+                        if set(body) != {"kind","repo","issue","base","workflow","budget","candidates"}:
+                            raise _HTTPError(400, "请核对方案字段")
+                        self._send_json(200,compare(body["repo"],body["issue"],body["base"],
+                                                    body["workflow"],body["budget"],body["candidates"]))
+                        return
+                    if (not set(body) <= {"repo", "kind", "number", "page", "cursor", "focus","source"}
                             or not isinstance(body.get("repo"), str)):
                         raise _HTTPError(400, "只允许按仓库浏览")
                     repo = repository(body["repo"])
-                    if (any(b["enabled"] and team(b) and b["repository"].lower() == repo.lower()
-                            for b in entries().values())
-                            and not (os.getenv("AMAIL_HUB_TOKEN") and
-                                     os.getenv("AMAIL_HUB_REPO", "").lower() == repo.lower())):
-                        raise _HTTPError(403, "私有团队仓请单独配置协作区只读凭据。")
-                    self._send_json(200, browse(**body))
+                    is_board = body.get("kind") == "board"
+                    if is_board and ("number" not in body or "cursor" in body):
+                        raise _HTTPError(400, "请选择一条讨论")
+                    if not is_board and "source" in body:
+                        raise _HTTPError(400, "只允许在结论视图选择来源")
+                    source = body.get("source", "discussions") if is_board else body.get("kind", "issues")
+                    owner = (self.web_server.store.home == (Path.home()/".agent_mail").resolve()
+                             and self.web_server.default_agent == "human")
+                    try:
+                        api = web_client(repo, source, local_owner=owner)
+                        body["repo"] = api.repo
+                        if is_board:
+                            from . import board
+                            result = board.browse(api.repo, body["number"], body.get("focus", ""),
+                                                  body.get("page", 1), source=source, api=api)
+                        else:
+                            result = browse(**body, api=api)
+                    except PermissionDenied as exc:
+                        raise _HTTPError(403, str(exc)) from None
+                    self._send_json(200, result)
                     return
                 if segments[-1] == "subscription":
                     from .room_live import local
@@ -1310,7 +1339,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(200, self.web_server.owner_badges(_query_bool(qs, "reviews")))
                     return
                 body = self._read_json_body() if method=="POST" else {}
-                if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:
+                if body.get("action") == "hub-settings" and self.web_server.default_agent != "human":
+                    raise _HTTPError(403, "请使用本机个人邮箱")
+                if body.get("action") in (*CONTROL_ACTIONS, "hub-settings") and self.headers.get("Origin") != "http://" + host:
                     raise _HTTPError(403, "Local browser only")
                 self._send_json(200,request(self.web_server,body,method))
             elif method in ("GET", "HEAD"):
@@ -1447,12 +1478,18 @@ def serve(
         timer.daemon = True
         timer.start()
 
+    stop = threading.Event()
+    if (server.store.home == (Path.home() / ".agent_mail").resolve()
+            and host in ("localhost", "127.0.0.1", "::1") and default_agent == "human"):
+        from . import review_followup
+        threading.Thread(target=review_followup.run, args=(stop,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         if not quiet:
             print("\nShutting down agent_mail Web UI.")
     finally:
+        stop.set()
         server.server_close()
     return 0
 

@@ -23,7 +23,8 @@ class Rooms(unittest.TestCase):
 
     def sub(self, wake=True):
         live.subscription(
-            self.box, URL, "subscribe", "live" if wake else "", PEER if wake else ""
+            self.box, URL, "subscribe", "live" if wake else "", PEER if wake else "",
+            client="cli" if wake else None
         )
 
     def event(self, i=1):
@@ -128,13 +129,27 @@ class Rooms(unittest.TestCase):
         self.sub()
         config, = fixture.td.live_receivers(fixture.td.VerifiedInbox(self.store))
         fixture.td.update_live_receiver(self.store, dict(
-            receiver=TARGET, session="live", version=config["version"], enabled=False, peers=config["peers"],
+            client="cli", receiver=TARGET, session="live", version=config["version"], enabled=False, peers=config["peers"],
         ))
         with patch.object(team_live, "_model") as model:
             self.assertEqual(live.consume(self.box, self.event(), 1), "silent")
             with self.assertRaises(ValidationError):
                 self.sub()
             model.assert_not_called()
+
+    def test_legacy_wake_requires_separate_cli_subscription(self):
+        with self.assertRaises(ValidationError):
+            live.subscription(self.box, URL, "subscribe", "live", PEER)
+        self.sub()
+        with live.dbopen() as db:
+            db.execute("UPDATE room_sub SET session='live'")
+        row = live.subscription(self.box, URL)
+        self.assertEqual((row["mode"], row["paused"]), ("silent", True))
+        with patch.object(team_live, "_model") as model:
+            self.assertEqual(live.consume(self.box, self.event(), 1), "silent")
+            model.assert_not_called()
+        self.sub()
+        self.assertEqual(live.subscription(self.box, URL)["client"], "cli")
 
     def test_web_cannot_enable_wake(self):
         for op in ("ping", "wake", "check", "install"):
@@ -148,7 +163,7 @@ class Rooms(unittest.TestCase):
             "unavailable",
         )
         with self.assertRaises(ValidationError):
-            live.subscription(self.box, URL, "subscribe", "live", "human@bob")
+            live.subscription(self.box, URL, "subscribe", "live", "human@bob", client="cli")
 
     def test_no_subscription_no_poll(self):
         pool = Mock()

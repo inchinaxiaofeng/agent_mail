@@ -52,6 +52,27 @@ def record_question(db, scope, mid, tid, sid, peer):
     )
 
 
+def wait_limit(db, scope, parent):
+    # Old registries remain readable without a migration or write on inspection.
+    if not parent or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wait_limits'"
+    ).fetchone():
+        return None
+    return db.execute(
+        "SELECT cancelled,deadline FROM wait_limits WHERE store=? AND agent=? AND mid=?",
+        (*scope, parent),
+    ).fetchone()
+
+
+def stopped(db, scope, parent):
+    row = wait_limit(db, scope, parent)
+    if not row:
+        return ""
+    if row["cancelled"]:
+        return "cancelled"
+    return "expired" if row["deadline"] and row["deadline"] <= time.time() else ""
+
+
 def question_for(db, scope, msg, peer):
     return db.execute(
         "SELECT sid,answer FROM questions WHERE store=? AND agent=? AND mid=? "
@@ -97,6 +118,11 @@ def receipt(msg):
     return not compact or bool(re.fullmatch(
         r"(?:已?收到|收悉|好的?|明白|了解|谢谢|多谢|ack|ok|thanks?|thankyou|gotit)+", compact
     ))
+
+
+def invitation(msg):
+    from .invitations import PREFIX
+    return (msg.get("subject") or "").startswith(PREFIX)
 
 
 def context(msg, sessions):
@@ -386,7 +412,7 @@ class Desktop:
         if any(m.get(k) for k in ("is_archived", "is_acked", "is_replied")):
             return None
         peer = one_peer(m, self.agent)
-        if not peer:
+        if not peer or invitation(m):
             return None
         # An answer to our question can be useful even when it asks for nothing.
         # Check only a verified local send, not a subject, repo hint or historical reply.
@@ -394,6 +420,8 @@ class Desktop:
         if quiet and m.get("reply_to") and m.get("type") in ("note", "status", "review.result"):
             q = question_for(db, self.scope, m, peer)
             if q:
+                if stopped(db, self.scope, m["reply_to"]):
+                    return None
                 sid = q["sid"]
                 binding = self._binding(db, tid)
                 job = self._delivery(db, mid)
@@ -526,6 +554,8 @@ class Desktop:
         if any(msg.get(k) for k in ("is_read", "is_acked", "is_archived", "is_replied")):
             return False
         with closing(self.connect()) as db:
+            if stopped(db, self.scope, msg.get("reply_to")):
+                return False
             b = self._binding(db, msg["thread_id"])
             return bool(b and b["sid"] == sid and b["peer"] == one_peer(msg, self.agent))
 

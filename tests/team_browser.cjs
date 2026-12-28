@@ -24,6 +24,7 @@ function box(alias) {
     identity_peers: Object.fromEntries(identities.map(id => [id, all.filter(a => a !== id)])),
     unread: 2, counts_by_identity: { [human]: { unread: 2 }, [agent]: { unread: 5 }, [receiver]: { unread: 1 } },
     reviews: alias === "de" ? [review] : [],
+    clients: alias === "de" ? [{identity: receiver, adapter: "codex-router", client: "desktop", enabled: true}] : [],
     live_receivers: alias === "de" ? [{
       identity: receiver, session: "live", adapter: "codex-live", model: "test-model",
       enabled: true, expired: false, peers: [contact], available: [human, agent, contact], version: "v1",
@@ -45,9 +46,14 @@ function box(alias) {
 async function exercise(browser, float, narrow = false) {
   const page = await browser.newPage({ viewport: float || narrow ? { width: 390, height: 690 } : { width: 1280, height: 860 } });
   const errors = [], posts = [], boxes = [box("de"), box("ppt")];
+  // Include the original service response on the narrow layout.
+  if (float) boxes[0].listener = { ...boxes[0].listener, desktop: null, routers: { agy: "agy@alice" } };
+  else if (!narrow) boxes[0].listener.routers = { codex: receiver, agy: "agy@alice" };
   const internal = { ...review, store_id: "internal", identity: "codex", from: "agy",
     id: "01CCCCCCCCCCCCCCCCCCCCCCCC", version: "review-2" };
   let internal_reviews = [internal];
+  const invite_alerts = float ? [{ id: "invite-1", alias: "de", sender: contact,
+    identity: human, subject: "协作邀请", created: review.created_at }] : [];
   page.setDefaultTimeout(5000);
   page.on("pageerror", e => errors.push(e.message));
   if (float) {
@@ -64,7 +70,7 @@ async function exercise(browser, float, narrow = false) {
       return route.fulfill({ path: join(staticDir, path.slice(8)) });
     if (path !== "/api/mailboxes")
       return route.fulfill({ json: { counts: { unread: 0 }, default_agent: "human" } });
-    if (req.method() === "GET") return route.fulfill({ json: { boxes, internal_reviews, can_mount: true } });
+    if (req.method() === "GET") return route.fulfill({ json: { boxes, internal_reviews, invite_alerts, can_mount: true } });
     const p = req.postDataJSON();
     posts.push(p);
     const target = boxes.find(b => b.store_id === p.store_id);
@@ -113,6 +119,12 @@ async function exercise(browser, float, narrow = false) {
         repository: "owner/agent_mail_data_Demo", repository_id: "1234", store_id: "demo-store", username: "alice"
       } });
     }
+    if (p.action === "hub-settings") {
+      const denied = p.levels.issues !== "off";
+      if (!denied) target.hub_levels = p.levels;
+      return route.fulfill({ json: { repo: target.repository, login: "alice", credential: "mailbox",
+        saved: !denied, issues: denied ? "forbidden" : "off", discussions: "readable", write: "not_tested" } });
+    }
     if (p.action === "autosync") {
       target.autosync = p.enabled;
       return route.fulfill({ json: { autosync: target.autosync } });
@@ -137,8 +149,24 @@ async function exercise(browser, float, narrow = false) {
       await page.screenshot({ path: join(process.env.AMAIL_UI_SNAP, (float ? "float-" : "web-") + name + ".png") });
   };
   await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "2");
+  if (float) {
+    assert.equal(await $("#am-invites").innerText(), "邀请 1");
+    assert.equal(await $("#am-reviews").innerText(), "待审 2");
+    assert(await $("#am-nav").evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert(await $(".pane-toolbar #filter-unread-btn + #am-archived + #btn-refresh-mail").isVisible());
+    assert.equal(await $("#am-archived").getAttribute("aria-label"), "归档");
+    assert.equal(await $("#am-nav #am-archived").count(), 0);
+  }
   if (narrow) await $("#btn-sidebar-toggle").click();
   await $(float ? "#am-reviews" : "#btn-reviews").click();
+  if (float) {
+    // A result arrives while the total number of reviews stays the same.
+    boxes[0].reviews = [{ ...review, state: "assigned", has_result: true, turn_id: "result-1" }];
+    await $("#review-refresh").click();
+    await page.waitForFunction(() => document.querySelector("#am-reviews").textContent === "待确认 1");
+    assert.equal(await $("#count-reviews").textContent(), "2");
+    boxes[0].reviews = [review];
+  }
   await $('.review-item[data-id="' + internal.id + '"] .review-open').click();
   await page.waitForFunction(() => document.querySelector("#review-ignore") !== null);
   assert.deepEqual(last("review-preview"), {
@@ -161,13 +189,26 @@ async function exercise(browser, float, narrow = false) {
   const liveCard = $('.live-receiver[data-receiver="codex@alice"][data-session="live"]');
   const toggle = liveCard.locator(".live-enabled");
   assert.equal(await $("#count-reviews").textContent(), "1");
+  if (float) {
+    assert.equal(await $("#am-reviews").innerText(), "待审 1");
+    assert.equal(await settingsButton.innerText(), "客户端 · CLI 1");
+  }
   await settingsButton.click();
+  assert.match(await $("#live-title").innerText(), /接收客户端/);
+  const hint = $("#modal-live .modal-body > .delivery-hint");
+  assert.equal(await hint.count(), 1);
+  assert.match(await hint.innerText(), /Desktop.*CLI 自动问答需单独开启.*普通广播和群信/);
+  const desktop = $('#live-list [data-client="desktop"]');
+  assert.match(await desktop.innerText(), /Desktop.*codex@alice/);
+  assert.equal(await desktop.locator("input").count(), 0);
+  assert.match(await liveCard.innerText(), /CLI 自动问答/);
   assert(await toggle.isChecked());
   await toggle.uncheck();
-  await page.waitForFunction(() => document.querySelector("#live-state").textContent === "已关");
+  await page.waitForFunction(() => document.querySelector("#live-state").textContent === "CLI 已关");
+  if (float) assert.equal(await settingsButton.textContent(), "客户端 · CLI 关");
   assert.deepEqual(last("live-settings"), {
     action: "live-settings", store_id: "de-store", identity: human, receiver,
-    session: "live", version: "v1", enabled: false, peers: [contact],
+    client: "cli", session: "live", version: "v1", enabled: false, peers: [contact],
   });
   await liveCard.locator(".live-edit").click();
   assert(await $('.live-scope[value="selected"]').isChecked());
@@ -199,6 +240,14 @@ async function exercise(browser, float, narrow = false) {
   await preview();
   await close();
   if (narrow) {
+    await $("#team-people").click();
+    await $("#team-hub").click();
+    await $("#hub-level-discussions").selectOption("off");
+    await $("#hub-level-issues").selectOption("read");
+    await $("#team-submit").click();
+    await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("未保存"));
+    assert(await $("#team-editor").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await snap("narrow-permissions");
     assert.deepEqual(errors, []);
     await page.close();
     console.log("PASS narrow Web live controls and reviews");
@@ -210,7 +259,35 @@ async function exercise(browser, float, narrow = false) {
   await page.waitForFunction(() => !document.querySelector("#team-browser").inert);
   assert.deepEqual(last("autosync"), { action: "autosync", store_id: "de-store", identity: human, enabled: true });
   assert(await $("#team-sync").isChecked());
-  assert.match(await $("#team-sync-status").innerText(), /后台收信中.*上次同步.*已绑定 codex@alice/);
+  const status = await $("#team-sync-status").innerText();
+  assert.match(status, /后台收信中.*上次同步.*已绑定/);
+  assert(status.endsWith(float ? "已绑定 agy@alice" : narrow ? "已绑定 codex@alice" : "已绑定 codex@alice、agy@alice"));
+  assert.equal(last("hub-settings"), undefined);
+  await $("#team-hub").click();
+  if (process.env.AMAIL_UI_SNAP) await page.waitForFunction(() => !document.querySelector("#toast-container .toast"), null, {timeout:10000});
+  await snap("permission-options");
+  assert.equal(await $("#hub-level-discussions").inputValue(), "");
+  assert.equal(await $("#team-editor").evaluate(el => el.checkValidity()), false);
+  await $("#hub-level-discussions").selectOption("write");
+  await $("#hub-level-issues").selectOption("read");
+  assert.equal(last("hub-settings"), undefined);
+  await $("#team-submit").click();
+  await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("未保存"));
+  assert.deepEqual(last("hub-settings"), {action:"hub-settings", identity:human, store_id:"de-store",
+    repository:"owner/de", previous:null, levels:{discussions:"write",issues:"read"}});
+  assert.equal(await $("#hub-setup a").last().getAttribute("href"),
+    "https://github.com/settings/personal-access-tokens/new?target_name=owner&name=AgentMail-de&discussions=write&issues=read");
+  assert.equal(await $("#team-editor input").count(), 0);
+  assert(await $("#team-editor").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await snap("permissions");
+  await $("#hub-level-issues").selectOption("off");
+  await $("#team-submit").click();
+  await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("已保存到本机"));
+  assert.match(await $("#hub-check-result").innerText(), /写权限未测试/);
+  await $("#team-cancel").click();
+  await $("#team-hub").click();
+  assert.equal(await $("#hub-level-discussions").inputValue(), "write");
+  await $("#team-cancel").click();
   await $("#team-query").fill("review");
   assert.equal(await $(".team-row").count(), 1);
   assert.equal(await $("#team-rows b").count(), 0);
@@ -230,6 +307,10 @@ async function exercise(browser, float, narrow = false) {
   await nav("archived");
   const isolated = $(".mb-isolated");
   await isolated.waitFor();
+  if (float) {
+    assert.equal(await $("#am-archived").getAttribute("aria-pressed"), "true");
+    assert(await $("#am-archived svg path").first().isVisible());
+  }
   assert.match(await isolated.innerText(), /身份未验证/);
   assert.equal(await $(".mb-isolated img").count(), 0);
   await isolated.click();
@@ -246,6 +327,7 @@ async function exercise(browser, float, narrow = false) {
   assert(!posts.some(p => ["mark", "thread", "send"].includes(p.action)));
   await nav("all");
   await isolated.waitFor({ state: "detached" });
+  if (float) assert.equal(await $("#am-archived").getAttribute("aria-pressed"), "false");
   await compose();
   assert.equal(await $("#compose-body").inputValue(), "");
   assert.equal(await recipient.inputValue(), "");
@@ -271,6 +353,7 @@ async function exercise(browser, float, narrow = false) {
   await $("#team-people").click();
   assert(await $("#team-new").isHidden());
   assert(await $("#team-sync").isHidden());
+  assert(await $("#team-hub").isHidden());
   await close();
   await compose();
   assert.equal(await $("#compose-body").inputValue(), "");
@@ -364,8 +447,19 @@ async function exercise(browser, float, narrow = false) {
   assert.equal(await $('input[name="alias"]').inputValue(), "demo");
   await $('input[name="observe"]').check();
   assert.equal(await $("#team-submit").innerText(), "只读接入");
+  await $("#team-setup-hub").check();
   await snap("mount");
   await $("#team-submit").click();
+  await $("#hub-level-discussions").waitFor();
+  assert.equal(await $('#hub-level-discussions option[value="write"]').count(), 0);
+  assert.equal(last("hub-settings").store_id, "de-store");
+  await $("#hub-level-discussions").selectOption("read");
+  await $("#hub-level-issues").selectOption("off");
+  await $("#team-submit").click();
+  await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("已保存到本机"));
+  assert.equal(last("hub-settings").store_id, "demo-store");
+  assert.equal(posts.filter(p => p.action === "mount").length, 1);
+  await close();
   await $("#modal-team").waitFor({ state: "hidden" });
   assert.deepEqual(last("mount"), { ...mount, action: "mount" });
   assert.equal(await picker.inputValue(), "demo-store");

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import urllib.request
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,7 +25,6 @@ ISSUE = dict(number=7, html_url=URL+"/issues/7", user=dict(login="alice"), title
 DISC = dict(number=3, url=URL+"/discussions/3", title="后台任务定位", body="\n后台任务报 PATH_NOT_FOUND，手动启动时正常。\n每次重启都能复现。",
             author=dict(login="bob"), answer=dict(id="accepted"), category=dict(name="工程"))
 NOTE = dict(url=DISC["url"]+"#discussioncomment-22", body="先比较后台和终端的 PATH，确认工具目录是否一致。", author=dict(login="sam"))
-BRANCH = dict(name="explore/retry", commit=dict(sha=SHA))
 PAGE = dict(hasNextPage=True, endCursor="N2")
 ROOT = "repos/"+REPO
 
@@ -45,20 +44,34 @@ def remote(path, token, payload=None, *, writing=False):
         return ISSUE
     if path == ROOT+"/issues/7/comments":
         return dict(id=6, html_url=ISSUE["html_url"]+"#issuecomment-6")
-    if path.startswith(ROOT+"/branches/"):
-        return BRANCH
-    if path.startswith(ROOT+"/branches?"):
-        return [BRANCH]
-    if path == ROOT+"/git/ref/heads/main":
-        return dict(ref="refs/heads/main", object=dict(type="commit", sha=SHA))
-    if path == ROOT+"/git/refs":
-        return dict(ref=payload["ref"],object=dict(sha=payload["sha"]))
+    if path.startswith(ROOT+"/actions/runs/"):
+        run=int(path.rsplit("/",1)[1])
+        return dict(id=run,repository=dict(full_name=REPO),workflow_id=9,event="pull_request",
+                    head_sha="b"*40,status="completed",conclusion="success",pull_requests=[
+                    dict(number=run-100,base=dict(sha=SHA),head=dict(sha="b"*40))])
     if path == "graphql":
         query = payload["query"]
+        if "closingIssuesReferences" in query:
+            data=dict(nameWithOwner=REPO,issue=dict(ISSUE,id="I"))
+            for n in (8,9):
+                data["p"+str(n)]=dict(number=n,headRefOid="b"*40,baseRefOid=SHA,
+                    state="OPEN",isDraft=False,closingIssuesReferences=dict(nodes=[dict(id="I")]))
+            return dict(data=dict(repository=data))
         if query.startswith("mutation"):
             if "CreateDiscussionInput" in query:
                 return dict(data=dict(createDiscussion=dict(discussion=DISC)))
             return dict(data=dict(addDiscussionComment=dict(comment=NOTE)))
+        if "field:CREATED_AT" in query:
+            return dict(data=dict(repository=dict(id="R",nameWithOwner=REPO,
+                discussions=dict(nodes=[],pageInfo=dict(hasNextPage=False)))))
+        if "isMinimized" in query:
+            def entry(rev,base,text):
+                return dict(NOTE,url=DISC["url"]+"#discussioncomment-"+str(rev),
+                            author=dict(login="sam",id="U-sam"),isMinimized=False,lastEditedAt=None,
+                            body=f"[amail-board:v1 runtime-path put {base}]\n{text}")
+            rows=[entry(22,0,"过期结论"),entry(23,22,"已验证后台进程需要显式设置工具路径。")]
+            group=dict(nodes=rows,totalCount=len(rows),pageInfo=dict(hasNextPage=False,endCursor=None))
+            return dict(data=dict(repository=dict(nameWithOwner=REPO,discussion=dict(DISC,id="D",locked=False,comments=group))))
         child = dict(NOTE, author=dict(login="lee"), body="补了环境变量后，重试通过。", url=DISC["url"]+"#discussioncomment-23")
         group = dict(nodes=[dict(NOTE, replies=dict(totalCount=1, nodes=[child]))], pageInfo=PAGE)
         obj = dict(nameWithOwner=REPO, id="R", discussionCategories=dict(nodes=[dict(slug="ideas", id="cat")]),
@@ -96,11 +109,18 @@ class Hub(unittest.TestCase):
         self.net.side_effect = lambda *a, **k: [ISSUE]*4
         self.assertEqual(len(self.run_cli("issues", "--focus", "后台")["items"]), 2)
 
-    def test_branch_changed_hint_exact_only(self):
-        args = ("branches", "--focus", BRANCH["name"], "--baseline")
-        self.assertIn("hint", self.run_cli(*args, "b"*40)["items"][0])
-        self.assertNotIn("hint", self.run_cli(*args, SHA)["items"][0])
-        self.run_cli("branches", "--focus", "other", "--baseline", SHA, ok=False)
+    def test_retired_branch_operations_never_contact_github(self):
+        for args in (["branches"], ["branches", "--focus", "main", "--baseline", SHA],
+                     ["branches", "--action", "create", "--name", "explore/x", "--base", "main",
+                      "--publish-as", "bob"], ["issues", "--baseline", SHA]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                cli.main(["hub", REPO, *args])
+            self.assertEqual(err.exception.code, 2)
+        with self.assertRaises(ValidationError):
+            hub.browse(REPO, "branches")
+        with self.assertRaises(ValidationError):
+            hub._publish(hub.GitHub(REPO), dict(kind="branches", action="create", number=0), "bob")
+        self.net.assert_not_called()
 
     def test_discussion_preview_and_nested_replies(self):
         result = self.run_cli("discussions", "--blocked", "PATH_NOT_FOUND")
@@ -124,14 +144,13 @@ class Hub(unittest.TestCase):
         self.assertEqual(result["matched"], 2)
         self.assertFalse(any("hint" in item for item in result["items"]))
 
-    def test_create_comment_claim_and_branch_preview_then_single_write(self):
+    def test_create_comment_claim_preview_then_single_write(self):
         operations = [
             ["issues","--action","create","--title","A","--body-file","-","--accept","B"],
             ["issues","7","--action","claim"],
             ["issues","7","--action","comment","--body-file","-"],
             ["discussions","--action","create","--category","ideas","--title","A","--body-file","-"],
             ["discussions","3","--action","comment","--body-file","-"],
-            ["branches","--action","create","--name","explore/x","--base","main"],
         ]
         for op in operations:
             with self.subTest(op=op):
@@ -145,8 +164,6 @@ class Hub(unittest.TestCase):
                 self.assertEqual(token, "write_only")
                 if path.endswith("/assignees"):
                     self.assertEqual(data, {"assignees":["bob"]})
-                if path.endswith("/git/refs"):
-                    self.assertEqual(data, dict(ref="refs/heads/explore/x", sha=SHA))
                 if path.endswith("/issues"):
                     self.assertEqual(hub.acceptance(data["body"]), "B")
 
@@ -161,9 +178,7 @@ class Hub(unittest.TestCase):
         self.assertFalse(result["published"])
         self.assertFalse(any(c.kwargs.get("writing") for c in self.net.call_args_list))
 
-    def test_wrong_auth_missing_fields_and_protected_paths(self):
-        for name in ["../repo", "explore/..", "explore/a.lock", "/main", "publish/v1", "explore/x y"]:
-            self.run_cli("branches","--action","create","--name",name,"--base","main",ok=False)
+    def test_wrong_auth_and_missing_fields(self):
         self.run_cli("issues","--action","create","--body-file","-","--title","A",ok=False)
         self.run_cli("issues","--action","claim",ok=False)
         self.net.assert_not_called()
@@ -196,7 +211,11 @@ class HubWeb(unittest.TestCase):
         from agent_mail.web import create_server
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
-        server = create_server(home=home.name,port=0,quiet=True,default_agent="human")
+        env = patch.dict(os.environ, HOME=home.name, USERPROFILE=home.name)
+        env.start()
+        self.addCleanup(env.stop)
+        server = create_server(home=str(Path(home.name)/".agent_mail"),port=0,quiet=True,default_agent="human")
+        self.store = server.store
         self.base = f"http://127.0.0.1:{server.server_port}"
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -204,7 +223,8 @@ class HubWeb(unittest.TestCase):
 
     def test_no_browser_writes(self):
         with patch.object(hub,"request") as client:
-            for origin,params in [(self.base,{"action":"claim"}),("https://invalid.example",{})]:
+            for origin,params in [(self.base, {"action":"claim"}), (self.base, {"kind":"branches"}),
+                                  ("https://invalid.example", {})]:
                 req = urllib.request.Request(self.base+"/api/room/hub",
                     data=json.dumps(dict(repo=REPO,**params)).encode(),
                     headers={"Content-Type":"application/json","X-Amail":"room","Origin":origin})
@@ -216,6 +236,10 @@ class HubWeb(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("AMAIL_BROWSER_TEST"), "opt-in browser test")
     def test_browser(self):
+        from tests.test_invites import run_invite
+        with patch("agent_mail.store.utc_now_iso", return_value="2020-01-01T00:00:00Z"), patch.dict(os.environ, AGENT_MAIL_AGENT=""):
+            run_invite(self.store.home, "codex", "open", "--to", "agy", "--subject",
+                       "待看样例 <b>one</b>", "--scope", "gpu", confirm=True)
         with patch.dict(os.environ,ENV), patch.object(hub,"request",side_effect=remote) as client:
             subprocess.run(["node",str(Path(__file__).with_name("hub_browser.cjs")),self.base],
                 env=dict(os.environ,HOME=os.environ["AMAIL_BROWSER_TEST"]),check=True,timeout=50)

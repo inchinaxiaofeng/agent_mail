@@ -108,11 +108,16 @@ ACTIONS = (
     "review-reopen",
     "review-reply",
     "review-assign",
+    "review-route",
+    "review-follow",
+    "review-stop-follow",
     "review-confirm",
     "review-cover",
 )
-HISTORY = {"reviewed", "ignored", "handled", "closed", "covered", "snoozed"}
-BLOCKED = {"sending", "pending", "assigning", "uncertain", "awaiting"}
+# "followed" is a worker verdict, including in pre-1.9.7 journals. Only
+# the owner can accept it. Reclassify on read, without replaying a task.
+HISTORY = {"follow-stopped", "reviewed", "ignored", "handled", "closed", "covered", "snoozed"}
+BLOCKED = {"following", "sending", "pending", "assigning", "uncertain", "awaiting"}
 
 
 def _hash(value):
@@ -121,11 +126,16 @@ def _hash(value):
 
 def _events(path):
     mb.require(not path.is_symlink(), "Unsafe review state")
-    return json.loads(path.read_text())["events"] if path.exists() else []
+    return json.loads(path.read_text(encoding="utf-8"))["events"] if path.exists() else []
 
 
 def _record(store, path, state, **detail):
     events = _events(path)
+    # Coalesce identical periodic checks, preserving all phase changes.
+    if state == "following" and events and events[-1]["state"] == state:
+        previous = events[-1]
+        if previous.get("note") == detail.get("note") and previous["task"]["phase"] == detail["task"]["phase"]:
+            events.pop()
     events.append(dict(state=state, at=time.time(), **detail))
     # The journal can contain unsent drafts. Create it owner-only, including
     # subsequent writes to the same journal after the review has been closed.
@@ -297,9 +307,18 @@ def _entries(store):
             if not box and local_receipts is None:
                 local_receipts = _internal_receipts(store, set(direct.values()))
             receipt = "verified" if box else local_receipts.get(reply, "pending")
-            state = (
-                "handled" if receipt in ("local", "verified", "cached") else "pending"
-            )
+            # A sent reply and a private assignment are separate receipts.
+            # An existing "OK" must not swallow an in-flight follow-up.
+            if receipt in ("local", "verified", "cached"):
+                if last.get("during_route"):
+                    # Sending from an active task appends a mail receipt only.
+                    # Restore the last task state, retaining its matched turn.
+                    last = next(e for e in reversed(events) if e.get("routed"))
+                elif last.get("during_handoff"):
+                    last = next(e for e in reversed(events) if e["state"] == "assigned")
+                state = last["state"] if last.get("routed") else "handled"
+            elif not last.get("routed"):
+                state = "pending"
         elif key in queued:
             state, reply, receipt = "pending", queued[key], "pending"
         elif state == "covered":
@@ -316,7 +335,13 @@ def _entries(store):
             state, reply = "uncertain", last["reply"]
         elif mid in acked or mid in archived or replies.is_replied(msg, identity):
             state = "closed"
-        elif state in ("sending", "assigning") and time.time() - last["at"] > 420:
+        # The inbox cursor and a mail receipt do not settle an approved task.
+        if (last.get("task") or last.get("routed") or last.get("confirmed")
+                or last.get("state") in ("assigning", "assigned", "awaiting")
+                or (last.get("target") and last["state"] in ("open", "failed", "uncertain"))):
+            state = last["state"]
+        timeout = 1800 if last.get("routed") else 420
+        if state in ("sending", "assigning") and time.time() - last["at"] > timeout:
             state = "uncertain"
         remind_at = last.get("remind_at") if state == "snoozed" else None
         if remind_at and remind_at <= time.time():
@@ -335,7 +360,9 @@ def _entries(store):
             "state": state,
             "target": last.get("target"),
             "turn_id": last.get("turn_id"),
-            "has_result": state == "assigned" and bool(_last_feedback(events)),
+            "routed": bool(last.get("routed")),
+            "has_result": state == "followed" or (state == "assigned" and bool(_last_feedback(events))),
+            "confirmed": bool(last.get("confirmed")),
             "remind_at": remind_at,
             "needs_reply": message_requires_reply(msg, identity),
             "informational": row["state"] == "quiet"
@@ -346,6 +373,11 @@ def _entries(store):
                 "at", marker.stat().st_mtime if old else row["updated"]
             ),
         }
+        follow = events[-2] if item["confirmed"] and len(events) > 1 else last
+        if follow.get("task"):
+            item["follow_note"] = follow["note"]
+            item["question"] = follow["task"]["question"]
+            item["next_check"] = follow["task"]["due"]
         item["from"] = msg.from_agent
         yield item, msg, path, events, row
 
@@ -399,7 +431,7 @@ def _lookup(store, body):
 def _note(body):
     note = body.get("note")
     mb.require(
-        isinstance(note, str) and 0 < len(note.strip()) <= 300,
+        isinstance(note, str) and 0 < len(note.strip()) <= 300 and "\x00" not in note,
         "请填写原因，最多 300 字。",
     )
     return note.strip()
@@ -435,7 +467,10 @@ def _reply(store, item, msg, path, body):
                     note="远端已有直接回复，请同步原邮箱并核对，勿重复发送。",
                 )
                 return {"state": "uncertain", "reply": existing}
-        _record(store, path, "sending")
+        pending_task = {"during_route": item["routed"]}
+        if item["has_result"] and not item["routed"]:
+            pending_task["during_handoff"] = True
+        _record(store, path, "sending", **pending_task)
         try:
             args = {
                 "from_agent": identity,
@@ -453,7 +488,8 @@ def _reply(store, item, msg, path, body):
         except Exception as exc:  # noqa: BLE001 - persist uncertainty across adapters
             # Resolve an interrupted write from the signed outbox before any retry.
             state = "failed" if isinstance(exc, mb.ValidationError) else "uncertain"
-            _record(store, path, state, note="回复未确认，请核对原线程和待发记录。")
+            _record(store, path, state, **pending_task,
+                    note="回复未确认，请核对原线程和待发记录。")
             return {"state": state}
     try:
         if store.mailbox:
@@ -463,27 +499,45 @@ def _reply(store, item, msg, path, body):
     except Exception:  # noqa: BLE001 - preserve the original ID even if receipt lookup fails
         receipt = "pending"
     state = "handled" if receipt in ("local", "verified", "cached") else "pending"
-    _record(store, path, state, reply=sent["id"], receipt=receipt)
+    _record(store, path, state, reply=sent["id"], receipt=receipt, **pending_task)
+    if state == "handled" and (item["routed"] or item["has_result"]):
+        state = item["state"]
     return {"state": state, "reply": sent["id"], "receipt": receipt}
+
+
+def _original_target(store, msg, row, events):
+    from .review_sessions import targets
+
+    last = events[-1]
+    if last.get("during_handoff"):
+        last = next(e for e in reversed(events) if e["state"] == "assigned")
+    if last.get("state") != "assigned" or last.get("routed") or not last.get("feedback"):
+        return None
+    return next((t for t in targets(store, msg, row) if t["agent"] == "codex"
+                 and t["session"] == last.get("target") and t["token"] == last.get("grant")), None)
 
 
 def review_action(store, body):
     """All decisions are compare-and-set against the exact original, scope and previous decision."""
-    from .review_sessions import targets, transfer
+    from . import review_router, review_followup as follow
+    from .review_sessions import targets
 
     action = body.get("action")
     mb.require(action in ACTIONS, "Unknown review action")
     item, msg, path, events, row = _lookup(store, body)
     if action == "review-preview":
         options = []
-        if item["state"] not in HISTORY | BLOCKED | {"assigned"}:
+        router = None
+        if not item["reply"] and item["state"] not in HISTORY | BLOCKED | {"assigned", "followed"}:
             options = targets(store, msg, row)
+        if review_router.available(item):
+            router = review_router.option(store, msg, row, events)
         trail = [
-            {k: v for k, v in event.items() if k not in ("grant", "feedback")}
+            {k: v for k, v in event.items() if k not in ("grant", "feedback", "task")}
             for event in events
         ]
         answers = []
-        if item["needs_reply"] and item["state"] in (
+        if not item["reply"] and item["needs_reply"] and item["state"] in (
             "open",
             "failed",
             "later",
@@ -498,6 +552,13 @@ def review_action(store, body):
             "events": trail,
             "feedback": _last_feedback(events),
             "targets": options,
+            "router": router,
+            "owners": follow.options(store, item, msg, events),
+            "follow": follow.detail(events, store, msg),
+            "can_rework": (
+                item["state"] == follow.DONE
+                or (item["has_result"] and bool(_original_target(store, msg, row, events)))
+            ),
             "state": item["state"],
         }
     lock = path.with_suffix(".lock")
@@ -505,33 +566,63 @@ def review_action(store, body):
     with _file_lock(lock):
         item, msg, path, events, row = _lookup(store, body)
         state = item["state"]
+        if action == "review-follow":
+            return follow.approve(store, item, msg, events, path, body)
+        if action == "review-stop-follow":
+            mb.require(state == follow.ACTIVE and body.get("confirm") is True, "请核对跟进状态")
+            follow._save(store, path, events[-1]["task"], "stop", "已停止后续跟进，原邮件和投递记录保留")
+            # Stopping the watch does not accept a pending handoff.
+            previous = next((e for e in reversed(events) if not (
+                e.get("task") or e.get("during_route") or e.get("during_handoff")
+            )), {})
+            if previous.get("state") == "assigned" and previous.get("feedback"):
+                _record(store, path, "assigned", **{
+                    k: v for k, v in previous.items() if k not in ("state", "at")
+                })
+                return {"state": "assigned"}
+            return {"state": follow.STOP}
         if action == "review-reopen":
             mb.require(
                 state in ("reviewed", "ignored", "snoozed", "covered")
                 or (state == "handled" and not item["reply"]),
                 "当前记录不能恢复。",
             )
-            _record(store, path, "open")
+            _record(store, path, "open", routed=item["routed"])
             return {"state": "open"}
         if action == "review-confirm":
             mb.require(
-                state in ("uncertain", "awaiting", "assigned"), "当前无需人工核对。"
+                state in ("uncertain", "awaiting", "assigned", follow.DONE), "当前无需人工核对。"
             )
             decision = body.get("decision")
             mb.require(decision in ("open", "handled"), "请确认核对结果。")
+            note = _note(body)
+            if "rework" in body:
+                # An old client's "return to pending" must never dispatch a turn.
+                mb.require(body["rework"] is True and decision == "open" and item["has_result"]
+                           and set(body) <= {"action", "id", "receiver", "identity", "store_id",
+                                             "version", "decision", "note", "rework"},
+                           "请明确选择打回对象和补充要求。")
+                if state == follow.DONE:
+                    return follow.reconsider(store, msg, path, item, events[-1], note)
+                target = _original_target(store, msg, row, events)
+                mb.require(target, "原会话或授权已变更，请重新核对。")
+                return _dispatch(store, item, path, target, note)
+            mb.require(state != follow.DONE or decision == "handled", "请确认完成或明确打回复核。")
             _record(
                 store,
                 path,
                 decision,
-                note=_note(body),
+                note=note,
+                confirmed=decision == "handled",
                 target=item.get("target"),
                 turn_id=item.get("turn_id"),
+                routed=item["routed"],
             )
             return {"state": decision}
         if action == "review-cover":
             mb.require(
                 state in ("open", "failed", "later", "due", "assigned")
-                and item["needs_reply"]
+                and item["needs_reply"] and not item["reply"]
                 and body.get("confirm") is True,
                 "请确认这封回复也解决了当前问题。",
             )
@@ -553,11 +644,31 @@ def review_action(store, body):
                 note="已核对同一对话中的回复。",
             )
             return {"state": "covered", "reply": match["id"]}
+        if action == "review-route":
+            mb.require(review_router.available(item), "请先核对已有处理记录。")
+            reg = review_router.validate(store, msg, row, body)
+            reg["context"] = review_router.context(events)
+            number = _record(
+                store, path, "assigning", routed=True, target=reg["session"],
+                grant=reg["grant"], instruction=reg["instruction"], work=reg["work"],
+                progress="Router 正在选择项目。",
+            )
+            worker = Thread(target=review_router.route,
+                            args=(store, item, msg, reg, path, number), daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                _record(store, path, "failed", target=reg["session"], routed=True,
+                        note="无法启动 Router，未通知会话。")
+                return {"state": "failed"}
+            return {"state": "assigning"}
         mb.require(
-            state not in HISTORY | BLOCKED
+            state not in HISTORY | BLOCKED | {follow.DONE}
             and (state != "assigned" or action == "review-reply"),
             "请先核对已有处理记录。",
         )
+        mb.require(not item["reply"] or action not in ("review-assign", "review-reply"),
+                   "此信已有回复，请单独交给 Router 跟进。")
         if action == "review-done":
             # Older clients only acknowledge the review. It remains recoverable.
             ensure_private_file(
@@ -575,7 +686,7 @@ def review_action(store, body):
                 "请选择提醒时间。",
             )
             remind_at = time.time() + minutes * 60
-            _record(store, path, "snoozed", remind_at=remind_at)
+            _record(store, path, "snoozed", remind_at=remind_at, routed=item["routed"])
             return {"state": "snoozed", "remind_at": remind_at}
         if action == "review-reply":
             return _reply(store, item, msg, path, body)
@@ -592,21 +703,30 @@ def review_action(store, body):
             option and body.get("confirm") is True,
             "接收会话已变化或没有权限，请重新选择。",
         )
-        number = _record(
-            store, path, "assigning", target=option["session"], grant=option["token"]
+        return _dispatch(store, item, path, option)
+
+
+def _dispatch(store, item, path, option, rework=""):
+    from .review_sessions import transfer
+
+    if rework:
+        option = dict(option, rework=rework)
+    number = _record(
+        store, path, "assigning", target=option["session"], grant=option["token"],
+        **({"note": "本人打回复核 · " + rework} if rework else {})
+    )
+    worker = Thread(
+        target=transfer, args=(store, item, option, path, number), daemon=True
+    )
+    try:
+        worker.start()
+    except RuntimeError:
+        _record(
+            store,
+            path,
+            "failed",
+            target=option["session"],
+            note="无法启动转交，未通知会话。",
         )
-        worker = Thread(
-            target=transfer, args=(store, item, option, path, number), daemon=True
-        )
-        try:
-            worker.start()
-        except RuntimeError:
-            _record(
-                store,
-                path,
-                "failed",
-                target=option["session"],
-                note="无法启动转交，未通知会话。",
-            )
-            return {"state": "failed"}
-        return {"state": "assigning"}
+        return {"state": "failed"}
+    return {"state": "assigning"}

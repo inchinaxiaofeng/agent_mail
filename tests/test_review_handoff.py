@@ -68,7 +68,11 @@ class TeamHandoff(unittest.TestCase):
         self.assertFalse(preview["targets"])
         self.assertEqual(self.live.drain(), [])
         result = self.live.web(**reply(row))
-        self.assertEqual((result["state"], result["receipt"]), ("handled", "verified"))
+        self.assertEqual((result["state"], result["receipt"]), ("assigned", "verified"))
+        pending, = web_reviews.reviews(self.store)
+        self.assertTrue(pending["has_result"])
+        self.assertTrue(self.live.web(action="review-preview", **fields(pending))["can_rework"])
+        self.live.web(action="review-confirm", decision="handled", note="已核对", **fields(pending))
         with self.assertRaises(ValidationError):
             self.live.web(**reply(row))
         active, history = web_reviews.lists(self.store)

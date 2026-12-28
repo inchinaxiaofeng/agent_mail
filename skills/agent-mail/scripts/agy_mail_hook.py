@@ -237,6 +237,8 @@ def _filter_items_for_conversation(
     agent_id: str,
 ) -> List[Dict[str, Any]]:
     """Hide messages owned by a different specialized AGY session from unrelated conversations."""
+    from agent_mail.desktop import invitation
+    items = [msg for msg in items if not invitation(msg)]
     current_cid = _current_conversation_id(payload)
     try:
         core = _load_desktop_core(store, agent_id)
@@ -427,7 +429,10 @@ def handle_stop(
 
     transcript_tokens = _extract_transcript_tokens(transcript_text)
     matched: List[Dict[str, Any]] = []
+    from agent_mail.desktop import invitation
     for msg in pending:
+        if invitation(msg):
+            continue
         full_id = str(msg.get("id") or "").strip()
         if not full_id:
             continue

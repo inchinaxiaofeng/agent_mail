@@ -22,7 +22,24 @@
       const actor = payload.identity || box?.me;
       const registered = box && (actor === box.me || (box.team && box.identities.includes(actor)));
       const owner = box?.team && actor === box.me && actor.startsWith('human@');
-      const review = ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
+      const route = payload.action === 'review-route' && payload.confirm === true &&
+        typeof payload.instruction === 'string' && payload.instruction.trim() && payload.instruction.length <= 2000 &&
+        typeof payload.session === 'string' && typeof payload.work === 'boolean' &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version','instruction','session','work','confirm'].includes(k));
+      const follow = owner && !box.observe && payload.confirm === true &&
+        (payload.action === 'review-stop-follow' || (payload.action === 'review-follow' &&
+         typeof payload.criteria === 'string' && payload.criteria.trim() &&
+         typeof payload.session === 'string' && typeof payload.anchor === 'string' &&
+         typeof payload.grant === 'string' && typeof payload.cold === 'boolean' &&
+         (payload.mode === 'track' ? !payload.subject && !payload.body :
+          payload.mode === 'send' && typeof payload.subject === 'string' && typeof payload.body === 'string'))) &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version',
+          'confirm','criteria','session','anchor','grant','mode','cold','subject','body'].includes(k));
+      const decision = payload.action === 'review-confirm' && ['handled','open'].includes(payload.decision) &&
+        typeof payload.note === 'string' && payload.note.trim() && payload.note.length <= 300 &&
+        (!('rework' in payload) || (payload.rework === true && payload.decision === 'open')) &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version','decision','note','rework'].includes(k));
+      const review = follow || route || decision || ['review-preview','review-ignore','review-later','review-reopen',
         'review-assign','review-cover','review-reply'].includes(payload.action) && (payload.action !== 'review-reply' ||
           (payload.confirm === true && payload.from_agent === payload.receiver &&
            payload.reply_to === payload.id && !payload.cc));
@@ -30,9 +47,19 @@
         ? review && actor === 'human' && ['codex','agy'].includes(payload.receiver)
         : owner && !box.observe && payload.identity === box.me && box.identities.includes(payload.receiver)
           && (review || payload.action === 'live-settings');
-      const allowed = url.pathname === '/api/room/hub' ?
-        (typeof payload.repo === 'string' && ['issues','discussions','branches'].includes(payload.kind) &&
-          Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus'].includes(k))) :
+      const allowed = url.pathname === '/api/room/invite' ?
+        ((payload.store_id === 'internal' ? actor === 'human' : owner && !box.observe) &&
+          ['list','open','accept','decline','defer','narrow','cancel','finish','leave'].includes(payload.op) &&
+          Object.keys(payload).every(k=>['store_id','identity','op','confirm','mid','head','subject','to','scope','ttl'].includes(k))) :
+        url.pathname === '/api/room/discovery' ?
+        (['issues','discussions'].includes(payload.source) &&
+          ['follow','unfollow','subscribe','unsubscribe','inbox','refresh'].includes(payload.op) &&
+          Object.keys(payload).every(k=>['repo','source','op','number','key','by','rev'].includes(k))) :
+        url.pathname === '/api/room/hub' && payload.kind === 'compare' ?
+        Object.keys(payload).every(k=>['repo','kind','issue','base','workflow','budget','candidates'].includes(k)) :
+        url.pathname === '/api/room/hub' ?
+        (typeof payload.repo === 'string' && ['issues','discussions','board'].includes(payload.kind) &&
+          Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus','source'].includes(k))) :
         url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :
         url.pathname === '/api/room/subscription' ?
@@ -44,6 +71,11 @@
         (controls || (canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
           (registered && (['list','thread','quarantine','mark','sync'].includes(payload.action) ||
             (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
+            (owner && payload.action === 'hub-settings' && payload.identity === box.me &&
+              payload.repository === box.repository && payload.levels &&
+              Object.keys(payload).every(k => ['store_id','identity','action','repository','levels','previous'].includes(k)) &&
+              Object.keys(payload.levels).length === 2 && ['issues','discussions'].every(k =>
+                (box.observe ? ['off','read'] : ['off','read','write']).includes(payload.levels[k]))) ||
             (owner && payload.action === 'autosync') ||
             (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :
         url.pathname === '/api/messages' ? payload.from_agent === 'human' :
@@ -66,7 +98,7 @@
           const rows = data.internal_reviews.concat(boxes.flatMap(box =>
             box.team && !box.observe && box.me?.startsWith("human@") ? box.reviews || [] : []));
           window.webkit.messageHandlers.agentMailFloat.postMessage({
-            reviews:rows.length, confirmations:rows.filter(r => r.state === 'assigned' && r.has_result === true).length
+            reviews:rows.length, confirmations:rows.filter(r => ['assigned','followed'].includes(r.state) && r.has_result === true).length
           });
         }
       }

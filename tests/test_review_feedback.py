@@ -108,7 +108,17 @@ class Feedback(unittest.TestCase):
         self.post(reply(row))
         messages = [m for m in self.store._iter_messages() if m.reply_to == self.mid]
         self.assertEqual([m.body.strip() for m in messages], ["Human reviewed this."])
+        pending, = web_reviews.reviews(self.store)
+        self.assertTrue(pending["has_result"])
+        self.assertEqual(pending["reply"], messages[0].id)
+        self.assertEqual(self.preview(pending)["feedback"]["summary"], "Private note")
+        self.assertFalse(web_reviews.lists(self.store)[1])
+        with self.assertRaises(ValidationError):
+            self.post(reply(pending))
+        self.post(dict(fields(pending), action="review-confirm", decision="handled", note="Verified"))
+        self.assertFalse(web_reviews.reviews(self.store))
         history, = web_reviews.lists(self.store)[1]
+        self.assertTrue(history["confirmed"])
         self.assertFalse(history["has_result"])
         self.assertEqual(self.preview(history)["feedback"]["summary"], "Private note")
 

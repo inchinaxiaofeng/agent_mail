@@ -1620,8 +1620,15 @@ class MailWatcher:
             except AgentMailError:
                 continue
 
+            from .desktop import invitation
+            agy_desktop = agent_cfg.get("adapter") == "agy-desktop"
+            if agy_desktop and not dry_run:
+                from . import quiet
+                quiet.stage(self.store, agent_id, inbox)
             # Process oldest-first for deterministic chronological dispatch
             for summary in reversed(inbox):
+                if invitation(summary):
+                    continue
                 if not self._is_message_eligible(summary, agent_id, state, plan_cache=plan_cache):
                     continue
                 try:
@@ -1979,6 +1986,11 @@ class MailWatcher:
                 state = self._load_state_unlocked()
                 if dry_run:
                     self._apply_stale_recovery_to_state(state, recover_missing_pid=False)
+                if adapter == "agy-desktop":
+                    current = self.store.read_message(msg_id, agent_id=agent_id, mark_read=False)
+                    if any(current.get(k) for k in ("is_replied", "is_acked", "is_archived")):
+                        return {"msg_id": msg_id, "thread_id": thread_id, "plan_id": plan_id,
+                                "agent": agent_id, "status": "skipped_already_dispatched"}
                 # Re-check idempotency inside lock
                 if key in (state.get("dispatched") or {}):
                     return {

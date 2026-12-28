@@ -37,6 +37,7 @@ from agent_mail.desktop import (
     ENV as DESKTOP_ENV,
     ID as DESKTOP_ID,
     one_peer as desktop_one_peer,
+    invitation,
 )
 from agent_mail.models import parse_iso, parse_recipient_address, utc_now_iso
 from agent_mail.store import MailStore, repos_match, resolve_home
@@ -865,7 +866,7 @@ def build_router_prompt(
 
 def is_autopilot_eligible(msg: Dict[str, Any]) -> bool:
     """Return True if an inbox summary warrants automatic agy conversation wakeup."""
-    if msg.get("is_acked") or msg.get("is_archived") or msg.get("is_replied"):
+    if invitation(msg) or msg.get("is_acked") or msg.get("is_archived") or msg.get("is_replied"):
         return False
     return bool(
         msg.get("needs_reply")
@@ -1355,6 +1356,9 @@ def run_gate(
     session_tracked_ids: Set[str] = set()
     routes: Dict[str, str] = {}
 
+    if not dry_run and use_core_routing:
+        from agent_mail import quiet
+        quiet.stage(store, agent_id, inbox)
     for msg in inbox:
         if msg["from"] == agent_id or msg.get("is_acked") or msg.get("is_archived"):
             continue

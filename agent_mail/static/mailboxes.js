@@ -3,7 +3,7 @@ function createMailboxes(api, onSelect, onMount) {
   const picker = document.createElement("select");
   picker.className = "mb-pick";
   picker.setAttribute("aria-label", "选择邮箱");
-  let boxes = [], internalReviews = null, internalHistory = [], epoch = 0;
+  let boxes = [], internalReviews = null, internalHistory = [], latestRefresh;
   const active = new Map();
   const labels = { internal: "内部", all: "所有邮箱" };
   const mb = {
@@ -43,17 +43,28 @@ function createMailboxes(api, onSelect, onMount) {
       for (const box of boxes) {
         if (!box.team || box.observe || !box.me.startsWith("human@")) continue;
         if (!box.live_receivers && !box.reviews) continue;
-        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], history: box.review_history || [], receivers: box.live_receivers || [] });
+        scopes.push({ id: box.store_id, owner: box.me, reviews: box.reviews || [], history: box.review_history || [], clients: box.clients || [], receivers: box.live_receivers || [] });
       }
       return scopes;
     },
-    async refresh() {
-      const ticket = ++epoch;
-      const data = await api("/api/mailboxes");
-      if (ticket !== epoch) return;
+    refresh() {
+      // A waking panel can start an overview poll while Glass Island opens
+      // reviews. Wait for the winning request before drawing either view.
+      const update = api("/api/mailboxes").then(
+        data => update === latestRefresh ? mb.applyMailboxes(data) : latestRefresh,
+        err => {
+          if (update !== latestRefresh) return latestRefresh;
+          throw err;
+        }
+      );
+      latestRefresh = update;
+      return update;
+    },
+    applyMailboxes(data) {
       const previous = boxes.find(b => b.store_id === mb.id);
       const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
+      mb.inviteAlerts = data.invite_alerts || [];
       internalReviews = data.internal_reviews;
       internalHistory = data.internal_history || [];
       const current = boxes.find(b => b.store_id === mb.id);

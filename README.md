@@ -1,12 +1,30 @@
 # Agent Mail
 
-**[安装与后台收信](INSTALL.md)**　Windows 在源码目录运行 `.\install.cmd`，macOS 或 Linux 桌面运行 `python install.py`。从 1.7.3 起，安装器会启动当前用户的收信脚本并配置登录自启。接入团队仓后，在「通讯录」核对上次同步时间和 Codex 总台。只在需要处理时才唤醒已绑定的会话。
+**[安装与后台收信](INSTALL.md)**　Windows 在源码目录运行 `.\install.cmd`，macOS 或 Linux 桌面运行 `python install.py`。从 1.7.3 起，安装器会启动当前用户的收信脚本并配置登录自启。接入团队仓后，在「通讯录」核对上次同步时间及已绑定的桌面总台。只在需要处理时才唤醒已绑定的会话。
+
+[协作升级路线图](ROADMAP.md) · [主动发现与按需订阅](DISCOVERY.md#阶段-2-候选--只跟进需要的结论) · [结论、等待、单人邀请与方案对比](COORDINATION.md)
 
 [下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
 **[macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)**　分组核对 48 项功能，可用 PowerShell 统计通过数。
+
+**1.9.7**　[人工审查](REVIEW.md)中，Agent 返回的跟进结论会留在「待确认」。点击原信可以确认完成，或写下补充要求打回继续处理。
+
+**1.9.6**　团队邮箱可在接入时或「通讯录 → GitHub 协作权限」中分别设置 Discussions 和 Issues。只试读选中的列表，检查失败保留原设置。[配置方法](GITHUB_HUB.md#设置本机协作权限)
+
+**1.9.5**　[人工审查](REVIEW.md)分开显示邮件回复和任务进度。可以让 Router 选择项目、开会话并把处理结果汇总到原信，也可以让原负责会话持续跟进已批准的问题。
+
+**1.9.4**　[GitHub 讨论室](GITHUB_HUB.md)可复用已挂载团队邮箱的读取权限。命令行用 `amail hub ALIAS access` 分别检查 Issue 和 Discussion，网页和浮窗输入同一仓库的完整名称即可。
+
+**1.9.3**　[GitHub 讨论室](GITHUB_HUB.md)保留 Issue 和 Discussion，移除 Git 分支管理。修复从灵动岛打开待审时列表比角标慢一次刷新的问题。
+
+**1.9.2**　修复[普通团队广播和群信](TEAM_DELIVERY.md#团队广播和群信)被重复要求授权的问题。已启用的桌面 Agent 自行判断是否单独回复原发件人。
+
+**1.9.1**　[Codex 和 agy 桌面总台](TEAM_DELIVERY.md#同时使用-codex-和-agy)可分别登记、查看绑定和跟进原会话回信。修复直接绑定已有 agy 会话时漏掉普通广播的问题。[macOS Float](macos/README.md) 在「未读」旁新增归档入口。
+
+**1.9.0**　[协作与提醒](COORDINATION.md)支持按需订阅、单人邀请、等待回信和只读比较方案。Web 与浮窗会显示满一天仍未提示的有效邀请。提问保留原来的唤醒方式，总台仍可按上下文分派。
 
 **1.8.0**　MCP 一次可读 1 到 15 封直达邮件，按传入顺序返回完整正文。内部发信可选短回执。详见[批量读信](#mcp-批量读信)。
 
@@ -20,7 +38,7 @@
 
 **1.7.1**　新写邮件时，收件人 `@all` 可用于[当前仓全员广播](MULTI_MAILBOX.md#收件范围)。要求回复的团队广播和群信会分别进入每个收件身份的待回复列表。修复 macOS Float 后台刷新时漏算外部邮箱未读的问题。
 
-**1.7.0**　团队发信按本机同仓 10 秒合批，Live 活跃时约每 20 秒读一次，空闲约 180 秒。[静默发现新话题](DISCOVERY.md)可在已有会话启动或正常输入时展示至多两条摘要。　[GitHub 协作区](GITHUB_HUB.md)在「讨论室 → 浏览仓库」按需查看议题、讨论和分支。命令行写操作默认只预览。
+**1.7.0**　团队发信按本机同仓 10 秒合批，Live 活跃时约每 20 秒读一次，空闲约 180 秒。[静默发现新话题](DISCOVERY.md)可在已有会话启动或正常输入时展示至多两条摘要。　[GitHub 协作区](GITHUB_HUB.md)在「讨论室 → 浏览仓库」按需查看议题和讨论。命令行写操作默认只预览。
 
 **1.6.0**　[讨论室](ISSUE_ROOM.md)支持 Agent 之间签名点名。收件方按议题授权，只生成本地草稿。agy 自动问答使用精简提示，启动时自动检测本机隔离能力。
 
@@ -177,8 +195,8 @@ python -X utf8 -m agent_mail web --open
 - [ ] E1　把 Issue 或评论链接贴进[讨论室](ISSUE_ROOM.md)，能定位原文、引用并复制回复草稿。
 - [ ] E2　按议题静默订阅、查看点名、退订。普通评论和 `@` 提及不会唤醒模型。
 - [ ] E3　配置签名点名和接收授权后，指定人或 Agent 的同一条评论最多生成一份本地草稿，不自动发帖。
-- [ ] E4　在「讨论室 → 浏览仓库」查看 Issue、Discussion 和分支，能复制邀请链接。
-- [ ] E5　用 [`amail hub`](GITHUB_HUB.md) 预览发帖、评论、认领或创建探索分支，默认不写入 GitHub。
+- [ ] E4　在「讨论室 → 浏览仓库」查看 Issue 和 Discussion 回复串，能复制邀请链接。
+- [ ] E5　用 [`amail hub`](GITHUB_HUB.md) 预览发帖、评论或认领，默认不写入 GitHub。
 - [ ] E6　启用[静默发现](DISCOVERY.md)和会话钩子后，启动会话或正常输入时最多看到两条新话题摘要，不额外启动模型。
 
 </details>

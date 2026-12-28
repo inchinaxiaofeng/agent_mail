@@ -270,7 +270,19 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        // Keep the inbox loaded. Open only an explicit thread link in Codex.
+        // Keep the inbox loaded. Only a user click in the local settings UI may
+        // open the GitHub token page. Restrict prefilled grants to these two features.
+        if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+           action.sourceFrame.request.url == home, let url = action.request.url,
+           url.host == "github.com", url.absoluteString.count <= 320,
+           url.absoluteString.range(of: #"^https://github\.com/settings/personal-access-tokens(/new\?target_name=[A-Za-z0-9-]{1,39}&name=AgentMail-[a-z][a-z0-9_-]{0,39}(&(discussions|issues)=(read|write)){1,2})?$"#,
+                                    options: .regularExpression) != nil {
+            decisionHandler(.cancel)
+            #if !TEST
+            NSWorkspace.shared.open(url)
+            #endif
+            return
+        }
         if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
            action.sourceFrame.request.url == home, let url = action.request.url,
            let id = UUID(uuidString: url.lastPathComponent),
@@ -312,7 +324,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         switch m["action"] as? String {
         case "roomLink":
             guard let text = m["url"] as? String, text.count <= 512,
-                text.range(of: #"^https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+/(issues(/[0-9]+(#issuecomment-[0-9]+)?|/new)?|discussions(/[0-9]+(#discussioncomment-[0-9]+)?|/new)?|branches|tree/[A-Za-z0-9_./-]+|commit/[0-9a-f]{40})$"#,
+                text.range(of: #"^https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+/(issues(/[0-9]+(#issuecomment-[0-9]+)?|/new)?|discussions(/[0-9]+(#discussioncomment-[0-9]+)?|/new)?|pull/[0-9]+|actions/runs/[0-9]+)$"#,
                            options: .regularExpression) != nil,
                 !text.contains("/../"), !text.contains("/./"), let url = URL(string:text), url.host == "github.com" else { return }
             #if !TEST

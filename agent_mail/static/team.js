@@ -180,7 +180,10 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
       }));
     } else if (box.autosync) parts.push("等待首次同步");
-    if (!box.observe) parts.push(state.desktop ? "已绑定 " + state.desktop : "未绑定 Codex 总台");
+    if (!box.observe) {
+      const routers = state.routers ? Object.values(state.routers) : [state.desktop].filter(Boolean);
+      parts.push(routers.length ? "已绑定 " + routers.join("、") : "未绑定桌面总台");
+    }
     return parts.join(" · ");
   }
   function renderScope() {
@@ -193,6 +196,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       health.textContent = syncStatus(ctx);
       health.hidden = !health.textContent;
     }
+    $("team-hub").hidden = mode === "group" || !isOwner() || !!window.amFixture;
     $("team-sync-label").hidden = !isOwner();
     $("team-sync").checked = !!ctx?.autosync;
     $("team-sync-label").querySelector("span").textContent = ctx?.observe
@@ -269,6 +273,12 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     observe.type = "checkbox";
     label.append(observe, "仅观察，不发送成员介绍");
     fields.append(label);
+    const setupLabel = element("label", "team-enabled");
+    const setup = element("input");
+    setup.type = "checkbox";
+    setup.id = "team-setup-hub";
+    setupLabel.append(setup, "接入后配置 GitHub 讨论和议题权限（可选）");
+    fields.append(setupLabel);
     observe.onchange = () => {
       $("team-submit").textContent = observe.checked ? "只读接入" : "接入并介绍";
       hint.textContent = observe.checked ? "接入后自动拉取本仓邮件。本机无法发信或更改通讯录。"
@@ -315,6 +325,117 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         if (ticket === epoch && !pending) lookup.disabled = false;
       }
     }
+  }
+  // The page gets capability results only. Credentials stay in the local client.
+  const hubNames = { discussions: "讨论 Discussions", issues: "议题 Issues" };
+  function hubFields() {
+    mode = "hub-settings";
+    error();
+    fields.replaceChildren();
+    $("team-editor").hidden = false;
+    $("team-browser").hidden = true;
+    $("team-title").textContent = "GitHub 协作权限";
+    $("team-cancel").textContent = "返回";
+    $("team-editor-hint").textContent = "设置仅对本机邮箱别名、网页和浮窗生效。收发邮件不受影响。";
+    fields.append(element("p", "hub-intro", ctx.hub_levels
+      ? "当前选择来自本机设置。检查只读取所选列表，不发帖。"
+      : "当前沿用已有授权。请分别选择两项权限，不需要的功能可选关闭。"));
+    for (const [key, title] of Object.entries(hubNames)) {
+      const row = element("div", "hub-choice");
+      const label = element("label", "", title);
+      const select = element("select", "select-compact");
+      select.name = key;
+      label.htmlFor = select.id = "hub-level-" + key;
+      select.required = true;
+      if (!ctx.hub_levels) {
+        const empty = new Option("请选择", "");
+        empty.disabled = true;
+        select.append(empty);
+      }
+      select.append(new Option("关闭", "off"), new Option("只读", "read"));
+      if (!ctx.observe) select.append(new Option("读取和发布", "write"));
+      const current = ctx.hub_levels?.[key] || "";
+      select.value = ctx.observe && current === "write" ? "read" : current;
+      select.onchange = updatePlan;
+      row.append(label, select);
+      fields.append(row);
+    }
+    const status = element("div", "hub-result");
+    status.id = "hub-check-result";
+    status.setAttribute("role", "status");
+    const setup = element("details", "hub-setup");
+    setup.id = "hub-setup";
+    fields.append(status, setup);
+    function updatePlan() {
+      error();
+      const choices = Object.keys(hubNames).map(k => [k, $("hub-level-" + k).value]);
+      if (choices.some(([, v]) => !v)) {
+        $("team-submit").textContent = "检查并保存";
+        status.textContent = "仅试读所选列表，不会发帖或自动更改 GitHub 权限。";
+        setup.hidden = true;
+        return;
+      }
+      const levels = choices.filter(([, level]) => level !== "off");
+      $("team-submit").textContent = levels.length ? "检查并保存" : "关闭两项权限";
+      status.textContent = !levels.length ? "关闭后，网页、浮窗和邮箱别名都将停止访问这两项。"
+        : levels.some(([, level]) => level === "write")
+          ? "只检查读取权限。发布仍需明确授权，写权限由 GitHub 在提交时核验。"
+          : "只读检查所选列表，不读取邮件，不发表内容。";
+      setup.hidden = !levels.length;
+      setup.open = false;
+      setup.replaceChildren();
+      if (!levels.length) return;
+      const create = new URL("https://github.com/settings/personal-access-tokens/new");
+      create.searchParams.set("target_name", ctx.repository.split("/")[0]);
+      create.searchParams.set("name", "AgentMail-" + ctx.alias);
+      for (const [name, level] of levels) create.searchParams.set(name, level);
+      function link(title, url) {
+        const a = element("a", "", title);
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.href = url;
+        return a;
+      }
+      const steps = element("div");
+      steps.append("已有令牌可在 ", link("GitHub 设置", "https://github.com/settings/personal-access-tokens"),
+        " 调整权限，再回来检查。也可 ", link("按所选权限创建令牌", create.href),
+        "，请只选择 " + ctx.repository + "，如需组织审批请等待批准。");
+      const flags = levels.map(([k,v]) => " --" + k + " " + v).join("");
+      const mac = /Mac/.test(navigator.platform);
+      const command = (mac ? "env -u GITHUB_TOKEN " : "") + "amail mailbox auth " + ctx.alias + (mac ? " --keychain" : "") + flags;
+      setup.append(element("summary", "", "如何在 GitHub 授权？"), steps,
+        element("div", "", mac ? "在本机终端隐藏输入新令牌。验证通过后会替换钥匙串中的旧令牌。"
+          : "新令牌通过本机安全环境提供 GITHUB_TOKEN，运行客户端时也需保留该变量。"),
+        element("code", "", command), element("div", "", "命令验证通过后会保存选择，请重新打开设置查看。请勿在聊天或命令参数中粘贴令牌。"));
+    }
+    updatePlan();
+    $("hub-level-discussions").focus();
+  }
+
+  async function saveHub(levels) {
+    if (!isOwner() || ctx.id !== mail.id) throw Error("请使用本仓主账号操作");
+    const status = $("hub-check-result");
+    status.textContent = "正在核对本机设置和所选权限…";
+    const result = await mail.request(ctx.id, mode, {
+      identity: ctx.me, repository: ctx.repository, previous: ctx.hub_levels || null, levels,
+    });
+    if (result.repo !== ctx.repository || result.login !== ctx.me.split("@")[1])
+      throw Error("仓库或账号已变化，请重新打开");
+    const labels = {readable:"可读", forbidden:"GitHub 拒绝读取", disabled:"仓库未启用", off:"已关闭"};
+    const lines = Object.keys(hubNames).filter(k => levels[k] !== "off")
+      .map(k => hubNames[k] + " · " + labels[result[k]]);
+    if (result.saved) {
+      ctx.hub_levels = levels;
+      fields.querySelector(".hub-intro").textContent = "下方为已保存的权限。更改选择后，再次检查并保存。";
+      lines.push("已保存到本机。" + (Object.values(levels).includes("write") ? "写权限未测试。" : ""));
+      $("hub-setup").open = false;
+      mail.refresh().catch(() => showToast("已保存，请刷新邮箱列表", "info"));
+    } else {
+      lines.push("未保存，原设置保留。");
+      if (result.credential === "hub") lines.push("当前使用专用 Hub 凭据，请核对该凭据。");
+      else if (Object.values(result).includes("forbidden")) $("hub-setup").open = true;
+    }
+    status.textContent = lines.join("\n");
   }
   function edit(item) {
     error();
@@ -374,12 +495,14 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     renderScope();
     mail.picker.disabled = true;
     openModal("modal-team");
-    if (mode === "mount") edit();
+    if (mode === "hub-settings") hubFields();
+    else if (mode === "mount") edit();
     else browse();
   }
   $("team-editor").onsubmit = async event => {
     event.preventDefault();
     if (pending) return;
+    const setup = mode === "mount" && $("team-setup-hub").checked;
     const form = new FormData(event.target);
     const data = Object.fromEntries([...form].map(([name, value]) => [name, value.trim()]));
     if (mode === "mount") {
@@ -395,6 +518,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     error();
     for (const control of event.target.elements) control.disabled = true;
     try {
+      if (mode === "hub-settings") return await saveHub(data);
       if (ctx && (ctx.id !== mail.id || !canEdit())) throw Error("请使用本仓主账号操作");
       const id = ctx?.id || data.store_id;
       const result = await mail.request(id, mode, ctx ? { ...data, identity: ctx.me } : data);
@@ -408,6 +532,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         closeModal("modal-team");
         // The successful join already fetched and verified this repository.
         switchMailbox(id, mail.context(id).me);
+        if (setup && id === mail.id) open("hub-settings");
       } else {
         ctx = mail.context(id);
         query.value = "";
@@ -415,16 +540,25 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         browse();
       }
     } catch (err) {
+      if (mode === "hub-settings") {
+        $("hub-check-result").textContent = "未能确认设置，请核对后再试。";
+        if (/没有 GitHub API 凭据|HTTP 401/.test(err.message)) $("hub-setup").open = true;
+      }
       error(err.message);
     } finally {
       pending = false;
       for (const control of event.target.elements) control.disabled = false;
     }
   };
+  $("team-hub").onclick = () => { if (isOwner()) hubFields(); };
   $("team-people").onclick = () => open("register-agent");
   $("team-groups").onclick = () => open("group");
   $("team-new").onclick = () => edit();
-  $("team-cancel").onclick = () => mode === "mount" ? closeModal("modal-team") : browse();
+  $("team-cancel").onclick = () => {
+    if (mode === "mount") return closeModal("modal-team");
+    if (mode === "hub-settings") mode = "register-agent";
+    browse();
+  };
   query.oninput = renderRows;
   function directorySummary(message) {
     if (!message.refs.includes("amail:directory:v1")) return "";

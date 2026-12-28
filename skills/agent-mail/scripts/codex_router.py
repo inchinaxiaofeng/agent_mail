@@ -106,6 +106,8 @@ class Inbox:
             db.execute("BEGIN IMMEDIATE")
             live = self.heartbeat()
             messages = self.store.list_inbox(agent_id="codex", unread_only=False, limit=0)
+            from agent_mail import quiet
+            quiet.stage(self.store, "codex", messages)
             # An ACK or archive can remove a reservation from the inbox before
             # finish runs. Such rows must not block later replies indefinitely.
             outstanding = {m["id"] for m in messages if not m.get("is_acked") and not m.get("is_replied")}
