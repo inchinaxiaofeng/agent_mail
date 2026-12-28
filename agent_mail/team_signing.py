@@ -1,9 +1,12 @@
 """Ed25519 signatures over workspace-bound envelopes. No key material in Git."""
 
 import base64
+from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -20,9 +23,41 @@ def b64(data):
     return base64.b64encode(data).decode("ascii")
 
 
-def openssl(*args):
+@lru_cache(maxsize=4)
+def _windows_openssl(exe, git, program_files):
+    # Prefer a supported Git for Windows installation. The normal PowerShell
+    # PATH usually contains Git/cmd but neither of Git's OpenSSL directories.
+    roots = [Path(program_files) / "Git"]
+    if git and Path(git).is_absolute():
+        folder = Path(git).parent
+        if folder.name.lower() in ("bin", "cmd"):
+            base = folder.parent
+            roots.append(base.parent if base.name.lower() in ("mingw64", "usr") else base)
+    candidates = [root / name for root in roots
+                  for name in ("mingw64/bin/openssl.exe", "usr/bin/openssl.exe")]
+    if exe:
+        candidates.append(Path(exe))
+    for path in dict.fromkeys(candidates):
+        if not (path.is_absolute() and path.name.lower() == "openssl.exe" and path.is_file()):
+            continue
+        try:
+            version = subprocess.run([str(path), "version"], stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        words = version.stdout.split()
+        if not version.returncode and len(words) >= 2 and words[0] == b"OpenSSL":
+            major = words[1].split(b".", 1)[0]
+            if major.isdigit() and int(major) >= 3:
+                return str(path)
+    check(False, "Install OpenSSL 3+ or Git for Windows")
+
+
+def _openssl_executable():
     exe = shutil.which("openssl")
-    if exe == "/usr/bin/openssl" and os.uname().sysname == "Darwin":
+    if os.name == "nt":
+        return _windows_openssl(exe, shutil.which("git"), os.environ.get("ProgramFiles", r"C:\Program Files"))
+    if exe == "/usr/bin/openssl" and sys.platform == "darwin":
         exe = next(
             (
                 x
@@ -36,44 +71,85 @@ def openssl(*args):
             exe,
         )
     check(exe, "OpenSSL 3+ is required for signed team mail")
+    return exe
+
+
+def openssl(*args):
     # Some native OpenSSL builds cannot open Unicode argv paths. CreateProcessW
     # handles a Unicode working directory, so only pass ASCII names beneath it.
     cwd = None
     if os.name == "nt":
         cwd = next((arg.parent for arg in args if isinstance(arg, Path)), None)
-        args = [arg.relative_to(cwd) if isinstance(arg, Path) else arg for arg in args]
+        args = [arg.relative_to(cwd) if isinstance(arg, Path) and arg.is_relative_to(cwd)
+                else arg for arg in args]
     res = subprocess.run(
-        [exe, *map(str, args)], cwd=cwd, capture_output=True, timeout=10, check=False
+        [_openssl_executable(), *map(str, args)], cwd=cwd, stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=10, check=False
     )
     check(res.returncode == 0, "Team signature failed. Check identity or OpenSSL 3+.")
     return res.stdout
 
 
-def account_key(owner):
+def _key_path(owner):
     from .mailboxes import config
-    from .sync import _sync_lock
 
     check(address("human@" + owner), "Invalid owner")
-    root = config().parent / "signing"
-    key = root / (owner + ".pem")
-    private_directory(root)
-    with _sync_lock(root):
-        if not key.exists():
-            data = openssl("genpkey", "-algorithm", "Ed25519")
-            with os.fdopen(
-                os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
-            ) as f:
-                f.write(data)
-        check(
-            private_file(key),
-            "Unsafe signing key permissions",
-        )
+    key = config().parent / "signing" / (owner + ".pem")
+    if os.name == "nt":
+        check(not os.path.isreserved(key.name) if hasattr(os.path, "isreserved")
+              else not key.is_reserved(), "Invalid Windows signing filename")
+    return key
+
+
+def has_registered_key(owner, public):
+    """Mounting a second device without its key must not create a replacement."""
+    return os.path.lexists(_key_path(owner)) and account_key(owner, create=False)[1] == public
+
+
+@contextmanager
+def _account_key(owner, *, create=True):
+    """Pin the validated file while OpenSSL derives the public key and signs."""
+    from .sync import _sync_lock
+
+    key = _key_path(owner)
+    root = key.parent
+    if create:
+        if os.name == "nt" and sys.version_info >= (3, 13):
+            # Python 3.13+ applies the private ACL for mode 0700 on Windows.
+            # The desktop listener runs with site-packages disabled.
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
+            private_directory(root)
+    else:
+        check(key.is_file(), "Use the device holding the registered account key")
+    with ExitStack() as stack:
+        if os.name == "nt":
+            from . import _winfiles
+
+            stack.enter_context(_winfiles.private_directory(root))
+        stack.enter_context(_sync_lock(root))
+        if os.name == "nt":
+            generate = (lambda: openssl("genpkey", "-algorithm", "Ed25519")) if create else None
+            stack.enter_context(_winfiles.signing_file(key, generate))
+        else:
+            if create and not key.exists():
+                data = openssl("genpkey", "-algorithm", "Ed25519")
+                with os.fdopen(
+                    os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
+                ) as f:
+                    f.write(data)
+            check(private_file(key), "Unsafe signing key permissions")
         pub = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")
         check(
             pub.startswith(SPKI) and len(pub) == len(SPKI) + 32,
             "Wrong signing key type",
         )
-        return key, b64(pub[len(SPKI) :])
+        yield key, b64(pub[len(SPKI) :])
+
+
+def account_key(owner, *, create=True):
+    with _account_key(owner, create=create) as pair:
+        return pair
 
 
 def payload(sid, m, refs):
@@ -111,13 +187,13 @@ def sign_bytes(key, raw):
         return openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", data)
 
 
-def sign(sid, m):
-    key, pub = account_key(m.from_agent.split("@")[1])
-    m.refs.append(PUBLIC + pub)
-    m.body = m.body.replace("\r\n", "\n").replace("\r", "\n")
-    sig = sign_bytes(key, payload(sid, m, m.refs))
-    m.refs.append(SIGNATURE + b64(sig))
-    return pub
+def sign(sid, m, *, create_key=True):
+    with _account_key(m.from_agent.split("@")[1], create=create_key) as (key, pub):
+        m.refs.append(PUBLIC + pub)
+        m.body = m.body.replace("\r\n", "\n").replace("\r", "\n")
+        sig = sign_bytes(key, payload(sid, m, m.refs))
+        m.refs.append(SIGNATURE + b64(sig))
+        return pub
 
 
 def verify(sid, m):

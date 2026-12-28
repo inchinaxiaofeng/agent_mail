@@ -3,10 +3,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -25,7 +21,7 @@ from .store import (
     ValidationError,
     _normalize_list_arg,
 )
-from .sync import SyncError, sync_store
+from .sync import SyncError, _exclusive_lock, sync_store
 
 SESSION_ROLES: Tuple[str, ...] = ("worker", "router")
 WAKE_MODES: Tuple[str, ...] = ("wait", "resume")
@@ -406,19 +402,11 @@ class MailRouter:
     @contextmanager
     def _guard(self, create_lock: bool = True) -> Iterator[None]:
         with self._thread_lock:
-            if fcntl is None or (not create_lock and not self.lock_path.exists()):
+            if not create_lock and not self.lock_path.exists():
                 yield
                 return
-            self.router_dir.mkdir(parents=True, exist_ok=True)
-            lock_fh = open(self.lock_path, "a+", encoding="utf-8")
-            try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                lock_fh.close()
+            with _exclusive_lock(self.lock_path, timeout=10.0):
+                yield
 
     def _session_path(self, session_id: str) -> Path:
         return self.sessions_dir / f"{session_id}.json"

@@ -6,13 +6,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_mail import mailboxes as mb
+from agent_mail import live_platform, mailboxes as mb
 from agent_mail.exchange import Exchange
 from agent_mail.exchange import private as check_private
 from agent_mail.store import MailStore, NotFoundError, ValidationError
 
 
 class Mailboxes(unittest.TestCase):
+    def profile(self, name):
+        root = self.root / name
+        live_platform.private_directory(root)
+        return {"HOME": str(root), "USERPROFILE": str(root)}
+
     def setUp(self):
         window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
         window.start()
@@ -21,7 +26,7 @@ class Mailboxes(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.env = patch.dict(
-            os.environ, HOME=str(self.root / "alice"), AGENT_MAIL_HOME=""
+            os.environ, self.profile("alice"), AGENT_MAIL_HOME=""
         )
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -77,7 +82,7 @@ class Mailboxes(unittest.TestCase):
         for sender, target in [("cc@bob", "all@all"), ("agy@alice", "all@all"), ("codex@alice", "cc")]:
             with self.assertRaises(ValidationError):
                 store.send_message(sender, target, "test", "test")
-        with patch.dict(os.environ, HOME=str(self.root / "peer")):
+        with patch.dict(os.environ, self.profile("peer")):
             b = mb.bind("de", "owner/de", 88, "human@bob", ["cc@bob"], box["store_id"], ["cc@bob"])
             self.assertEqual(mb.sync(b, True)["received"], 3)
             peer = mb.open_box(b)
@@ -122,7 +127,7 @@ class Mailboxes(unittest.TestCase):
     def test_roundtrip(self):
         a = self.send()
         self.assertEqual(a["delivery"], "verified", a)
-        with patch.dict(os.environ, HOME=str(self.root / "peer")):
+        with patch.dict(os.environ, self.profile("peer")):
             b = mb.bind(
                 "friend", "owner/box", 42, "chelsea", ["human"], self.box["store_id"]
             )
@@ -299,7 +304,7 @@ class Mailboxes(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 events.verify(box, headers, body, secret)
         key = events.verify(self.box, headers, raw, secret)
-        with patch.dict(os.environ, HOME=str(self.root / "peer")):
+        with patch.dict(os.environ, self.profile("peer")):
             b = mb.bind(
                 "alice", "owner/box", 42, "chelsea", ["human"], self.box["store_id"]
             )
@@ -358,7 +363,7 @@ class Mailboxes(unittest.TestCase):
         )
         self.assertTrue(task["expects_reply"])
         self.assertEqual(task["delivery"], "verified")
-        with patch.dict(os.environ, HOME=str(self.root / "bob")):
+        with patch.dict(os.environ, self.profile("bob")):
             peer = mb.bind(
                 "team", "owner/box", 42, "bob", ["human", "chelsea"], team["store_id"]
             )
@@ -456,7 +461,7 @@ class Mailboxes(unittest.TestCase):
 
         session = "12345678-1111-2222-3333-000000000001"
         box = ev.bind_session("ext", session)
-        with patch.dict(os.environ, HOME=str(self.root / "peer")):
+        with patch.dict(os.environ, self.profile("peer")):
             peer = mb.bind(
                 "test", "owner/box", 42, "chelsea", ["human"], box["store_id"]
             )

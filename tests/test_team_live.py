@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_mail import mailbox_api
+from agent_mail import live_platform, mailbox_api
 from agent_mail import mailboxes as mb
 from agent_mail import team, team_client
 from agent_mail import team_delivery as td
@@ -25,6 +25,13 @@ ME, PEER = "codex@alice", "human@alice"
 
 
 class Live(unittest.TestCase, _LiveWebServerMixin):
+    def profile(self, name):
+        # Path.home() follows USERPROFILE on Windows. Keep each test identity
+        # inside a separate private directory, even under a shared temp root.
+        root = self.root / name
+        live_platform.private_directory(root)
+        return {"HOME": str(root), "USERPROFILE": str(root)}
+
     def setUp(self):
         window = unittest.mock.patch("agent_mail.publish.WINDOW", 0)
         window.start()
@@ -41,7 +48,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             ex.url = str(remote)
 
         for change in [
-            patch.dict(os.environ, HOME=str(self.root / "one"), AGENT_MAIL_HOME="", AMAIL_TOKEN_WORK=""),
+            patch.dict(os.environ, self.profile("one"), AGENT_MAIL_HOME="", AMAIL_TOKEN_WORK=""),
             patch.object(Exchange, "__init__", local),
             patch("agent_mail.exchange.private"),
             patch.object(team_client, "github_user", return_value="alice"),
@@ -436,9 +443,9 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
 
     def test_two_accounts_signed_fetch_and_reply(self):
         sid = self.box["store_id"]
-        other = str(self.root / "two")
+        other = self.profile("two")
         with (
-            patch.dict(os.environ, HOME=other),
+            patch.dict(os.environ, other),
             patch.object(team_client, "github_user", return_value="bob"),
         ):
             team_client.mount(
@@ -447,7 +454,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             sender = mb.open_box(mb.get("outside"))
         mb.sync(self.box, pull_only=True)
         self.register("codex@bob")
-        with patch.dict(os.environ, HOME=other):
+        with patch.dict(os.environ, other):
             q = sender.send_message(
                 "codex@bob", [ME], "What is 2+3?", "2+3?", msg_type="question", expects_reply=True
             )
@@ -456,7 +463,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             self.assertEqual(team_client.refresh("work")["route_states"], {"replied": 1})
             self.assertEqual(team_client.refresh("work")["routes"], 0)
             generate.assert_called_once()
-        with patch.dict(os.environ, HOME=other):
+        with patch.dict(os.environ, other):
             mb.sync(mb.get("outside"), pull_only=True)
             inbox = td.VerifiedInbox(sender, "codex@bob")
             replies = [m for m, _ in inbox.messages.values() if m.reply_to == q["id"]]

@@ -72,6 +72,10 @@ def _windows_private(path):
         acl = desc.GetSecurityDescriptorDacl()
         if acl is None or sid(desc.GetSecurityDescriptorOwner()) not in allowed:
             return False
+        # Windows Python 3.13+ uses OWNER RIGHTS for mkdir(mode=0o700).
+        # It names the verified owner above, not an additional principal.
+        if sid(desc.GetSecurityDescriptorOwner()) == sid(me):
+            allowed.add("S-1-3-4")
         for i in range(acl.GetAceCount()):
             ace = acl.GetAce(i)
             if ace[0][0] == security.ACCESS_DENIED_ACE_TYPE:

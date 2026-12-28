@@ -1,17 +1,24 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import errno
+import math
 import os
 from pathlib import Path
 import shutil
 import signal
 import subprocess
+import time
 from typing import Any, ContextManager, Dict, Iterator, List, Optional, Union
 
-try:
-    import fcntl
-except ImportError:  # Windows uses msvcrt
-    fcntl = None  # type: ignore[assignment]
+if os.name == "nt":
+    import msvcrt
+    fcntl = None
+else:
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
 
 from .ids import default_node
 from .models import utc_now_iso
@@ -185,26 +192,14 @@ def init_git_sync(
 @contextmanager
 def _file_lock(lock_path: Path) -> Iterator[None]:
     if os.name == "nt":
-        import msvcrt
-        import time
-
-        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with lock_path.open("a+b") as stream:
-            deadline = time.monotonic() + 150
-            while True:
-                stream.seek(0)
-                try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except PermissionError:
-                    if time.monotonic() >= deadline:
-                        raise SyncError("Agent Mail lock is busy") from None
-                    time.sleep(0.1)
+        # Preserve the public sync timeout without translating exceptions
+        # raised by the caller while it owns the lock.
+        with ExitStack() as stack:
             try:
-                yield
-            finally:
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                stack.enter_context(_exclusive_lock(lock_path, timeout=150))
+            except TimeoutError:
+                raise SyncError("Agent Mail lock is busy") from None
+            yield
         return
     if fcntl is None:
         raise SyncError("No file locking available")
@@ -215,6 +210,55 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _exclusive_lock(path: Path, *, timeout: float = 120.0) -> Iterator[None]:
+    """Hold a process-exclusive file lock; only contention is retried."""
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Lock timeout must be finite and non-negative")
+    if os.name != "nt" and fcntl is None:
+        raise SyncError("No file locking available")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Do not truncate, replace, or unlink the shared lock file. Windows permits
+    # byte-range locks past EOF, so even an empty file needs no competing write.
+    with open(path, "a+b") as lock_fh:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if os.name == "nt":
+                    winerror = getattr(exc, "winerror", None)
+                    # The CRT normally reports lock contention as EACCES without
+                    # winerror. A distinct Windows error must not be retried.
+                    contended = winerror == 33 or (
+                        winerror is None and exc.errno in (errno.EACCES, errno.EAGAIN)
+                    )
+                else:
+                    contended = exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                if not contended:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {timeout:g}s waiting for lock {path}"
+                    ) from exc
+                time.sleep(min(0.05, remaining))
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock_fh.seek(0)
+                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _sync_lock(home: Path) -> ContextManager[None]:
