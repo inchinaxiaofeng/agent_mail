@@ -54,6 +54,30 @@ class ExistingDesktop(unittest.TestCase):
             self.assertIn("禁止发信", rpc.call_args.args[-1])
             model.assert_not_called()
 
+    def test_direct_legacy_requests_notify_once_without_a_reply_permit(self):
+        self.bind()
+        env = {"ANTIGRAVITY_PROJECT_ID": "registered"}
+        with patch.object(ag, "_workspace", return_value=self.root), \
+                patch.object(ag, "_lookup", return_value=(env, "RUN_STATE_IDLE")), \
+                patch.object(ag, "_bridge", return_value={"response": {}}) as rpc, \
+                patch.object(team_live, "_model_agy") as model:
+            for kind in ("question", "review.request", "blocker", "note"):
+                with self.subTest(kind=kind):
+                    mid = self.store.send_message(
+                        CDX, [AGY], "Topic", "Please check", msg_type=kind,
+                        expects_reply=False, target_session=SESSION,
+                    )["id"]
+                    self.assertEqual(self.drain(), ["quiet" if kind == "note" else "queued"])
+                    self.assertEqual(self.drain(), [])
+                    if kind == "note":
+                        rpc.assert_not_called()
+                    else:
+                        rpc.assert_called_once()
+                        self.assertIn(mid, rpc.call_args.args[-1])
+                        self.assertIn("禁止发信", rpc.call_args.args[-1])
+                    rpc.reset_mock()
+            model.assert_not_called()
+
     def test_no_historical_dispatch_or_foreign_grant(self):
         mid = self.ask("human@alice")
         with self.assertRaises(ValidationError):

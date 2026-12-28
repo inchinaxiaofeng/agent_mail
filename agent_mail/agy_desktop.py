@@ -11,7 +11,7 @@ from uuid import UUID
 
 from . import desktop, mailboxes as mb
 from .live_platform import private_file, runtime_env
-from .store import MailStore
+from .store import MailStore, message_requires_reply
 from .watch import DESKTOP_AGENTAPI
 
 
@@ -167,7 +167,7 @@ def dispatch(box, cfg, event):
     if not once:
         sent = datetime.fromisoformat(item.created_at.replace("Z", "+00:00")).timestamp()
         if (mid in cfg["initial_ids"] or sent < int(cfg["since"] * 1000) / 1000
-                or not item.expects_reply and item.priority != "urgent"):
+                or (not message_requires_reply(item, identity) and item.priority != "urgent")):
             return "quiet"
     mb.require(str(_workspace(sid)) == cfg["desktop_workspace"], "Desktop registration changed")
     target = _lookup(sid)
