@@ -11,7 +11,16 @@
 
 1. 在 dev 中对齐 Python 包与 CLI、Android versionName 及移动界面版本，递增 Android versionCode。Float 保留独立的单调版本。正式移动端默认跟踪 main。
 2. 用干净工作树验证 Python、浏览器、Android 和 Float。用 JDK 21 和 Android SDK 35 在 android 目录执行 `./gradlew testDebugUnitTest assembleRelease`。使用维护者保管的发布密钥，在本机用 apksigner 签名。只允许公钥的证书摘要进入源码仓。私钥和口令在仓库外保管并备份。
-3. 在源码根目录运行以下命令。签名 APK 放在源码仓外，文件名与标签对应。先写好 `releases/$tag.md`，让签名包校验值与发布说明随源代码一起评审。
+3. 在源码根目录验证 wheel 带有内部会话转交脚本。源码目录本身有这个文件，直接从源码运行测试不能发现漏包。
+
+```bash
+wheel_dir=$(mktemp -d)
+python -m pip wheel --no-deps --wheel-dir "$wheel_dir" .
+adapter=skills/agent-mail/scripts/agy_autopilot_gate.py
+unzip -p "$wheel_dir"/agent_mail-*.whl "$adapter" | cmp - "$adapter"
+```
+
+4. 在源码根目录运行以下命令。签名 APK 放在源码仓外，文件名与标签对应。先写好 `releases/$tag.md`，让签名包校验值与发布说明随源代码一起评审。
 
 ```bash
 tag=v1.0.0

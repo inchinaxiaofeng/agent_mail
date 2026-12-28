@@ -21,7 +21,9 @@ amail-watch = "agent_mail.watch:main"
 amail-monitor = "agent_mail.monitor:main"
 
 [tool.setuptools.packages.find]
-include = ["agent_mail*"]
+# Desktop and manual handoff load the same adapter relative to the package root.
+include = ["agent_mail*", "skills"]
 
 [tool.setuptools.package-data]
+skills = ["agent-mail/scripts/agy_autopilot_gate.py"]
 agent_mail = ["static/*", "static/vendor/*", "room-action.yml", "room-action-v2.yml"]
