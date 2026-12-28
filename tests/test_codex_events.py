@@ -143,6 +143,8 @@ class EventTests(unittest.TestCase):
         args = self.server.send.call_args.args
         self.assertEqual(args[0], sid)
         self.assertIn(first["id"], args[2])
+        self.assertIn(f'amail check {first["id"]} --as codex --brief', args[2])
+        self.assertIn("不回信", args[2])
         self.assertNotIn("How much?", args[2])
         self.assertEqual(core.delivery(first["id"])["state"], "delivered")
         self.assertFalse(self.store.read_message(first["id"], agent_id="codex")["is_read"])

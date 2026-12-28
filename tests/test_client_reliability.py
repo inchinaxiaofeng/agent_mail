@@ -14,6 +14,7 @@ from unittest.mock import patch
 from agent_mail import ai_mail, cli, desktop, mailboxes as mb
 from agent_mail import team_client as client, team_delivery as delivery
 from agent_mail.exchange import Exchange
+from agent_mail.frontmatter import dump_frontmatter
 from agent_mail.store import MailStore, ValidationError
 from agent_mail.sync import init_git_sync, sync_store
 from tests import test_team_live as fixtures
@@ -104,6 +105,26 @@ class TeamReliability(unittest.TestCase):
             ai_mail.check(self.store, fixtures.ME, mid)
         with self.assertRaises(ValidationError):
             ai_mail.answer(self.store, self.identity, mid, "Reply")
+
+    def test_team_brief_only_returns_verified_incoming_answer(self):
+        parent = self.ask("Private question", author=self.identity, to=fixtures.PEER)
+        mid = self.ask("Signed answer", to=self.identity, parent=parent, kind="note", expects=False)
+        with patch.object(Exchange, "git", side_effect=AssertionError("Offline check")):
+            brief = ai_mail.check(self.store, self.identity, mid, brief=True)
+        self.assertEqual(brief["body"].strip(), "Signed answer")
+        self.assertEqual(brief["reply_to"], parent)
+        self.assertNotIn("original", brief)
+        self.assertNotIn("subject", brief)
+        self.assertNotIn("Private question", str(brief))
+        with self.assertRaises(ValidationError):
+            ai_mail.check(self.store, fixtures.ME, mid, brief=True)
+        snapshot = delivery.VerifiedInbox(self.store, self.identity)
+        _, path = self.store._resolve_message(mid)
+        path.write_bytes(path.read_bytes() + b"tampered")
+        with patch.object(delivery, "VerifiedInbox", return_value=snapshot), self.assertRaises(ValidationError):
+            ai_mail.check(self.store, self.identity, mid, brief=True)
+        with self.assertRaises(ValidationError):
+            ai_mail.check(self.store, self.identity, mid, brief=True)
 
     def test_check_pending_reply_does_not_report_verified(self):
         mid = self.ask("Question", to=self.identity)
@@ -271,6 +292,99 @@ class DirectWorkflow(unittest.TestCase):
             self.assertEqual((row["state"], row["body"].strip()), ("notice", "Six"))
             with self.assertRaises(ValidationError):
                 ai_mail.answer(self.store, "codex", msg["id"], "Blocked")
+
+    def brief_pair(self, question="How many?", answer="Six"):
+        core = desktop.Desktop(self.store, "codex")
+        core.seed(CONFIG)
+        sent = self.store.send_message("codex", "agy", "Review", question, expects_reply=True)
+        core.bind(sent["id"], ALPHA, "agy", question=sent["id"])
+        reply = self.store.send_message("agy", None, "", answer, reply_to=sent["id"])
+        msg = self.store.read_message(reply["id"], agent_id="codex")
+        self.assertTrue(core.reserve(msg, core.route(msg)))
+        return core, sent["id"], msg["id"]
+
+    def test_cli_brief_reads_pair_only_in_original_session(self):
+        core, parent, mid = self.brief_pair()
+        before = ai_mail.check(self.store, "codex", mid)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["check", mid, "--home", str(self.home),
+                                       "--as", "codex", "--brief"]), 0)
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["id"], row["reply_to"], row["state"]), (mid, parent, "notice"))
+        self.assertEqual((row["original"], row["body"].strip()), ("Review\nHow many?", "Six"))
+        self.assertEqual((row["from"], row["to"]), ("agy", ["codex"]))
+        self.assertNotIn("subject", row)
+        self.assertEqual(ai_mail.check(self.store, "codex", mid), before)
+        self.assertNotIn("body", ai_mail.check(self.store, "codex", parent))
+        self.assertFalse(list(self.store.cursors_dir.glob("*.json")))
+        core.finish(mid, "delivered")
+        self.assertEqual(ai_mail.check(self.store, "codex", mid, brief=True), row)
+        with patch.dict(os.environ, CODEX_THREAD_ID=BRAVO), patch(
+            "agent_mail.review_sessions.can_preview", return_value=True
+        ):
+            self.assertEqual(ai_mail.check(self.store, "codex", mid, brief=True),
+                             {"id": mid, "state": "wrong-session"})
+        core.unbind(parent)
+        self.assertNotIn("original", ai_mail.check(self.store, "codex", mid, brief=True))
+
+    def test_brief_in_active_origin_during_busy_retry(self):
+        core, _, mid = self.brief_pair("    snippet()")
+        core.finish(mid, "busy")
+        self.assertEqual(ai_mail.check(self.store, "codex", mid, brief=True)["original"],
+                         "Review\n    snippet()")
+        self.assertEqual(core.delivery(mid)["state"], "busy")
+        with patch.dict(os.environ, CODEX_THREAD_ID=BRAVO):
+            self.assertNotIn("body", ai_mail.check(self.store, "codex", mid, brief=True))
+
+    def test_brief_omits_an_unavailable_or_mismatched_parent(self):
+        _, parent, mid = self.brief_pair()
+        item, path = self.store._resolve_message(parent)
+
+        def check_missing():
+            row = ai_mail.check(self.store, "codex", mid, brief=True)
+            self.assertTrue(row["original_unavailable"])
+            self.assertNotIn("original", row)
+            self.assertEqual(row["body"].strip(), "Six")
+
+        duplicate = path.with_name(parent + "_duplicate.md")
+        duplicate.write_bytes(path.read_bytes())
+        check_missing()
+        duplicate.unlink()
+        for change in ({"to": ["cc"]}, {"cc": ["cc"]}, {"from": "cc"}, {"id": mid},
+                       {"thread_id": mid}, {"expects_reply": False}):
+            with self.subTest(change=change):
+                path.write_text(dump_frontmatter(dict(item.to_frontmatter(), **change), "Other"))
+                check_missing()
+        path.write_bytes(b"\xff")
+        check_missing()
+        path.unlink()
+        check_missing()
+
+    def test_brief_only_bounds_original_and_omits_it_after_archive(self):
+        _, _, mid = self.brief_pair("问" * 1601, "答" * 1900)
+        row = ai_mail.check(self.store, "codex", mid, brief=True)
+        self.assertEqual(row["original"], "Review\n" + "问" * 1593)
+        self.assertTrue(row["original_truncated"])
+        self.assertEqual(row["body"].strip(), "答" * 1900)
+        self.store.mark_messages("codex", mid, archive=True)
+        archived = ai_mail.check(self.store, "codex", mid, brief=True)
+        self.assertTrue(archived["archived"])
+        self.assertNotIn("original", archived)
+
+    def test_brief_accepts_a_subject_only_question(self):
+        _, _, mid = self.brief_pair("")
+        self.assertEqual(ai_mail.check(self.store, "codex", mid, brief=True)["original"], "Review")
+
+    def test_brief_does_not_follow_another_parent_in_the_same_thread(self):
+        core, parent, mid = self.brief_pair()
+        other = self.store.send_message("codex", "agy", "Another", "Separate",
+                                        thread_id=parent, expects_reply=True)
+        core.bind(parent, ALPHA, "agy", question=other["id"])
+        item, path = self.store._resolve_message(mid)
+        path.write_text(dump_frontmatter(dict(item.to_frontmatter(), reply_to=other["id"]), "Six"))
+        self.assertEqual(ai_mail.check(self.store, "codex", mid, brief=True),
+                         {"id": mid, "state": "wrong-session"})
 
     def test_reject_prefix_cc_wrong_target_and_acknowledged_mail(self):
         mid = self.question()

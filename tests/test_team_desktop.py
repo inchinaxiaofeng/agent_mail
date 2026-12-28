@@ -89,6 +89,8 @@ class TeamDesktop(unittest.TestCase):
         self.assertEqual(self.live.drain(), [])
         self.assertEqual([sid for sid, _ in self.calls], ["origin"])
         self.assertNotIn("NEVER_INLINE", self.calls[0][1])
+        self.assertIn(f"--as {ME} --brief", self.calls[0][1])
+        self.assertIn("不发信", self.calls[0][1])
         self.assertNotIn("ROUTER_INFO", self.calls[0][1])
 
     def test_router_rules_and_delegate(self):
@@ -96,6 +98,7 @@ class TeamDesktop(unittest.TestCase):
         self.assertEqual(self.live.drain(), ["triaged"])
         self.assertEqual(self.calls[0][0], "hub")
         self.assertIn("ROUTER_INFO.md", self.calls[0][1])
+        self.assertNotIn("--brief", self.calls[0][1])
         self.assertNotIn("Do not inject", self.calls[0][1])
         self.assertEqual(web_reviews.reviews(self.live.store)[0]["id"], mid)
         with self.assertRaises(ValidationError):
@@ -106,6 +109,7 @@ class TeamDesktop(unittest.TestCase):
             bridge.delegate(self.live.box, ME, mid, "project")
         self.assertEqual(self.live.drain(), ["completed"])
         self.assertEqual(self.calls[-1][0], "project")
+        self.assertNotIn("--brief", self.calls[-1][1])
         self.assertEqual(self.live.drain(), [])
 
     def test_router_and_cli_are_separate_without_implicit_fallback(self):

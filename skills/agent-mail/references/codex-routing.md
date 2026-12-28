@@ -12,8 +12,10 @@ and only needs its own answers, register once in its actual workspace with
 `amail session register --desktop --as codex --workspace "$PWD" --replies-only`.
 Keep an existing project registration. Use the CLI when the MCP client cannot
 supply per-call `_meta.threadId`. Never set another session's ID or resend to repair a binding.
-An answer notification is read-only. Check the question and direct reply in the original
-thread, summarize the answer here, and leave the mail unread and unacknowledged.
+For a read-only answer notification, run the supplied `check --brief` once.
+The original internal session can see the question alongside the reply. Mention
+any missing or truncated question in the summary. Team mail returns only the verified
+reply. Stop on a session mismatch. Leave the mail unread and unacknowledged.
 Do not answer the answer or forward it.
 
 ## Owner-directed review

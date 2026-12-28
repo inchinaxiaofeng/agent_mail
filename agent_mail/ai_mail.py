@@ -9,8 +9,10 @@ from . import desktop, mailboxes as mb, outgoing
 from .exchange import Exchange, digest
 from .frontmatter import parse_frontmatter
 from .models import Message
-from .store import AgentMailError
+from .store import AgentMailError, message_requires_reply
 from .sync import SyncError, _run_git, _sync_lock
+
+BRIEF_ORIGINAL_LIMIT = 1600
 
 
 def identity(explicit):
@@ -74,7 +76,7 @@ def _remote_reply(store, agent, parent):
     return None
 
 
-def _session_state(store, agent, msg):
+def _session_state(store, agent, msg, *, brief=False):
     """Validate explicit targets and any local delegation against the current caller."""
     sid = desktop.current_session(agent) if agent in desktop.ENV else ""
     targets = desktop.explicit(msg, agent)
@@ -112,6 +114,13 @@ def _session_state(store, agent, msg):
         if targets and targets != {target}:
             return "wrong-session"
         if job["reason"] == "answer":
+            if brief:
+                question = desktop.question_for(db, core.scope, msg, job["peer"])
+                if (not bound or bound["sid"] != sid or job["role"] != "worker"
+                        or job["state"] not in ("reserved", "busy", "delivered")
+                        or not question or question["sid"] != sid or question["answer"] != msg["id"]
+                        or desktop.stopped(db, core.scope, msg["reply_to"])):
+                    return "wrong-session"
             return "notice"
         if (job["role"] != "worker" or caller.get("replies_only")
                 or job["state"] not in ("reserved", "delivered")):
@@ -139,7 +148,7 @@ def _pending(store, agent):
             yield candidate
 
 
-def _external(store, agent, mid):
+def _external(store, agent, mid, *, brief=False):
     from .team_delivery import VerifiedInbox
 
     box = store.mailbox
@@ -163,6 +172,10 @@ def _external(store, agent, mid):
             replies[candidate.id] = "pending"
     result.update(_summary(msg, replies))
     result["state"] = "answered" if replies else "read-only"
+    if brief:
+        mb.require(view.unchanged(mid) and msg["to"] == [agent] and not msg.get("cc")
+                   and not msg.get("target_session"), "Verified direct team reply required")
+        return _brief(result)
     return result
 
 
@@ -186,10 +199,40 @@ def _summary(msg, replies):
     return result
 
 
-def check(store, agent, mid):
+def _brief(result):
+    mb.require(desktop.ID.fullmatch(result.get("reply_to") or ""), "Direct reply required")
+    fields = ("id", "from", "to", "reply_to", "state", "body")
+    item = {key: result[key] for key in fields}
+    item.update((key, True) for key in ("read", "ack", "archived") if result[key])
+    return item
+
+
+def _original(store, agent, msg):
+    mid = msg["reply_to"]
+    try:
+        paths = list(store.messages_dir.glob(mid + "_*.md"))
+        if len(paths) != 1 or paths[0].is_symlink():
+            return None
+        parent = store._load_message_file(paths[0])
+        if (parent.id != mid or parent.from_agent != agent or parent.thread_id != msg["thread_id"]
+                or desktop.one_peer(parent.to_dict(), agent) != msg["from"]
+                or not message_requires_reply(parent, msg["from"])):
+            return None
+        title = parent.subject.strip()
+        body = parent.body.rstrip("\n")
+        if not body.strip():
+            return title
+        if title and not body.startswith(title):
+            return title + "\n" + body
+        return body
+    except (OSError, ValueError, TypeError, AgentMailError):
+        return None
+
+
+def check(store, agent, mid, *, brief=False):
     mb.require(desktop.ID.fullmatch(mid), "Full message ID required")
     if store.mailbox:
-        return _external(store, agent, mid)
+        return _external(store, agent, mid, brief=brief)
     store.require_internal_home()
     require_sender(agent)
     msg = store.read_message(mid, agent_id=agent)
@@ -200,7 +243,9 @@ def check(store, agent, mid):
                 "delivery": _local_delivery(store, mid)}
     mb.require(desktop.one_peer(msg, agent) and desktop.ID.fullmatch(msg["thread_id"]),
                "Direct message to this identity required")
-    state = _session_state(store, agent, msg)
+    state = _session_state(store, agent, msg, brief=brief)
+    if brief and state != "notice":
+        return {"id": mid, "state": "wrong-session"}
     if state == "wrong-session":
         # An owner-directed review gives only this worker a read-only view
         # of this exact message. It never rebinds the thread or opens answer().
@@ -208,7 +253,7 @@ def check(store, agent, mid):
         if not can_preview(store, agent, msg):
             return {"id": mid, "state": state}
         state = "read-only"
-    replies = _replies(store, msg, agent)
+    replies = {} if brief and not msg["is_replied"] else _replies(store, msg, agent)
     result = _summary(msg, replies)
     result["refs"] = msg.get("refs")
     if replies:
@@ -219,6 +264,15 @@ def check(store, agent, mid):
         result["state"] = "notice"
     else:
         result["state"] = state
+    if brief:
+        item = _brief(result)
+        original = None if msg["is_archived"] else _original(store, agent, msg)
+        if not original:
+            return dict(item, original_unavailable=True)
+        item["original"] = original[:BRIEF_ORIGINAL_LIMIT]
+        if len(original) > BRIEF_ORIGINAL_LIMIT:
+            item["original_truncated"] = True
+        return item
     return result
 
 

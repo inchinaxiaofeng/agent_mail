@@ -311,7 +311,10 @@ def _build_parser() -> argparse.ArgumentParser:
         direct = sub.add_parser(name, parents=[common], help=help_text)
         direct.add_argument("msg_id", help="Full original message ID")
         direct.add_argument("--as", dest="agent_id", help="Local identity (or AGENT_MAIL_AGENT)")
-        if name == "answer":
+        if name == "check":
+            direct.add_argument("--brief", action="store_true",
+                                help="Read a direct reply, including its question in the original internal session")
+        else:
             body = direct.add_mutually_exclusive_group(required=True)
             body.add_argument("--body")
             body.add_argument("--body-file", help="Read Markdown from a file or stdin (-)")
@@ -1231,7 +1234,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         agent = ai_mail.identity(args.agent_id)
         if cmd == "check":
-            result = ai_mail.check(store, agent, args.msg_id)
+            result = ai_mail.check(store, agent, args.msg_id, brief=args.brief)
             _emit_json(result)
             return 0
         result = ai_mail.answer(store, agent, args.msg_id, _read_text_arg(args.body, args.body_file))
