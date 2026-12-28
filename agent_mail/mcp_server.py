@@ -483,8 +483,8 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
         {
             "name": "mail_read",
             "description": (
-                "Choose msg_id (ID or prefix) or msg_ids (1–15 unique full IDs). "
-                "Batch direct mail to one identity and target session in one read-only call. "
+                "Single read by msg_id (ID or prefix) does not mark read unless mark_read=true. "
+                "Or use msg_ids for a read-only batch of 1–15 distinct full IDs, direct to one identity and target session. "
                 "Targeted mail requires a matching host threadId. Use msg_id for broadcasts or CC."
             ),
             "inputSchema": {
