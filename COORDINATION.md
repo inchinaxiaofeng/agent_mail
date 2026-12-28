@@ -121,7 +121,7 @@ amail wait QUESTION_ID --as codex --cancel
 
 ## 对比并行方案
 
-先由参与者在同一个 Issue 的「## 验收标准」下约定用例、基线、指定的 Actions 工作流和每个方案的 token 上限。各自建立分支与 PR，并在 GitHub 将 PR 关联为解决这个 Issue 的变更。已有 `hub` 分支预览、PR 和 Actions 继续使用。网页与浮窗从「Issue → 展开 → 对比方案」进入。也可运行下面的只读命令。
+先由参与者在同一个 Issue 的「## 验收标准」下约定用例、基线、指定的 Actions 工作流和每个方案的 token 上限。如果已有与该 Issue 关联的 PR，可以只读核对对应的 Actions 结果。普通讨论无需 PR。网页与浮窗从「Issue → 展开 → 对比方案」进入。也可运行下面的只读命令。
 
 ```sh
 amail compare OWNER/REPO 42 --base "$BASE_SHA" --workflow 12345 --budget 50000 \

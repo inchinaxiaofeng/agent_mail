@@ -8,13 +8,12 @@ import os
 import re
 import urllib.error
 import urllib.request
-from urllib.parse import quote
 
 from .issue_room import _NoRedirect, _text, MAX_BYTES
 from .store import ValidationError
 
 REPO = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}")
-KINDS = ("issues", "discussions", "branches")
+KINDS = ("issues", "discussions")
 SHA = re.compile(r"[0-9a-f]{40}")
 SIZE = 20
 UNCERTAIN = "写入结果未确认，请先在 GitHub 核对，勿重复提交。"
@@ -23,14 +22,6 @@ UNCERTAIN = "写入结果未确认，请先在 GitHub 核对，勿重复提交�
 def require(ok, message="GitHub 数据与请求不匹配"):
     if not ok:
         raise ValidationError(message)
-
-
-def branch_name(name):
-    require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}", name)
-            and name != "HEAD" and ".." not in name and not name.endswith(".")
-            and all(part and not part.startswith(".") and not part.endswith(".lock")
-                    for part in name.split("/")), "请使用有效的分支名（字母、数字、点、下划线、短横线、斜杠）。")
-    return name
 
 
 def repository(repo):
@@ -108,15 +99,6 @@ def acceptance(body):
 
 
 def card(api, kind, row, detail=False):
-    if kind == "branches":
-        name, sha = row["name"], row["commit"]["sha"]
-        require(isinstance(name, str) and SHA.fullmatch(sha) and name not in (".", ".."))
-        # Never follow a repository-provided URL. The commit remains readable if a ref moves.
-        url = api.root + "/commit/" + sha
-        if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}", name) and "/." not in name and ".." not in name:
-            url = api.root + "/tree/" + name
-        return dict(kind=kind, title=_text(name, 160), sha=sha, url=url,
-                    summary=sha[:12] + (" · 已保护" if row.get("protected") else ""))
     issue = kind == "issues"
     number = row["number"]
     require(type(number) is int and number > 0 and "pull_request" not in row)
@@ -175,7 +157,6 @@ def read_page(api, kind, number, page, cursor):
         return out
     args = f"?per_page={SIZE}&page={page}"
     if number:
-        require(kind == "issues", "分支不使用议题号")
         row = api.rest(f"/issues/{number}")
         require(row["number"] == number)
         item = card(api, kind, row, True)
@@ -187,31 +168,23 @@ def read_page(api, kind, number, page, cursor):
             out["comments"].append(dict(depth=0, url=r["html_url"], text=_text(r["body"], 650),
                                         by=_text((r.get("user") or {}).get("login"), 60)))
     else:
-        rows = api.rest("/" + kind + args + ("&state=open&sort=updated" if kind == "issues" else ""))
+        rows = api.rest("/issues" + args + "&state=open&sort=updated")
         out["items"] = [card(api, kind, r) for r in rows if "pull_request" not in r]
     if len(rows) == SIZE:
         out["next"] = page + 1
     return out
 
 
-def browse(repo, kind="issues", number=0, page=1, cursor="", focus="", blocked="", baseline=""):
+def browse(repo, kind="issues", number=0, page=1, cursor="", focus="", blocked=""):
     """Only score the requested page. No focus, symptom or local watch goes to GitHub."""
-    require(all(isinstance(x, str) and len(x) <= 160 for x in (focus, blocked, baseline)),
+    require(all(isinstance(x, str) and len(x) <= 160 for x in (focus, blocked)),
             "仅接受简短的检索词")
-    require(not baseline or (kind == "branches" and SHA.fullmatch(baseline) and focus),
-            "核对基线时请指定分支名和原始 40 位 SHA")
-    require(not blocked or (kind != "branches" and len(blocked.strip()) >= 8),
+    require(not blocked or len(blocked.strip()) >= 8,
             "请提供至少 8 个字符的具体错误特征")
     require(not (number and (focus or blocked)), "详情和筛选请分开使用")
     api = GitHub(repo)
     try:
-        if baseline:
-            require(not cursor and page == 1, "基线检查不使用分页")
-            row = api.rest("/branches/" + quote(branch_name(focus), safe=""))
-            require(row["name"] == focus)
-            result = dict(repo=repo, kind=kind, items=[card(api, kind, row)], next=None)
-        else:
-            result = read_page(api, kind, number, page, cursor)
+        result = read_page(api, kind, number, page, cursor)
     except (TypeError, KeyError, AttributeError, IndexError):
         raise ValidationError("GitHub 数据不完整，打开原帖核对。") from None
     if not (focus or blocked):
@@ -220,13 +193,6 @@ def browse(repo, kind="issues", number=0, page=1, cursor="", focus="", blocked="
     matches = []
     for item in result["items"]:
         text = " ".join(item.get(k, "") for k in ("title", "summary", "acceptance")).casefold()
-        if baseline:
-            if item["title"] != focus:
-                continue
-            if item["sha"] != baseline:
-                item["hint"] = "分支指针已变，请核对原假设"
-            matches.append((1, item))
-            continue
         hit = bool(blocked and blocked.strip().casefold() in text)
         score = sum(term in text for term in terms)
         if hit or score:
@@ -251,14 +217,12 @@ def register(sub):
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--page", type=int, default=1)
     p.add_argument("--cursor", default="")
-    p.add_argument("--focus", default="", help="本页本地筛选，最多两条。基线模式填分支名")
+    p.add_argument("--focus", default="", help="本页本地筛选，最多两条")
     p.add_argument("--blocked", default="", help="精确匹配错误片段，不传给 GitHub")
-    p.add_argument("--baseline", default="", help="分支原始 SHA，与 --focus 合用")
     p.add_argument("--action", choices=("create", "claim", "comment"))
-    for key in ("title", "body-file", "accept", "category", "name", "base", "publish-as"):
+    for key in ("title", "body-file", "accept", "category", "publish-as"):
         p.add_argument("--" + key, default="", help={
             "accept": "Issue 验收标准", "category": "Discussion 分类 slug",
-            "name": "新分支 explore/...", "base": "来源分支",
             "publish-as": "明确授权以此 GitHub 登录名执行一次写入",
             "body-file": "UTF-8 路径，- 代表 stdin",
         }.get(key))
@@ -267,12 +231,11 @@ def register(sub):
 def _plan(args):
     """Validate all local fields before reading stdin or accessing GitHub."""
     action, kind, n = args.action, args.kind, args.number
-    require(not (args.focus or args.blocked or args.baseline or args.cursor or args.page != 1),
+    require(not (args.focus or args.blocked or args.cursor or args.page != 1),
             "预览或写入时请移除筛选、分页参数")
-    fields = {"title", "body_file", "accept", "category", "name", "base"}
+    fields = {"title", "body_file", "accept", "category"}
     rules = {("issues", "create"): {"title", "body_file", "accept"},
              ("discussions", "create"): {"title", "body_file", "category"},
-             ("branches", "create"): {"name", "base"},
              ("issues", "claim"): set(), ("issues", "comment"): {"body_file"},
              ("discussions", "comment"): {"body_file"}}
     required = rules.get((kind, action))
@@ -281,9 +244,6 @@ def _plan(args):
     require({k for k in fields if getattr(args, k)} == required,
             "所需参数：" + " ".join("--" + k.replace("_", "-") for k in sorted(required)))
     plan = dict(repo=repository(args.repo), action=action, kind=kind, number=n, published=False)
-    if kind == "branches":
-        require(branch_name(args.name).startswith("explore/"), "新分支限定为 explore/名称")
-        plan.update(name=args.name, base=branch_name(args.base))
     if args.title:
         require(args.title.strip() and len(args.title) <= 200, "需要简短标题")
         plan["title"] = args.title.strip()
@@ -304,6 +264,7 @@ def _plan(args):
 
 def _publish(api, plan, login):
     """One create, additive self-assignment or comment. Never edit, force, delete or retry."""
+    require(plan["kind"] in KINDS, "无效的协作区类型")
     user = request("user", api.token)
     require(user["login"].casefold() == login.casefold(), "GitHub 登录名不匹配")
     info = api.rest("")
@@ -311,15 +272,6 @@ def _publish(api, plan, login):
             "仓库已迁移或归档")
     kind, action, n = plan["kind"], plan["action"], plan["number"]
     base = api.root + "/" + kind
-    if kind == "branches":
-        source = api.rest("/git/ref/heads/" + quote(plan["base"], safe="/"))
-        require(source["ref"] == "refs/heads/" + plan["base"] and source["object"]["type"] == "commit")
-        sha = source["object"]["sha"]
-        require(SHA.fullmatch(sha))
-        ref = "refs/heads/" + plan["name"]
-        result = api.rest("/git/refs", dict(ref=ref, sha=sha))
-        require(result["ref"] == ref and result["object"]["sha"] == sha, UNCERTAIN)
-        return dict(url=api.root + "/tree/" + plan["name"], sha=sha)
     if kind == "issues":
         if action == "create":
             obj = api.rest("/issues", dict(title=plan["title"], body=plan["body"]))
@@ -369,10 +321,9 @@ def _publish(api, plan, login):
 
 def dispatch(args):
     if not args.action:
-        require(not any((args.title, args.body_file, args.accept, args.category, args.base, args.name,
-                         args.publish_as)), "写操作需要指定 --action")
+        require(not any((args.title, args.body_file, args.accept, args.category, args.publish_as)), "写操作需要指定 --action")
         result = browse(args.repo, args.kind, args.number, args.page, args.cursor,
-                        args.focus, args.blocked, args.baseline)
+                        args.focus, args.blocked)
         if args.focus or args.blocked:
             # Discovery never needs the complete issue description or acceptance checklist.
             result.pop("url", None)

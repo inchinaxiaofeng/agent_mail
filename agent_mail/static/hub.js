@@ -7,8 +7,7 @@
   const bridge = window.webkit?.messageHandlers?.agentMailFloat;
   const hints = {
     issues: "查看问题与验收标准。在 GitHub 自愿认领或补充证据。",
-    discussions: "先看主题，感兴趣再展开。参与和回复留在原帖。",
-    branches: "只在需要独立修改时创建分支。讨论留在原帖。"
+    discussions: "在原帖下另开回复串，分别讨论不同想法。"
   };
   let kind = "issues", request, lastPage = {};
   function node(tag, text) {
@@ -70,8 +69,7 @@
     if (!detail && item.number) row.append(button("展开", () => load({number:item.number})));
     if (kind==="issues" && detail && item.acceptance)
       row.append(button("对比方案",()=>compare(item)));
-    if (kind !== "branches")
-      row.append(button("当前结论", () => board(item)));
+    row.append(button("当前结论", () => board(item)));
     row.append(link(kind === "issues" ? "认领或讨论 ↗" : "GitHub ↗", item.url));
     row.append(button("复制邀请", async e => {
       const label = e.currentTarget;
@@ -249,12 +247,11 @@
       return;
     }
     const url = "https://github.com/" + name + "/" + kind;
-    if (kind !== "branches" && owner()) links.append(button("我的关注",()=>activity(name)));
+    if (owner()) links.append(button("我的关注",()=>activity(name)));
     if (!options.number) lastPage = options;
     else links.append(button("返回列表", () => load(lastPage)));
-    links.append(link(kind === "branches" ? "在 GitHub 管理分支 ↗" :
-      kind === "issues" ? "在 GitHub 新建议题 ↗" : "在 GitHub 发起讨论 ↗",
-      url + (kind === "branches" ? "" : "/new")));
+    links.append(link(kind === "issues" ? "在 GitHub 新建议题 ↗" : "在 GitHub 发起讨论 ↗",
+      url + "/new"));
     const active = request = new AbortController();
     status.textContent = "正在读取 GitHub…";
     const query = options.number ? "" : focus.value.trim();

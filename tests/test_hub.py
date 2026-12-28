@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import urllib.request
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,7 +25,6 @@ ISSUE = dict(number=7, html_url=URL+"/issues/7", user=dict(login="alice"), title
 DISC = dict(number=3, url=URL+"/discussions/3", title="后台任务定位", body="\n后台任务报 PATH_NOT_FOUND，手动启动时正常。\n每次重启都能复现。",
             author=dict(login="bob"), answer=dict(id="accepted"), category=dict(name="工程"))
 NOTE = dict(url=DISC["url"]+"#discussioncomment-22", body="先比较后台和终端的 PATH，确认工具目录是否一致。", author=dict(login="sam"))
-BRANCH = dict(name="explore/retry", commit=dict(sha=SHA))
 PAGE = dict(hasNextPage=True, endCursor="N2")
 ROOT = "repos/"+REPO
 
@@ -45,14 +44,6 @@ def remote(path, token, payload=None, *, writing=False):
         return ISSUE
     if path == ROOT+"/issues/7/comments":
         return dict(id=6, html_url=ISSUE["html_url"]+"#issuecomment-6")
-    if path.startswith(ROOT+"/branches/"):
-        return BRANCH
-    if path.startswith(ROOT+"/branches?"):
-        return [BRANCH]
-    if path == ROOT+"/git/ref/heads/main":
-        return dict(ref="refs/heads/main", object=dict(type="commit", sha=SHA))
-    if path == ROOT+"/git/refs":
-        return dict(ref=payload["ref"],object=dict(sha=payload["sha"]))
     if path.startswith(ROOT+"/actions/runs/"):
         run=int(path.rsplit("/",1)[1])
         return dict(id=run,repository=dict(full_name=REPO),workflow_id=9,event="pull_request",
@@ -118,11 +109,18 @@ class Hub(unittest.TestCase):
         self.net.side_effect = lambda *a, **k: [ISSUE]*4
         self.assertEqual(len(self.run_cli("issues", "--focus", "后台")["items"]), 2)
 
-    def test_branch_changed_hint_exact_only(self):
-        args = ("branches", "--focus", BRANCH["name"], "--baseline")
-        self.assertIn("hint", self.run_cli(*args, "b"*40)["items"][0])
-        self.assertNotIn("hint", self.run_cli(*args, SHA)["items"][0])
-        self.run_cli("branches", "--focus", "other", "--baseline", SHA, ok=False)
+    def test_retired_branch_operations_never_contact_github(self):
+        for args in (["branches"], ["branches", "--focus", "main", "--baseline", SHA],
+                     ["branches", "--action", "create", "--name", "explore/x", "--base", "main",
+                      "--publish-as", "bob"], ["issues", "--baseline", SHA]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                cli.main(["hub", REPO, *args])
+            self.assertEqual(err.exception.code, 2)
+        with self.assertRaises(ValidationError):
+            hub.browse(REPO, "branches")
+        with self.assertRaises(ValidationError):
+            hub._publish(hub.GitHub(REPO), dict(kind="branches", action="create", number=0), "bob")
+        self.net.assert_not_called()
 
     def test_discussion_preview_and_nested_replies(self):
         result = self.run_cli("discussions", "--blocked", "PATH_NOT_FOUND")
@@ -146,14 +144,13 @@ class Hub(unittest.TestCase):
         self.assertEqual(result["matched"], 2)
         self.assertFalse(any("hint" in item for item in result["items"]))
 
-    def test_create_comment_claim_and_branch_preview_then_single_write(self):
+    def test_create_comment_claim_preview_then_single_write(self):
         operations = [
             ["issues","--action","create","--title","A","--body-file","-","--accept","B"],
             ["issues","7","--action","claim"],
             ["issues","7","--action","comment","--body-file","-"],
             ["discussions","--action","create","--category","ideas","--title","A","--body-file","-"],
             ["discussions","3","--action","comment","--body-file","-"],
-            ["branches","--action","create","--name","explore/x","--base","main"],
         ]
         for op in operations:
             with self.subTest(op=op):
@@ -167,8 +164,6 @@ class Hub(unittest.TestCase):
                 self.assertEqual(token, "write_only")
                 if path.endswith("/assignees"):
                     self.assertEqual(data, {"assignees":["bob"]})
-                if path.endswith("/git/refs"):
-                    self.assertEqual(data, dict(ref="refs/heads/explore/x", sha=SHA))
                 if path.endswith("/issues"):
                     self.assertEqual(hub.acceptance(data["body"]), "B")
 
@@ -183,9 +178,7 @@ class Hub(unittest.TestCase):
         self.assertFalse(result["published"])
         self.assertFalse(any(c.kwargs.get("writing") for c in self.net.call_args_list))
 
-    def test_wrong_auth_missing_fields_and_protected_paths(self):
-        for name in ["../repo", "explore/..", "explore/a.lock", "/main", "publish/v1", "explore/x y"]:
-            self.run_cli("branches","--action","create","--name",name,"--base","main",ok=False)
+    def test_wrong_auth_and_missing_fields(self):
         self.run_cli("issues","--action","create","--body-file","-","--title","A",ok=False)
         self.run_cli("issues","--action","claim",ok=False)
         self.net.assert_not_called()
@@ -230,7 +223,8 @@ class HubWeb(unittest.TestCase):
 
     def test_no_browser_writes(self):
         with patch.object(hub,"request") as client:
-            for origin,params in [(self.base,{"action":"claim"}),("https://invalid.example",{})]:
+            for origin,params in [(self.base, {"action":"claim"}), (self.base, {"kind":"branches"}),
+                                  ("https://invalid.example", {})]:
                 req = urllib.request.Request(self.base+"/api/room/hub",
                     data=json.dumps(dict(repo=REPO,**params)).encode(),
                     headers={"Content-Type":"application/json","X-Amail":"room","Origin":origin})

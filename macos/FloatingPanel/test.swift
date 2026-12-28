@@ -77,8 +77,7 @@ extension PanelApp {
                 try await wait("!I('hub').hidden", "I('hub-toggle').click()")
                 try await wait("I('hub-feed').innerText.includes('researcher')",
                     "I('hub-repo').value='example/project';I('hub-open').requestSubmit()")
-                try await wait("I('hub-feed').innerText.includes('explore/reconnect') && I('room').scrollWidth<=innerWidth",
-                    "Q('#hub-tabs [data-kind=branches]').click()")
+                try await wait("Q('#hub-tabs [data-kind=discussions]') && !Q('#hub-tabs [data-kind=branches]') && I('room').scrollWidth<=innerWidth")
                 try await snap("hub")
                 try await wait("I('hub').hidden && !I('room-reply').hidden","I('hub-toggle').click()")
                 try await wait("window.amHasDraft()", "I('room-body').value='本地草稿';I('room-body').dispatchEvent(new Event('input'))")

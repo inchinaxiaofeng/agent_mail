@@ -41,7 +41,7 @@
         url.pathname === '/api/room/hub' && payload.kind === 'compare' ?
         Object.keys(payload).every(k=>['repo','kind','issue','base','workflow','budget','candidates'].includes(k)) :
         url.pathname === '/api/room/hub' ?
-        (typeof payload.repo === 'string' && ['issues','discussions','branches','board'].includes(payload.kind) &&
+        (typeof payload.repo === 'string' && ['issues','discussions','board'].includes(payload.kind) &&
           Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus','source'].includes(k))) :
         url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :

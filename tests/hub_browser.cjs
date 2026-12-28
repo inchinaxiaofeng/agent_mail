@@ -92,8 +92,9 @@ const assert = require("node:assert/strict");
       await $("#hub-status").getByText(/已退订该结论/).waitFor();
       await $("#hub-links").getByText("返回列表").click();
       await $("#hub-feed").getByText(/PATH_NOT_FOUND/).waitFor();
-      await $('[data-kind="branches"]').click();
-      await $("#hub-feed").getByText("explore/retry").waitFor();
+      assert.deepEqual(await $("#hub-tabs [data-kind]").evaluateAll(tabs=>tabs.map(t=>t.dataset.kind)),
+        ["issues", "discussions"]);
+      assert.equal(await $('#hub-links a[href$="/branches"]').count(), 0);
       await $("#hub-toggle").click();
       await $("#room-url").waitFor();
       await $("#room-close").click();
