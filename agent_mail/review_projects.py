@@ -6,7 +6,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import codex_transport, desktop
+from . import agy_desktop, codex_transport, desktop, project_router
 
 
 def _server():
@@ -296,3 +296,92 @@ def run(project, prompt, ready, started, *, work=False, target=None):
     if not ready():
         raise ValueError("Project task authorization changed")
     return read_result(project, sid, tid, cid, prompt, path, root, target=target)
+
+
+def agy_projects(*, registry_path=None, projects_dir=None):
+    """Return local Antigravity projects joined from the initiative registry."""
+    index = project_router.load_project_index(
+        registry_path=registry_path, projects_dir=projects_dir
+    )
+    choices, seen_ids, seen_paths = [], set(), set()
+    for entry in index.targets:
+        pid = (entry.project_id or "").strip()
+        raw = (entry.agy_project_dir or "").strip()
+        if (not pid or pid in project_router.SIDECAR_PROJECT_IDS
+                or not raw or not raw.isprintable() or raw.startswith(("//", "\\\\"))):
+            continue
+        path = Path(raw)
+        try:
+            resolved = str(path.resolve(strict=True))
+        except (OSError, RuntimeError):
+            continue
+        if not path.is_absolute() or path.parent == path or not path.is_dir():
+            continue
+        label = (entry.project_name or entry.initiative_name or Path(resolved).name).strip()
+        if not label or not label.isprintable():
+            continue
+        if pid in seen_ids or resolved in seen_paths:
+            continue
+        seen_ids.add(pid)
+        seen_paths.add(resolved)
+        choices.append(dict(id=pid, label=label, path=resolved))
+    return choices
+
+
+def run_agy(project, prompt, ready, started, *, work=False, target=None,
+            timeout=300.0, poll_interval=0.5, brain_dir=None):
+    """Run one approved turn in a new or reused project-scoped Antigravity conversation."""
+    if type(work) is not bool or not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Invalid project task")
+    project = dict(project)
+    pid = str(project.get("id") or "").strip()
+    cwd = str(project.get("path") or "").strip()
+    if not pid or pid in project_router.SIDECAR_PROJECT_IDS or not cwd:
+        raise ValueError("Invalid Agy project")
+    root = Path(cwd)
+    if not root.is_absolute() or not root.is_dir() or str(root.resolve(strict=True)) != cwd:
+        raise ValueError("Invalid Agy project workspace")
+    if not ready():
+        raise ValueError("Project task authorization changed")
+    label = str(project.get("label") or pid).strip()
+    if target is not None:
+        sid = str(target).strip()
+        if not desktop.SESSION.fullmatch(sid):
+            raise ValueError("Invalid Agy target session")
+        started(sid)
+        turn = agy_desktop.send_message(
+            sid,
+            prompt,
+            workspace=cwd,
+            title=f"Agent Mail · {label}",
+            ready=ready,
+            wait=True,
+            timeout=timeout,
+            poll_interval=poll_interval,
+        )
+    else:
+        created = project_router.create_conversation_in_project(
+            pid,
+            prompt,
+            title=f"Agent Mail · {label}",
+            tags=("agent-mail", "review-router"),
+        )
+        if not created.get("ok") or not created.get("conversation_id"):
+            raise RuntimeError(created.get("error") or "Failed to create Agy project conversation")
+        sid = str(created["conversation_id"]).strip()
+        started(sid)
+        turn = agy_desktop.wait_for_turn(
+            sid,
+            prompt,
+            baseline_step_index=-1,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            brain_dir=brain_dir,
+        )
+    turn_id = turn.get("turn_id")
+    summary = turn.get("final_text") if isinstance(turn.get("final_text"), str) else ""
+    if turn.get("status") != "completed" or not turn_id or not summary.strip():
+        raise RuntimeError("Incomplete Agy project turn")
+    if not ready():
+        raise ValueError("Project task authorization changed")
+    return dict(session=sid, turn_id=turn_id, summary=summary.strip())

@@ -29,6 +29,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent_mail.models import parse_iso, utc_now_iso
+from agent_mail.platform_compat import (
+    APPLESCRIPT_NOTIFY,
+    DirectoryWatcher,
+    notify_desktop,
+)
 from agent_mail.store import MailStore, resolve_home
 
 PRIORITY_RANK: Dict[str, int] = {
@@ -39,13 +44,6 @@ PRIORITY_RANK: Dict[str, int] = {
 }
 
 IMMEDIATE_PRIORITIES = frozenset({"urgent", "high"})
-
-APPLESCRIPT_NOTIFY = (
-    "on run argv\n"
-    "  display notification (item 3 of argv) "
-    "with title (item 1 of argv) subtitle (item 2 of argv)\n"
-    "end run"
-)
 
 LOGGER = logging.getLogger("agy_watchdog")
 
@@ -356,33 +354,7 @@ def format_notification(
 
 def send_macos_notification(title: str, subtitle: str, body: str) -> bool:
     """Send a macOS notification safely using `osascript` argv passing."""
-    if sys.platform != "darwin":
-        return False
-    osascript = "/usr/bin/osascript"
-    if not os.path.exists(osascript):
-        return False
-
-    cmd = [
-        osascript,
-        "-e",
-        APPLESCRIPT_NOTIFY,
-        "--",
-        _sanitize_single_line(title, max_len=120),
-        _sanitize_single_line(subtitle, max_len=120),
-        _sanitize_single_line(body, max_len=200),
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        return proc.returncode == 0
-    except Exception:
-        LOGGER.exception("Failed to send macOS notification")
-        return False
+    return notify_desktop(title, body, sound="", subtitle=subtitle)
 
 
 def run_once(
@@ -497,61 +469,16 @@ def _wait_kqueue_dirs(
     timeout_seconds: float,
     stop: _StopSignal,
 ) -> bool:
-    """Wait for write/rename/delete events on existing directories via kqueue.
+    """Wait for write/rename/delete events on existing directories via kqueue or polling.
 
     Returns True if a filesystem event fired, False on timeout/stop/unavailable.
     """
     existing = [d for d in dirs if d.exists() and d.is_dir()]
-    if not existing or not hasattr(select, "kqueue"):
+    if not existing:
         _interruptible_sleep(timeout_seconds, stop)
         return False
-
-    fds: List[int] = []
-    try:
-        for directory in existing:
-            fds.append(os.open(str(directory), os.O_RDONLY))
-        with closing(select.kqueue()) as kq:
-            fflags = (
-                select.KQ_NOTE_WRITE
-                | select.KQ_NOTE_EXTEND
-                | select.KQ_NOTE_RENAME
-                | select.KQ_NOTE_DELETE
-                | select.KQ_NOTE_REVOKE
-            )
-            changelist = [
-                select.kevent(
-                    fd,
-                    filter=select.KQ_FILTER_VNODE,
-                    flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                    fflags=fflags,
-                )
-                for fd in fds
-            ]
-            kq.control(changelist, 0, 0)
-
-            deadline = time.monotonic() + max(0.1, float(timeout_seconds))
-            while not stop.requested:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                slice_timeout = min(1.0, remaining)
-                try:
-                    events = kq.control(None, len(fds), slice_timeout)
-                except InterruptedError:
-                    continue
-                if events:
-                    return True
-            return False
-    except OSError:
-        LOGGER.debug("kqueue unavailable for %s; falling back to polling", existing)
-        _interruptible_sleep(timeout_seconds, stop)
-        return False
-    finally:
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    with DirectoryWatcher(existing, poll_interval=0.2) as watcher:
+        return watcher.wait(timeout_seconds, stop_check=lambda: stop.requested)
 
 
 def serve_forever(

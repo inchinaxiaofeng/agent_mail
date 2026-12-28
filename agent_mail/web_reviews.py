@@ -513,7 +513,7 @@ def _original_target(store, msg, row, events):
         last = next(e for e in reversed(events) if e["state"] == "assigned")
     if last.get("state") != "assigned" or last.get("routed") or not last.get("feedback"):
         return None
-    return next((t for t in targets(store, msg, row) if t["agent"] == "codex"
+    return next((t for t in targets(store, msg, row) if t["agent"] in ("codex", "agy")
                  and t["session"] == last.get("target") and t["token"] == last.get("grant")), None)
 
 

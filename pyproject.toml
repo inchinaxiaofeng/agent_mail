@@ -25,5 +25,9 @@ amail-monitor = "agent_mail.monitor:main"
 include = ["agent_mail*", "skills"]
 
 [tool.setuptools.package-data]
-skills = ["agent-mail/scripts/agy_autopilot_gate.py"]
+skills = [
+    "agent-mail/scripts/agy_autopilot_gate.py",
+    "agent-mail/scripts/agy_events.py",
+    "agent-mail/references/local.agent-mail.agy-events.plist",
+]
 agent_mail = ["static/*", "static/vendor/*", "room-action.yml", "room-action-v2.yml"]

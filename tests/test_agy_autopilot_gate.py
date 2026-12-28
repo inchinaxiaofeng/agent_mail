@@ -765,9 +765,9 @@ class AutopilotGateTests(unittest.TestCase):
         )
 
     def test_get_conversation_state_preflight_variants(self) -> None:
-        # Unset env -> unconfigured without crashing
+        # Unset env (and hub discovery disabled) -> unconfigured without crashing
         with patch.dict(os.environ, {}, clear=True):
-            res = gate.get_conversation_state("conv-1")
+            res = gate.get_conversation_state("conv-1", discover_hubs=False)
             self.assertEqual(res["status"], "unconfigured")
 
         class _FakeResp:
@@ -1105,6 +1105,7 @@ class AutopilotGateTests(unittest.TestCase):
         )
         fake_bin, log_path = self._make_fake_agentapi("no_as_user")
         env = dict(os.environ)
+        env["HOME"] = str(self.home.parent)
         env.pop("ANTIGRAVITY_LS_ADDRESS", None)
         env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
 

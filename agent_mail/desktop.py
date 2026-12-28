@@ -704,6 +704,15 @@ def verify_codex(sid, workspace):
         raise ValidationError("Cannot verify Desktop thread") from exc
 
 
+def verify_agy(sid, workspace):
+    """Verify an Antigravity Desktop conversation against its registered workspace."""
+    if not workspace or not isinstance(workspace, str) or not workspace.strip():
+        return False
+    from . import agy_desktop
+
+    return bool(agy_desktop.verify(sid, str(workspace)))
+
+
 def verified_session(agent, workspace):
     sid = current_session(agent)
     require(SESSION.fullmatch(sid), "Run inside the owning Desktop session")
@@ -752,7 +761,13 @@ def after_send(store, msg, *, caller=None):
             return
         if caller is None:
             verified_session(agent, entry["workspace"])
-        elif agent != "codex" or not verify_codex(sid, entry["workspace"]):
+        elif agent == "codex":
+            if not verify_codex(sid, entry["workspace"]):
+                return
+        elif agent == "agy":
+            if not verify_agy(sid, entry["workspace"]):
+                return
+        else:
             return
         if not core.bind(msg["thread_id"], sid, peer, source="sent", question=question):
             print("Mail saved. Existing Desktop binding retained.", file=sys.stderr)

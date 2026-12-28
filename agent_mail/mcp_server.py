@@ -134,6 +134,17 @@ def _as_str(value: Any, default: str, field_name: str) -> str:
     return value
 
 
+def _resolve_caller_session(meta: Any, args: Dict[str, Any]) -> Optional[str]:
+    """Resolve per-call caller session ID: _meta.conversationId -> _meta.threadId -> args.caller_session."""
+    if isinstance(meta, dict):
+        for key in ("conversationId", "threadId"):
+            if key in meta:
+                val = _as_optional_str(meta.get(key), key)
+                if val is not None:
+                    return val
+    return _as_optional_str(args.get("caller_session"), "caller_session")
+
+
 def _build_tool_definitions() -> List[Dict[str, Any]]:
     str_array: Dict[str, Any] = {"type": "array", "items": {"type": "string"}}
     return [
@@ -405,6 +416,10 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Optional target session ID for L1 explicit routing.",
                     },
+                    "caller_session": {
+                        "type": "string",
+                        "description": "Current caller session ID for hosts without _meta injection (used for session binding and access checks).",
+                    },
                     "ack_reply_to": {
                         "type": "boolean",
                         "description": "When reply_to is set, also mark the parent message as read and acknowledged after sending (default: false).",
@@ -485,7 +500,7 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
             "description": (
                 "Single read by msg_id (ID or prefix) does not mark read unless mark_read=true. "
                 "Or use msg_ids for a read-only batch of 1–15 distinct full IDs, direct to one identity and target session. "
-                "Targeted mail requires a matching host threadId. Use msg_id for broadcasts or CC."
+                "Targeted mail requires a matching host conversationId/threadId (or caller_session). Use msg_id for broadcasts or CC."
             ),
             "inputSchema": {
                 "type": "object",
@@ -497,6 +512,10 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                     "msg_ids": {
                         "type": "array", "items": {"type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"},
                         "minItems": 1, "maxItems": 15, "uniqueItems": True,
+                    },
+                    "caller_session": {
+                        "type": "string",
+                        "description": "Current caller session ID for hosts without _meta injection (used for session binding and access checks).",
                     },
                     "compact": {
                         "type": "boolean",
@@ -1130,6 +1149,7 @@ class AgentMailMCPServer:
 
     def _tool_send(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _as_bool(args.get("compact"), default=False)  # Validate before writing.
+        _as_optional_str(args.get("caller_session"), "caller_session")  # Validate before writing.
         from_agent = self._resolve_agent(
             args.get("from_agent"), required=True, field_name="from_agent"
         )
@@ -1196,7 +1216,7 @@ class AgentMailMCPServer:
             ids = args["msg_ids"]
             if "msg_id" in args or not isinstance(ids, list):
                 raise ValidationError("Provide only msg_ids for a batch")
-            allowed = {"msg_ids", "agent", "compact", "mark_read", "ack", "force", "reason"}
+            allowed = {"msg_ids", "agent", "compact", "mark_read", "ack", "force", "reason", "caller_session"}
             if self.store.mailbox:
                 allowed.add("store_id")
             if args.keys() - allowed:
@@ -1211,6 +1231,7 @@ class AgentMailMCPServer:
         msg_id = _as_optional_str(args.get("msg_id"), "msg_id")
         if not msg_id:
             raise ValidationError("msg_id is required")
+        _as_optional_str(args.get("caller_session"), "caller_session")
         agent_id = self._resolve_agent(args.get("agent"), required=False)
         # Same default as the CLI: reading never hides a message from others' monitors.
         mark_read = _as_bool(args.get("mark_read"), default=False)
@@ -1520,8 +1541,7 @@ class AgentMailMCPServer:
 
             def invoke(server, args):
                 if tool_name == "mail_read" and "msg_ids" in args:
-                    thread = meta.get("threadId") if isinstance(meta, dict) else None
-                    return server._tool_read(args, _as_optional_str(thread, "threadId"))
+                    return server._tool_read(args, _resolve_caller_session(meta, args))
                 return server._handlers[tool_name](args)
 
             if self.store.mailbox:
@@ -1573,13 +1593,14 @@ class AgentMailMCPServer:
                 )
 
             try:
+                send_caller = _resolve_caller_session(meta, tool_args) if tool_name == "mail_send" else None
                 result = invoke(self, tool_args)
-                if tool_name == "mail_send" and self.default_agent == result.get("from") == "codex":
-                    # The MCP process can serve many threads. Only the host's per-call
-                    # metadata identifies the caller. Never use target_session for this.
-                    if isinstance(meta, dict) and isinstance(meta.get("threadId"), str):
+                if tool_name == "mail_send" and self.default_agent == result.get("from") in ("codex", "agy"):
+                    # The MCP process can serve many sessions. Use per-call host metadata
+                    # (or caller_session fallback verified downstream). Never use target_session.
+                    if send_caller:
                         from .desktop import after_send
-                        after_send(self.store, result, caller=meta["threadId"])
+                        after_send(self.store, result, caller=send_caller)
                 if tool_name == "mail_send" and tool_args.get("compact"):
                     result = compact_receipt(result)
                 return _tool_result(result, is_error=False)

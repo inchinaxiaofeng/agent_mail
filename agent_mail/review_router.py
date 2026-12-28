@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from threading import Lock
 
-from . import codex_transport, desktop, team_desktop
+from . import agy_desktop, codex_transport, desktop, team_desktop
 from . import mailboxes as mb
 from . import team_delivery as td
 from .review_sessions import time_before
@@ -18,8 +18,13 @@ from .sync import _file_lock
 from .web_reviews import _entries, _events, _hash, _record
 
 
-# Codex reports "waiting" only before touching the queue.
+# Codex/Agy report "waiting" only before touching the queue.
 BUSY_DELAYS = (5, 15, 30, 60)
+SUPPORTED_AGENTS = ("codex", "agy")
+_AGENT_LABELS = {
+    "codex": ("本机 Codex Router", "本机 Codex Projects"),
+    "agy": ("本机 Agy Router", "本机 Agy Projects"),
+}
 
 
 def _registration(store, msg, row):
@@ -33,7 +38,7 @@ def _registration(store, msg, row):
         # outlive a change of account, the Desktop binding or an opt-out.
         box = mb.get(store.mailbox["alias"])
         agent, cfg = team_desktop._config(box, identity)
-        if (agent != "codex" or not cfg or box.get("observe")
+        if (agent not in SUPPORTED_AGENTS or not cfg or box.get("observe")
                 or box["store_id"] != row["store"] or box["me"] != store.mailbox["me"]
                 or cfg.get("client", "desktop") != "desktop"
                 or msg.id in cfg["initial_ids"] or time_before(msg.created_at, cfg["since"])):
@@ -54,10 +59,11 @@ def _registration(store, msg, row):
                 (*scope, msg.reply_to),
             ).fetchone() or team_desktop._assigned_worker(db, scope, view, msg, cfg):
                 return
-        sessions = team_desktop.registry().sessions()
+        sessions = team_desktop.registry(agent).sessions()
     else:
-        if identity != "codex" or desktop.explicit(msg.to_dict(), identity):
+        if identity not in SUPPORTED_AGENTS or desktop.explicit(msg.to_dict(), identity):
             return
+        agent = identity
         cfg = {}
         registry = desktop.Desktop(store, identity, readonly=True)
         with closing(registry.connect()) as db:
@@ -83,8 +89,8 @@ def _registration(store, msg, row):
             return
     elif not entry.get("project"):
         return
-    return dict(session=sid, workspace=workspace, project=entry.get("project"),
-                grant=_hash([sid, entry, cfg, dict(row)]))
+    return dict(agent=agent, session=sid, workspace=workspace, project=entry.get("project"),
+                grant=_hash([agent, sid, entry, cfg, dict(row)]))
 
 
 def registration(store, msg, row):
@@ -123,7 +129,8 @@ def context(events):
 def option(store, msg, row, events=()):
     reg = registration(store, msg, row)
     if reg:
-        return {"session": reg["session"], "label": "本机 Codex Router", "context": context(events)}
+        label = _AGENT_LABELS[reg["agent"]][0]
+        return {"session": reg["session"], "label": label, "context": context(events)}
 
 
 def validate(store, msg, row, body):
@@ -187,11 +194,12 @@ def _quote(text):
     return "\n".join("> " + line for line in text.splitlines())
 
 
-def _router_prompt(item, instruction, projects, box, previous, history, work):
+def _router_prompt(item, instruction, projects, box, previous, history, work, agent="codex"):
     prefix = "--mailbox " + box["alias"] + " " if box else ""
     names = "  ".join(f"{i}. {p['label']}" for i, p in enumerate(projects, 1))
     prior = "\n".join(f"{r['label']}  {r['session']}" for r in history)
     mode = "仅项目会话可按本次要求改项目内文件。" if work else "本次只读。"
+    projects_heading = "本机项目" if agent == "codex" else _AGENT_LABELS.get(agent, _AGENT_LABELS["codex"])[1]
     return (
         f"这次交办\n{instruction}\n\n"
         f"用 amail {prefix}check {item['id']} --as {item['identity']} 核对原信，必要时只读查看同一邮件线程。"
@@ -200,7 +208,7 @@ def _router_prompt(item, instruction, projects, box, previous, history, work):
         "需要项目协助时，自行判断复用还是新开。可用 amail session project \"项目名\" 查已有会话。"
         "仅在需要分派时返回 JSON，由服务执行。tasks 数组每项包含 project 数字编号和 session "
         "会话 ID，新开填 new。另用 reason 说明选择。不要自行启动或转发。\n"
-        f"本机项目\n{names}"
+        f"{projects_heading}\n{names}"
         + ("\n这封信上次的项目会话\n" + prior if prior else "")
         + ("\n参考记录\n" + _quote(previous) if previous else "")
     )
@@ -226,10 +234,35 @@ def feedback(rows, reason):
                 or (not rows and len(reason) > 8000))
 
 
+def _agy_router_turn(sid, workspace, prompt, ready, *, receipt):
+    try:
+        res = agy_desktop.send_message(
+            sid,
+            prompt,
+            workspace=workspace,
+            title="Agent Mail Router",
+            ready=ready,
+            wait=True,
+        )
+    except agy_desktop.Busy:
+        return "waiting"
+    if res.get("status") == "handled":
+        return "handled"
+    if res.get("status") == "completed":
+        if res.get("turn_id"):
+            receipt["turn_id"] = res["turn_id"]
+        final_text = res.get("final_text")
+        if isinstance(final_text, str) and final_text.strip():
+            receipt["final_text"] = final_text
+        return "completed"
+    raise RuntimeError(f"Unexpected Agy router turn status: {res.get('status')}")
+
+
 def route(store, item, msg, reg, path, number):
     """One durable reservation. Never requeue a submission after losing a receipt."""
     from . import review_projects as jobs
 
+    agent = reg.get("agent") or "codex"
     sid, instruction = reg["session"], reg["instruction"]
     lock = path.with_suffix(".lock")
     serial = Lock()
@@ -280,14 +313,22 @@ def route(store, item, msg, reg, path, number):
         dest = p["session"]
         target = None
         try:
-            if dest != "new":
-                candidates = list(jobs.sessions(project, sid=dest))
-                if (dest == sid or len(candidates) != 1 or not candidates[0]["last"]
-                        or not (dest in history or candidates[0]["title"])):
-                    raise codex_transport.Busy()
-                target = candidates[0]
-            prompt = _project_prompt(msg, instruction, reg["context"], dest in history)
-            result = jobs.run(project, prompt, ready, created, work=reg["work"], target=target)
+            if agent == "agy":
+                if dest != "new":
+                    if dest == sid:
+                        raise agy_desktop.Busy()
+                    target = dest
+                prompt = _project_prompt(msg, instruction, reg["context"], dest in history)
+                result = jobs.run_agy(project, prompt, ready, created, work=reg["work"], target=target)
+            else:
+                if dest != "new":
+                    candidates = list(jobs.sessions(project, sid=dest))
+                    if (dest == sid or len(candidates) != 1 or not candidates[0]["last"]
+                            or not (dest in history or candidates[0]["title"])):
+                        raise codex_transport.Busy()
+                    target = candidates[0]
+                prompt = _project_prompt(msg, instruction, reg["context"], dest in history)
+                result = jobs.run(project, prompt, ready, created, work=reg["work"], target=target)
             with serial:
                 if (result["session"] != started[key]["session"] or not result["turn_id"]
                         or not result["summary"].strip()):
@@ -296,7 +337,7 @@ def route(store, item, msg, reg, path, number):
                                     summary=result["summary"][:8000],
                                     truncated=len(result["summary"]) > 8000)
                 progress()
-        except codex_transport.Busy:
+        except (codex_transport.Busy, agy_desktop.Busy):
             with serial:
                 unavailable[key] = dict(label=p["label"], summary="会话忙或已变化，未派发，也未另开会话。")
         except Exception as error:
@@ -308,11 +349,11 @@ def route(store, item, msg, reg, path, number):
     note = "无法核对本机项目或 Router，尚未启动项目。请检查本机配置。"
     result = {}
     try:
-        choices = jobs.projects()
+        choices = jobs.agy_projects() if agent == "agy" else jobs.projects()
         workspace = reg["workspace"]
         if not workspace:
             roots = [p["path"] for p in choices if Path(p["path"]).name == reg["project"]
-                     or p["label"] == reg["project"]]
+                     or p["label"] == reg["project"] or p["id"] == reg["project"]]
             if len(roots) != 1:
                 raise ValueError()
             workspace = roots[0]
@@ -320,7 +361,7 @@ def route(store, item, msg, reg, path, number):
             raise ValueError()
         history = {r["session"]: r for r in _history(_events(path), sid)}
         prompt = _router_prompt(item, instruction, choices, store.mailbox, reg["context"],
-                                history.values(), reg["work"])
+                                history.values(), reg["work"], agent=agent)
         for delay in (0, *BUSY_DELAYS):
             if delay:
                 with _file_lock(lock):
@@ -331,7 +372,10 @@ def route(store, item, msg, reg, path, number):
                 time.sleep(delay)
                 if not ready():
                     raise ValueError()
-            status = td._codex_turn(sid, workspace, prompt, reserve, receipt=receipt)
+            if agent == "agy":
+                status = _agy_router_turn(sid, workspace, prompt, reserve, receipt=receipt)
+            else:
+                status = td._codex_turn(sid, workspace, prompt, reserve, receipt=receipt)
             if status != "waiting":
                 break
             attempted = False

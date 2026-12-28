@@ -614,31 +614,13 @@ def _resolve_ls_credentials(
     csrf_token: Optional[str] = None,
     discover_hubs: bool = True,
 ) -> Tuple[str, str]:
-    addr = (
-        ls_address
-        if ls_address is not None
-        else os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    ).strip()
-    token = (
-        csrf_token
-        if csrf_token is not None
-        else os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    ).strip()
-    if addr and token:
-        return addr, token
-    if discover_hubs:
-        try:
-            from . import agy_desktop
+    from . import agy_desktop
 
-            hubs = list(agy_desktop._hubs())
-            if len(hubs) == 1:
-                return (
-                    str(hubs[0].get("ANTIGRAVITY_LS_ADDRESS") or "").strip(),
-                    str(hubs[0].get("ANTIGRAVITY_CSRF_TOKEN") or "").strip(),
-                )
-        except Exception:
-            pass
-    return "", ""
+    return agy_desktop.resolve_ls_credentials(
+        ls_address=ls_address,
+        csrf_token=csrf_token,
+        discover_hubs=discover_hubs,
+    )
 
 
 def create_conversation_in_project(
