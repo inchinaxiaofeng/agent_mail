@@ -134,7 +134,9 @@ class Internal(unittest.TestCase, _LiveWebServerMixin):
             self.assertEqual(self.item(True)["remind_at"], due)
             with self.assertRaises(ValidationError):
                 self.post(dict(first, minutes=60))
-            with patch.object(web_reviews.time, "time", return_value=due):
+            # Advancing the process clock also moves the monotonic ID generator.
+            # Limit simulated time to the module that checks reminder deadlines.
+            with patch.object(web_reviews, "time", SimpleNamespace(time=lambda: due)):
                 current = web_reviews.reviews(MailStore())[0]
                 self.assertEqual(current["state"], "due")
                 self.assertEqual(current["remind_at"], due)
