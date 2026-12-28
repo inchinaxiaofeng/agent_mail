@@ -85,8 +85,9 @@ def _wait(seconds):
         time.sleep(seconds)
 
 
-def finish(store, msg):
-    """Preserve synchronous v1.6 receipts. Other senders can join while we wait."""
+def finish(store, msg, *, before_publish=None):
+    """Finish a buffered send. An optional guard runs under the reacquired
+    store lock before recovering or flushing any messages in the batch."""
     if msg.get("delivery") != "buffered":
         return msg
     box = store.mailbox
@@ -102,6 +103,8 @@ def finish(store, msg):
                 mb.get(box["alias"]) == box and not box.get("observe"),
                 "Mailbox changed",
             )
+            if before_publish is not None:
+                before_publish()
             mb.recover_intent(store)
             pending = json.loads(ex.queue.read_text())
             if msg["id"] in pending and flush_locked(ex, pending)["pending"]:

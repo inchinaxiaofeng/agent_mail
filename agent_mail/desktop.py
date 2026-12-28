@@ -139,12 +139,20 @@ class Desktop:
         if readonly:
             require(self.path.is_file() and not self.path.is_symlink(), "No local Desktop registry")
             return
-        ensure_private_file(self.path)
+        if os.name == "nt":
+            # connect() pins the private directory, database and sidecars.
+            root.mkdir(mode=0o700, exist_ok=True)
+        else:
+            ensure_private_file(self.path)
         with closing(self.connect()) as db:
             db.executescript(SCHEMA)
 
     def connect(self):
-        if self.readonly:
+        if os.name == "nt":
+            from ._winfiles import database
+
+            db = database(self.path, readonly=self.readonly)
+        elif self.readonly:
             db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
         else:
             db = sqlite3.connect(self.path, timeout=10)
@@ -158,7 +166,12 @@ class Desktop:
             yield db
 
     def notify(self):
-        ensure_private_file(self.signal, touch=True)
+        if os.name == "nt":
+            from ._winfiles import touch
+
+            touch(self.signal)
+        else:
+            ensure_private_file(self.signal, touch=True)
 
     def _sessions(self, db):
         return {

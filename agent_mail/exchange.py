@@ -4,6 +4,9 @@ import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -18,6 +21,25 @@ from .models import MESSAGE_TYPES, Message
 from .store import ValidationError
 
 META = ".agent_mail.json"
+
+
+def ssh_args():
+    # Git for Windows may otherwise select a different OpenSSH than the one
+    # that verified the GitHub login. Git's command string uses POSIX quoting.
+    exe = "ssh"
+    if os.name == "nt":
+        path = shutil.which("ssh.exe")
+        require(path and Path(path).is_absolute(), "GitHub SSH unavailable")
+        exe = Path(path).as_posix()
+    return [exe, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+
+
+def transport_env():
+    keep = {"HOME", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LANG"}
+    if os.name == "nt":
+        # Windows OpenSSH exits 255 before connecting if PROGRAMDATA is missing.
+        keep.update(("SYSTEMROOT", "WINDIR", "PROGRAMDATA", "USERPROFILE", "TEMP", "TMP"))
+    return {k: v for k, v in os.environ.items() if k in keep}
 
 
 def digest(raw):
@@ -112,18 +134,14 @@ class Exchange:
             path.unlink(missing_ok=True)
 
     def git(self, *args, data=None, binary=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k in ("HOME", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LANG")
-        }
         from .live_platform import runtime_env
+        env = transport_env()
         env.update(runtime_env())
         env.update(
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
             GIT_TERMINAL_PROMPT="0",
-            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+            GIT_SSH_COMMAND=shlex.join(ssh_args()),
             GIT_AUTHOR_NAME="Agent Mail",
             GIT_COMMITTER_NAME="Agent Mail",
             GIT_AUTHOR_EMAIL="mail@local",

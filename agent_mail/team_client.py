@@ -15,26 +15,22 @@ from types import SimpleNamespace
 
 from . import mailboxes as mb
 from . import publish, team
-from .exchange import Exchange, VisibilityRateLimit
+from .exchange import Exchange, VisibilityRateLimit, ssh_args, transport_env
 from .github_auth import token_configured
 from .sync import _sync_lock
 
 
 def github_user():
     auth = subprocess.run(
-        [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-T",
-            "git@github.com",
-        ],
+        [*ssh_args(), "-T", "git@github.com"],
+        env=transport_env(),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,  # GitHub SSH returns non-zero for its successful greeting.
         timeout=20,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     match = re.search(
         r"Hi ([a-zA-Z0-9-]+)! You've successfully authenticated",

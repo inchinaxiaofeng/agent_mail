@@ -46,8 +46,14 @@ SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 @contextmanager
 def _database():
     path = mb.config().parent / "receivers.sqlite3"
-    ensure_private_file(path)
-    db = sqlite3.connect(path, timeout=10)
+    if os.name == "nt":
+        from ._winfiles import database
+
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        db = database(path)
+    else:
+        ensure_private_file(path)
+        db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     try:
         db.executescript(desktop.QUESTION_SCHEMA + """

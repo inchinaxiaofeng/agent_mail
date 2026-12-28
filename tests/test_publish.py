@@ -65,6 +65,32 @@ class Batch(unittest.TestCase):
         self.assertEqual(publish.WINDOW, 10)
         self.check_burst(10)
 
+    def test_scope_guard_runs_under_lock_before_recovery_or_flush(self):
+        from agent_mail.sync import _exclusive_lock, _sync_lock
+
+        with _sync_lock(self.store.home):
+            msg = self.store._send_locked("human@alice", "all@all", "Test", "Body")
+        self.assertEqual(msg["delivery"], "buffered")
+        queued = self.queue()
+        calls = []
+
+        def guard():
+            with self.assertRaises(TimeoutError):
+                with _exclusive_lock(self.tmp / "sync.lock", timeout=0):
+                    self.fail("guard ran outside the sync lock")
+            calls.append("locked")
+            raise ValidationError("scope changed")
+
+        with (patch.object(publish, "_wait"),
+              patch.object(mb, "recover_intent") as recover,
+              patch.object(publish, "flush_locked") as flush):
+            result = publish.finish(self.store, msg, before_publish=guard)
+        self.assertEqual(calls, ["locked"])
+        self.assertEqual(result["delivery"], "pending")
+        self.assertEqual(self.queue(), queued)
+        recover.assert_not_called()
+        flush.assert_not_called()
+
     def test_token_burst(self):
         with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"):
             self.check_burst(2)

@@ -38,13 +38,14 @@ def switch(home: Path, command: str) -> dict:
         updated = {"enabled": COMMANDS[command], "changed_at": utc_now_iso()}
         name = None
         try:
-            with NamedTemporaryFile(dir=folder, mode="w", delete=False) as temp:
+            with NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as temp:
                 name = Path(temp.name)
                 json.dump(updated, temp)
                 temp.flush()
                 os.fsync(temp.fileno())
+            # Windows requires the temporary file to be closed before replacement.
             os.replace(name, folder / "afk.json")
         finally:
-            if name:
+            if name is not None:
                 name.unlink(missing_ok=True)
         return updated
