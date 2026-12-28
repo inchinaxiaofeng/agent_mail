@@ -272,6 +272,39 @@ class TeamDesktop(unittest.TestCase):
         self.assertEqual(self.live.drain(), ["quiet"])
         self.assertFalse(self.calls)
 
+    def test_non_expects_reply_followup_routes_to_thread_worker(self):
+        # 1. Peer opens a thread -> Router delegates to "project" worker.
+        root = self.live.ask("Initial question")
+        self.assertEqual(self.live.drain(), ["triaged"])
+        with patch.dict(os.environ, CODEX_THREAD_ID="hub"):
+            bridge.delegate(self.live.box, ME, root, "project")
+        self.assertEqual(self.live.drain(), ["completed"])
+        self.assertEqual(self.calls[-1][0], "project")
+
+        # 2. Local identity sends a follow-up in the same thread without being recorded in questions
+        #    (e.g. sent from a subagent/web session without CODEX_THREAD_ID).
+        followup = self.live.store.send_message(
+            ME,
+            [PEER],
+            "Re: Q",
+            "Follow-up questions",
+            msg_type="question",
+            expects_reply=True,
+            reply_to=root,
+        )["id"]
+
+        # 3. Peer replies to the follow-up with type="note", expects_reply=False.
+        #    Must route directly to "project" worker (not quiet / not manual review).
+        self.live.ask("Here are the answers", kind="note", expects=False, parent=followup)
+        self.assertEqual(self.live.drain(), ["completed"])
+        self.assertEqual(self.calls[-1][0], "project")
+        self.assertEqual(self.live.drain(), [])
+
+    def test_unrelated_non_expects_reply_note_stays_quiet(self):
+        self.live.ask("Just FYI on a brand-new thread", kind="note", expects=False)
+        self.assertEqual(self.live.drain(), ["quiet"])
+        self.assertFalse(self.calls)
+
 
 class TurnRace(unittest.TestCase):
     def test_human_input_during_preflight(self):

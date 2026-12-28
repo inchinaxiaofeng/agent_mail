@@ -98,8 +98,10 @@ def remember(box, msg):
         or msg.get("cc")
         or len(msg["to"]) != 1
         or not address(msg["to"][0])
-        or not (msg.get("expects_reply") or msg["type"] in REPLY_REQUIRED_TYPES)
     ):
+        return
+    needs_reply = bool(msg.get("expects_reply") or msg["type"] in REPLY_REQUIRED_TYPES)
+    if not needs_reply and not msg.get("reply_to"):
         return
     sid = desktop.current_session(agent)
     if not sid:
@@ -109,14 +111,27 @@ def remember(box, msg):
         mb.require(
             entry
             and entry["role"] == "worker"
-            and entry["origin"] == "desktop"
-            and _verify_session(agent, sid, entry["workspace"]),
+            and entry["origin"] == "desktop",
             "Unregistered sender",
         )
+        scope = _scope(box, msg["from"])
+        if not needs_reply:
+            if entry.get("replies_only"):
+                return
+            with _database() as db:
+                owned = db.execute(
+                    "SELECT 1 FROM questions WHERE store=? AND agent=? AND tid=? AND sid=? AND peer=? "
+                    "UNION SELECT 1 FROM deliveries WHERE store=? AND identity=? AND thread=? "
+                    "AND session=? AND state='completed' AND reason IN ('router-delegation','thread-worker') LIMIT 1",
+                    (*scope, msg["thread_id"], sid, msg["to"][0], *scope, msg["thread_id"], sid),
+                ).fetchone()
+            if not owned:
+                return
+        mb.require(_verify_session(agent, sid, entry["workspace"]), "Unregistered sender")
         with _database() as db, db:
             desktop.record_question(
                 db,
-                _scope(box, msg["from"]),
+                scope,
                 msg["id"],
                 msg["thread_id"],
                 sid,
@@ -159,6 +174,21 @@ def _assigned_worker(db, scope, view, item, cfg):
         mid = msg.reply_to
     mb.require(len(owners) <= 1, "Ambiguous thread worker")
     return next(iter(owners), None)
+
+
+def _thread_owner(db, scope, view, item, cfg):
+    """Find a unique local worker owning this direct 1:1 thread."""
+    owners = set()
+    worker = _assigned_worker(db, scope, view, item, cfg)
+    if worker:
+        owners.add(worker)
+    for row in db.execute(
+        "SELECT DISTINCT sid FROM questions WHERE store=? AND agent=? AND tid=? AND peer=?",
+        (*scope, item.thread_id, item.from_agent),
+    ):
+        if row["sid"]:
+            owners.add(row["sid"])
+    return next(iter(owners)) if len(owners) == 1 else None
 
 
 def choose(db, box, scope, view, msg, old, fallback):
@@ -222,6 +252,38 @@ def choose(db, box, scope, view, msg, old, fallback):
     if old and old["reason"] == "router-delegation":
         return old["session"], None, old["reason"]
     if not message_requires_reply(item, identity) and item.priority != "urgent":
+        if (
+            item.reply_to
+            and item.type in ("note", "status", "review.result")
+            and not item.cc
+            and item.to == [identity]
+            and not desktop.stopped(db, scope, item.reply_to)
+        ):
+            parent = view.messages.get(item.reply_to)
+            if (
+                parent
+                and view.unchanged(item.reply_to)
+                and parent[0].from_agent == identity
+                and parent[0].to == [peer]
+                and not parent[0].cc
+                and parent[0].thread_id == item.thread_id
+            ):
+                try:
+                    worker = _thread_owner(db, scope, view, item, cfg)
+                    if worker:
+                        sessions = registry(agent).sessions()
+                        sid = router(sessions, cfg)
+                        if old and old["reason"] == "thread-worker" and old["session"] != worker:
+                            return "review"
+                        entry = sessions.get(worker, {})
+                        if (
+                            worker != sid
+                            and entry.get("role") == "worker"
+                            and not entry.get("replies_only")
+                        ):
+                            return worker, None, "thread-worker"
+                except (ValueError, OSError, mb.ValidationError):
+                    return "review"
         return "quiet"
     try:
         sessions = registry(agent).sessions()
