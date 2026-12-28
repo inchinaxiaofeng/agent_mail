@@ -261,6 +261,7 @@ function deliveryControls(mail, {
   }
 
   const states = {
+    following: "原会话跟进中", followed: "任务已完成", "follow-stopped": "已停止跟进",
     snoozed: "稍后提醒", due: "提醒时间已到", covered: "同一对话已答复",
     open: "待处理", later: "稍后处理", reviewed: "已审阅 · 未处理", ignored: "无需回复",
     assigning: "等待投递", awaiting: "等待确认接手", assigned: "已分派 · 待跟进",
@@ -294,7 +295,12 @@ function deliveryControls(mail, {
     info.append(element("strong", "", row.subject || "（无主题）"),
       element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")));
     if (row.reply) info.append(element("small", "mono",
-      (row.state === "handled" || row.routed ? "已回复 · " : "回复 ") + row.reply));
+      (row.receipt === "verified" || row.state === "handled" || row.routed ? "已回复 · " : "回复 ") + row.reply));
+    if (row.follow_note) {
+      info.append(element("span", "review-reason", label(row.state) + " · " + row.follow_note));
+      if (row.next_check) info.append(element("small", "", "下次核对 " + timeLabel(row.next_check)));
+      return info;
+    }
     if (ready(row)) {
       info.append(element("span", "review-reason review-ready",
         row.routed ? "待确认 · Router 已返回汇总" : "待确认 · Agent 已返回结果"));
@@ -466,7 +472,7 @@ function deliveryControls(mail, {
         await reload();
         if (epoch !== reviewEpoch || $("modal-reviews").hidden) return;
         tab = done.state === "snoozed" ? "snoozed" :
-          ["ignored", "handled", "covered"].includes(done.state) ? "history" : "active";
+          ["ignored", "handled", "covered", "follow-stopped"].includes(done.state) ? "history" : "active";
         reviews();
         $("review-hint").textContent = action === "route" && done.state === "assigning" ?
           "已交给 Router。可以关闭窗口，结果会在这里提醒你确认。" :
@@ -518,6 +524,88 @@ function deliveryControls(mail, {
     } else if (["uncertain","awaiting","assigned"].includes(state)) {
       add("confirm", "已核实处理完成", () => explain("确认完成", "handled"), state !== "assigned");
       add("return", "核实后重新处理", () => explain("确认尚未处理，返回待处理", "open"));
+    }
+    if (result.follow) {
+      const task = result.follow, plan = task.plan;
+      progress.replaceChildren(element("strong", "", label(state) + " · " + row.follow_note));
+      progress.append("  ");
+      sessionLink(progress, plan.session, "原负责会话", "review-session");
+      const lines = [plan.identity + " → " + plan.peer, "完成条件 · " + plan.criteria];
+      if (plan.cold) lines.push("必须有空闲自动唤醒、无手动介入及无重复的直接证据。");
+      if (task.accepted) lines.push("已接手 · " + task.accepted);
+      if (task.question) lines.push((task.verified ? "已核实投递 · " : "跟踪问题 · ") + task.question);
+      if (task.seen.length) lines.push("已核对回信 · " + task.seen.join(" / "));
+      if (task.quotes?.length) lines.push("回信依据", ...task.quotes);
+      if (task.conclusion && task.conclusion !== row.follow_note) lines.push(task.conclusion);
+      if (task.due) lines.push("下次核对 · " + timeLabel(task.due));
+      if (plan.subject) lines.push("批准的新题 · " + plan.subject, plan.body);
+      progress.append(element("pre", "review-summary", lines.join("\n")));
+      if (state === "following") {
+        add("check-follow", "刷新进度", async () => {
+          await reload();
+          const current = scopes().find(s => s.id === scope.id && s.owner === scope.owner);
+          const updated = current && [...current.reviews, ...(current.history || [])]
+            .find(r => r.id === row.id && r.identity === row.identity);
+          if (updated) await preview(current, updated); else reviews();
+        });
+        add("stop-follow", "停止跟进", () => {
+          if (window.confirm("停止后续跟进？已发出或正在投递的邮件无法撤回。"))
+            decide("stop-follow", {confirm:true});
+        });
+      }
+      return;
+    }
+    if (result.owners?.length) {
+      add("follow", "交回原会话持续跟进", () => {
+        const criteria = element("textarea");
+        criteria.rows = 3;
+        criteria.maxLength = 1200;
+        criteria.value = "核对原问题和对方直接回信，确认问题得到实质答复，有明确依据才完成。";
+        const select = element("select"), mode = element("select");
+        select.id = "review-owner";
+        select.setAttribute("aria-label", "与此人联络的原问题及负责会话");
+        for (const q of result.owners) {
+          const option = element("option", "", (q.linked ? "同一对话 · " : "") + q.subject);
+          option.value = q.anchor;
+          select.append(option);
+        }
+        mode.id = "review-follow-mode";
+        mode.setAttribute("aria-label", "已批准的操作");
+        mode.add(new Option("跟进已发问题，不再发信", "track"));
+        mode.add(new Option("由该会话接手，并向原发件人发一封新问题", "send"));
+        const who = element("div", "delivery-hint");
+        const cold = choice("checkbox", "", "", "联测须核实空闲时自动唤醒、无手动介入、无重复", false);
+        cold.firstChild.id = "review-cold";
+        const subject = element("input"), body = element("textarea");
+        subject.placeholder = "新题标题，不能与旧题重复";
+        subject.maxLength = 240;
+        subject.id = "review-question-subject";
+        body.placeholder = "只会发送这里的正文，要求对方回信";
+        body.rows = 4;
+        body.maxLength = 8000;
+        body.id = "review-question-body";
+        const address = element("strong", "", row.identity + " → " + row.from);
+        const selected = () => result.owners.find(q => q.anchor === select.value);
+        form("批准后原负责会话将持续核验，关闭窗口也会跟进。请确认完成条件。", criteria, "OK，交给原会话", value => {
+          const {session, grant, anchor} = selected();
+          const fresh = mode.value === "send";
+          decide("follow", {session, grant, anchor, criteria:value, mode:mode.value,
+            ...(fresh ? {subject:subject.value, body:body.value} : {}), cold:cold.firstChild.checked, confirm:true});
+        });
+        const submit = $("review-submit");
+        const update = () => {
+          const q = selected(), fresh = mode.value === "send";
+          who.textContent = [q.project, timeLabel(Date.parse(q.created)/1000), q.anchor, q.session].join(" · ");
+          subject.hidden = body.hidden = !fresh;
+          submit.textContent = fresh ? "批准发一封新题并持续跟进" : "OK，交给原会话持续跟进";
+          submit.disabled = !criteria.value.trim() || (fresh && (!body.value.trim() || !subject.value.trim()));
+        };
+        for (const el of [select, mode, subject, body, criteria]) el.oninput = el.onchange = update;
+        editor.firstChild.before(address, select, who, mode, subject, body);
+        criteria.after(cold);
+        update();
+        editor.scrollIntoView({block:"nearest"});
+      }, true);
     }
     const followup = state === "handled" && row.reply;
     const actionable = ["open","failed","later","due"].includes(state);
@@ -677,12 +765,12 @@ function deliveryControls(mail, {
     const items = rows.map(({scope,row}) => {
       const card = element("section", "review-item delivery-row");
       card.dataset.id = row.id;
-      card.append(reviewInfo(row), button(ready(row) ? "查看结果" : routing(row) ? "查看进度" : "查看原信", "review-open", () => preview(scope,row)));
+      card.append(reviewInfo(row), button(ready(row) ? "查看结果" : row.state === "followed" ? "查看结果" : routing(row) || row.state === "following" ? "查看进度" : "查看原信", "review-open", () => preview(scope,row)));
       return card;
     });
     $("review-list").replaceChildren(...items);
     if (!items.length) $("review-list").append(element("p", "team-empty", "此处暂无记录"));
-    if (rows.some(({row}) => ["assigning","sending","pending","assigned","awaiting"].includes(row.state))) {
+    if (rows.some(({row}) => ["assigning","sending","pending","assigned","awaiting","following"].includes(row.state))) {
       const fast = rows.some(({row}) => ["assigning","sending"].includes(row.state));
       watching = setTimeout(async () => {
         if ($("modal-reviews").hidden || !$("review-detail").hidden) return;

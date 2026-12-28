@@ -109,11 +109,13 @@ ACTIONS = (
     "review-reply",
     "review-assign",
     "review-route",
+    "review-follow",
+    "review-stop-follow",
     "review-confirm",
     "review-cover",
 )
-HISTORY = {"reviewed", "ignored", "handled", "closed", "covered", "snoozed"}
-BLOCKED = {"sending", "pending", "assigning", "uncertain", "awaiting"}
+HISTORY = {"followed", "follow-stopped", "reviewed", "ignored", "handled", "closed", "covered", "snoozed"}
+BLOCKED = {"following", "sending", "pending", "assigning", "uncertain", "awaiting"}
 
 
 def _hash(value):
@@ -127,6 +129,11 @@ def _events(path):
 
 def _record(store, path, state, **detail):
     events = _events(path)
+    # Coalesce identical periodic checks, preserving all phase changes.
+    if state == "following" and events and events[-1]["state"] == state:
+        previous = events[-1]
+        if previous.get("note") == detail.get("note") and previous["task"]["phase"] == detail["task"]["phase"]:
+            events.pop()
     events.append(dict(state=state, at=time.time(), **detail))
     # The journal can contain unsent drafts. Create it owner-only, including
     # subsequent writes to the same journal after the review has been closed.
@@ -218,7 +225,7 @@ def resolved_ids(store, identity, messages):
         events = _events(root / (key + ".json"))
         last = events[-1] if events else {}
         state = last.get("state")
-        if state == "ignored" or (state == "handled" and not last.get("reply")):
+        if state in ("ignored", "followed") or (state == "handled" and not last.get("reply")):
             resolved.add(msg.id)
         elif state == "covered":
             if inbox is None:
@@ -324,6 +331,10 @@ def _entries(store):
             state, reply = "uncertain", last["reply"]
         elif mid in acked or mid in archived or replies.is_replied(msg, identity):
             state = "closed"
+        # Delivery/ACK/archival cannot settle a separately approved task.
+        if events and events[-1].get("task"):
+            last = events[-1]
+            state = last["state"]
         timeout = 1800 if last.get("routed") else 420
         if state in ("sending", "assigning") and time.time() - last["at"] > timeout:
             state = "uncertain"
@@ -356,6 +367,10 @@ def _entries(store):
                 "at", marker.stat().st_mtime if old else row["updated"]
             ),
         }
+        if last.get("task"):
+            item["follow_note"] = last["note"]
+            item["question"] = last["task"]["question"]
+            item["next_check"] = last["task"]["due"]
         item["from"] = msg.from_agent
         yield item, msg, path, events, row
 
@@ -482,7 +497,7 @@ def _reply(store, item, msg, path, body):
 
 def review_action(store, body):
     """All decisions are compare-and-set against the exact original, scope and previous decision."""
-    from . import review_router
+    from . import review_router, review_followup as follow
     from .review_sessions import targets, transfer
 
     action = body.get("action")
@@ -496,7 +511,7 @@ def review_action(store, body):
         if review_router.available(item):
             router = review_router.option(store, msg, row, events)
         trail = [
-            {k: v for k, v in event.items() if k not in ("grant", "feedback")}
+            {k: v for k, v in event.items() if k not in ("grant", "feedback", "task")}
             for event in events
         ]
         answers = []
@@ -516,6 +531,8 @@ def review_action(store, body):
             "feedback": _last_feedback(events),
             "targets": options,
             "router": router,
+            "owners": follow.options(store, item, msg, events),
+            "follow": follow.detail(events),
             "state": item["state"],
         }
     lock = path.with_suffix(".lock")
@@ -523,6 +540,12 @@ def review_action(store, body):
     with _file_lock(lock):
         item, msg, path, events, row = _lookup(store, body)
         state = item["state"]
+        if action == "review-follow":
+            return follow.approve(store, item, msg, events, path, body)
+        if action == "review-stop-follow":
+            mb.require(state == follow.ACTIVE and body.get("confirm") is True, "请核对跟进状态")
+            follow._save(store, path, events[-1]["task"], "stop", "已停止后续跟进，原邮件和投递记录保留")
+            return {"state": follow.STOP}
         if action == "review-reopen":
             mb.require(
                 state in ("reviewed", "ignored", "snoozed", "covered")

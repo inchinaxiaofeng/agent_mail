@@ -26,7 +26,16 @@
         typeof payload.instruction === 'string' && payload.instruction.trim() && payload.instruction.length <= 2000 &&
         typeof payload.session === 'string' && typeof payload.work === 'boolean' &&
         Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version','instruction','session','work','confirm'].includes(k));
-      const review = route || ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
+      const follow = owner && !box.observe && payload.confirm === true &&
+        (payload.action === 'review-stop-follow' || (payload.action === 'review-follow' &&
+         typeof payload.criteria === 'string' && payload.criteria.trim() &&
+         typeof payload.session === 'string' && typeof payload.anchor === 'string' &&
+         typeof payload.grant === 'string' && typeof payload.cold === 'boolean' &&
+         (payload.mode === 'track' ? !payload.subject && !payload.body :
+          payload.mode === 'send' && typeof payload.subject === 'string' && typeof payload.body === 'string'))) &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version',
+          'confirm','criteria','session','anchor','grant','mode','cold','subject','body'].includes(k));
+      const review = follow || route || ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
         'review-assign','review-cover','review-reply'].includes(payload.action) && (payload.action !== 'review-reply' ||
           (payload.confirm === true && payload.from_agent === payload.receiver &&
            payload.reply_to === payload.id && !payload.cc));
