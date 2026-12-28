@@ -160,6 +160,38 @@
   background: var(--bg-subtle);
 }
 .live-editor .team-members { background: var(--bg-surface); }
+.live-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.live-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.live-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.live-select, .live-input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.live-select:focus-visible, .live-input:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 1px;
+}
+@media (max-width: 520px) {
+  .live-config-grid { grid-template-columns: 1fr; }
+}
 .live-save { justify-self: end; }
 #live-error, #review-error { color: var(--danger); overflow-wrap: anywhere; }
 .review-reason { font-size: 13px; color: var(--type-question-fg); }

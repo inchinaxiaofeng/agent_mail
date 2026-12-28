@@ -72,7 +72,13 @@ async function exercise(browser, float, narrow = false) {
     if (p.action === "live-settings") {
       const config = target.live_receivers[0];
       assert.equal(p.version, config.version);
-      Object.assign(config, { enabled: p.enabled, peers: p.peers, version: config.version + "a" });
+      Object.assign(config, {
+        enabled: p.enabled,
+        peers: p.peers,
+        ...(p.model ? { model: p.model } : {}),
+        ...(p.reasoning_effort ? { reasoning_effort: p.reasoning_effort } : {}),
+        version: config.version + "a",
+      });
       return route.fulfill({ json: config });
     }
     if (p.action === "review-preview")
