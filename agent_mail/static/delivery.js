@@ -295,7 +295,8 @@ function deliveryControls(mail, {
     info.append(element("strong", "", row.subject || "（无主题）"),
       element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")));
     if (row.reply) info.append(element("small", "mono",
-      (row.receipt === "verified" || row.state === "handled" || row.routed ? "已回复 · " : "回复 ") + row.reply));
+      (row.receipt === "pending" ? "回复待同步 · " : "已回复 · ") + row.reply));
+    if (row.reply && row.state === "handled" && !row.routed) return info;
     if (row.follow_note) {
       info.append(element("span", "review-reason", label(row.state) + " · " + row.follow_note));
       if (row.next_check) info.append(element("small", "", "下次核对 " + timeLabel(row.next_check)));

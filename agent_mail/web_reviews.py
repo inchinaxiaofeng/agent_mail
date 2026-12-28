@@ -124,7 +124,7 @@ def _hash(value):
 
 def _events(path):
     mb.require(not path.is_symlink(), "Unsafe review state")
-    return json.loads(path.read_text())["events"] if path.exists() else []
+    return json.loads(path.read_text(encoding="utf-8"))["events"] if path.exists() else []
 
 
 def _record(store, path, state, **detail):
@@ -331,9 +331,8 @@ def _entries(store):
             state, reply = "uncertain", last["reply"]
         elif mid in acked or mid in archived or replies.is_replied(msg, identity):
             state = "closed"
-        # Delivery/ACK/archival cannot settle a separately approved task.
-        if events and events[-1].get("task"):
-            last = events[-1]
+        # The inbox cursor and a mail receipt do not settle an approved task.
+        if last.get("task") or last.get("routed"):
             state = last["state"]
         timeout = 1800 if last.get("routed") else 420
         if state in ("sending", "assigning") and time.time() - last["at"] > timeout:

@@ -116,7 +116,9 @@ class Follow(unittest.TestCase):
 
     def test_negative_cold_evidence_even_if_model_says_pass(self):
         from types import SimpleNamespace
-        for text in ["空闲但未自动唤醒，未手动，无重复", "非空闲，自动出现，未手动，无重复",
+        for text in ["总台空闲，没自动唤醒，未手动同步，无重复",
+                     "原总台空闲，自动唤醒，未手动同步，无重复提醒，但重复投递两次",
+                     "空闲但未自动唤醒，未手动，无重复", "非空闲，自动出现，未手动，无重复",
                      "空闲，自动唤醒失败，未手动，无重复", "空闲，自动唤醒，手动同步，有重复"]:
             result = json.dumps({"pass":True,"quotes":[text],"summary":"已验证"})
             task = dict(evidence=["a"],plan={"cold":True})

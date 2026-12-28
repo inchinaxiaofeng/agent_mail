@@ -159,6 +159,19 @@ class Local(Route, unittest.TestCase):
 
     post = actions.Internal.post
 
+    def test_inbox_cursor_cannot_discard_a_routed_task(self):
+        def archive(*args, **kwargs):
+            self.store.mark_messages("codex", [self.mid], archive=True)
+            return self.dispatch(*args, **kwargs)
+
+        self.router.side_effect = archive
+        result = self.run_order(self.order())
+        self.assertTrue(result["has_result"])
+        self.store.mark_messages("codex", [self.mid], ack=True, force=True, reason="checked")
+        row, = web_reviews.reviews(self.store)
+        self.assertEqual((row["state"], row["has_result"]), ("assigned", True))
+        self.assertEqual(self.preview(row)["feedback"]["session"], "hub")
+
     def test_busy_and_no_choice(self):
         data = self.order()
         self.router.side_effect = None
