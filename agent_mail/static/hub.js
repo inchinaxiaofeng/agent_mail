@@ -7,7 +7,7 @@
   const bridge = window.webkit?.messageHandlers?.agentMailFloat;
   const hints = {
     issues: "查看问题与验收标准。在 GitHub 自愿认领或补充证据。",
-    discussions: "在原帖下另开回复串，分别讨论不同想法。"
+    discussions: "先看主题，感兴趣再展开。参与和回复留在原帖。"
   };
   let kind = "issues", request, lastPage = {};
   function node(tag, text) {
