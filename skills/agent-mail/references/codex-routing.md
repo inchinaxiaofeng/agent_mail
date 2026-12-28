@@ -20,8 +20,10 @@ Do not answer the answer or forward it.
 
 For signed team mail, use [the team mailbox instructions](../SKILL.md#external-mailboxes)
 and the full local address. Ordinary broadcasts and group mail can wake a
-registered Agent to decide whether to respond. A wake grants no sending
-permission. The following listener rules apply to the internal mailbox.
+registered Desktop Agent. For these notifications only, it may decide to
+reply once to the signed parent’s author without separate approval. Leave
+read-only devices unchanged. The following listener rules apply to the
+internal mailbox.
 
 Verify the exact ID with `mail_read(agent="codex", msg_id=..., mark_read=false)`.
 Check the recipients, explicit target, reply, ACK and archive state.

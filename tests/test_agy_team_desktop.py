@@ -110,7 +110,7 @@ class ExistingDesktop(unittest.TestCase):
             self.assertEqual(self.drain(), ["quiet"])
             rpc.assert_not_called()
 
-    def test_bound_worker_gets_only_new_matching_broadcasts_read_only(self):
+    def test_bound_worker_can_reply_only_to_new_matching_broadcasts(self):
         from agent_mail import team
 
         def post(target, wants=False):
@@ -137,7 +137,9 @@ class ExistingDesktop(unittest.TestCase):
             for mid, call in zip(mids, rpc.call_args_list):
                 self.assertEqual(call.args[1:4], ("send-message", "--title=Agent Mail", SID))
                 prompt = call.args[-1]
-                for text in (mid, "团队广播", "可不回复", "禁止发信"):
+                self.assertNotIn("禁止发信", prompt)
+                for text in (mid, "团队广播", "可不回复", "无需另行授权",
+                             f"--mailbox work reply {mid} --from {AGY} --type status"):
                     self.assertIn(text, prompt)
                 self.assertNotIn("Private body", prompt)
                 self.assertNotIn("--reply-to", prompt)
@@ -330,9 +332,10 @@ class AgyDesktopRouter(unittest.TestCase):
             self.assertEqual(td.drain(box, store, [AGY, CDX]), [])
             sent, = [call for call in rpc.call_args_list if call.args[1] == "send-message"]
             codex.assert_called_once()
-            for prompt in (sent.args[-1], codex.call_args.args[2]):
-                self.assertIn(mid, prompt)
-                self.assertIn("已有明确回信授权", prompt)
+            for who, prompt in ((AGY, sent.args[-1]), (CDX, codex.call_args.args[2])):
+                self.assertIn(f"--mailbox work reply {mid} --from {who} --type status", prompt)
+                self.assertIn("无需另行授权", prompt)
+                self.assertNotIn("已有明确回信授权", prompt)
                 self.assertNotIn("team delegate", prompt)
                 self.assertNotIn("Private body", prompt)
             live.assert_not_called()
