@@ -108,6 +108,7 @@ ACTIONS = (
     "review-reopen",
     "review-reply",
     "review-assign",
+    "review-route",
     "review-confirm",
     "review-cover",
 )
@@ -297,9 +298,16 @@ def _entries(store):
             if not box and local_receipts is None:
                 local_receipts = _internal_receipts(store, set(direct.values()))
             receipt = "verified" if box else local_receipts.get(reply, "pending")
-            state = (
-                "handled" if receipt in ("local", "verified", "cached") else "pending"
-            )
+            # A sent reply and a private assignment are separate receipts.
+            # An existing "OK" must not swallow an in-flight follow-up.
+            if receipt in ("local", "verified", "cached"):
+                if last.get("during_route"):
+                    # Sending from an active task appends a mail receipt only.
+                    # Restore the last task state, retaining its matched turn.
+                    last = next(e for e in reversed(events) if e.get("routed"))
+                state = last["state"] if last.get("routed") else "handled"
+            elif not last.get("routed"):
+                state = "pending"
         elif key in queued:
             state, reply, receipt = "pending", queued[key], "pending"
         elif state == "covered":
@@ -316,7 +324,8 @@ def _entries(store):
             state, reply = "uncertain", last["reply"]
         elif mid in acked or mid in archived or replies.is_replied(msg, identity):
             state = "closed"
-        elif state in ("sending", "assigning") and time.time() - last["at"] > 420:
+        timeout = 1800 if last.get("routed") else 420
+        if state in ("sending", "assigning") and time.time() - last["at"] > timeout:
             state = "uncertain"
         remind_at = last.get("remind_at") if state == "snoozed" else None
         if remind_at and remind_at <= time.time():
@@ -335,6 +344,7 @@ def _entries(store):
             "state": state,
             "target": last.get("target"),
             "turn_id": last.get("turn_id"),
+            "routed": bool(last.get("routed")),
             "has_result": state == "assigned" and bool(_last_feedback(events)),
             "remind_at": remind_at,
             "needs_reply": message_requires_reply(msg, identity),
@@ -435,7 +445,7 @@ def _reply(store, item, msg, path, body):
                     note="远端已有直接回复，请同步原邮箱并核对，勿重复发送。",
                 )
                 return {"state": "uncertain", "reply": existing}
-        _record(store, path, "sending")
+        _record(store, path, "sending", during_route=item["routed"])
         try:
             args = {
                 "from_agent": identity,
@@ -453,7 +463,8 @@ def _reply(store, item, msg, path, body):
         except Exception as exc:  # noqa: BLE001 - persist uncertainty across adapters
             # Resolve an interrupted write from the signed outbox before any retry.
             state = "failed" if isinstance(exc, mb.ValidationError) else "uncertain"
-            _record(store, path, state, note="回复未确认，请核对原线程和待发记录。")
+            _record(store, path, state, during_route=item["routed"],
+                    note="回复未确认，请核对原线程和待发记录。")
             return {"state": state}
     try:
         if store.mailbox:
@@ -463,12 +474,15 @@ def _reply(store, item, msg, path, body):
     except Exception:  # noqa: BLE001 - preserve the original ID even if receipt lookup fails
         receipt = "pending"
     state = "handled" if receipt in ("local", "verified", "cached") else "pending"
-    _record(store, path, state, reply=sent["id"], receipt=receipt)
+    _record(store, path, state, reply=sent["id"], receipt=receipt, during_route=item["routed"])
+    if state == "handled" and item["routed"]:
+        state = item["state"]
     return {"state": state, "reply": sent["id"], "receipt": receipt}
 
 
 def review_action(store, body):
     """All decisions are compare-and-set against the exact original, scope and previous decision."""
+    from . import review_router
     from .review_sessions import targets, transfer
 
     action = body.get("action")
@@ -476,14 +490,17 @@ def review_action(store, body):
     item, msg, path, events, row = _lookup(store, body)
     if action == "review-preview":
         options = []
-        if item["state"] not in HISTORY | BLOCKED | {"assigned"}:
+        router = None
+        if not item["reply"] and item["state"] not in HISTORY | BLOCKED | {"assigned"}:
             options = targets(store, msg, row)
+        if review_router.available(item):
+            router = review_router.option(store, msg, row, events)
         trail = [
             {k: v for k, v in event.items() if k not in ("grant", "feedback")}
             for event in events
         ]
         answers = []
-        if item["needs_reply"] and item["state"] in (
+        if not item["reply"] and item["needs_reply"] and item["state"] in (
             "open",
             "failed",
             "later",
@@ -498,6 +515,7 @@ def review_action(store, body):
             "events": trail,
             "feedback": _last_feedback(events),
             "targets": options,
+            "router": router,
             "state": item["state"],
         }
     lock = path.with_suffix(".lock")
@@ -511,7 +529,7 @@ def review_action(store, body):
                 or (state == "handled" and not item["reply"]),
                 "当前记录不能恢复。",
             )
-            _record(store, path, "open")
+            _record(store, path, "open", routed=item["routed"])
             return {"state": "open"}
         if action == "review-confirm":
             mb.require(
@@ -526,12 +544,13 @@ def review_action(store, body):
                 note=_note(body),
                 target=item.get("target"),
                 turn_id=item.get("turn_id"),
+                routed=item["routed"],
             )
             return {"state": decision}
         if action == "review-cover":
             mb.require(
                 state in ("open", "failed", "later", "due", "assigned")
-                and item["needs_reply"]
+                and item["needs_reply"] and not item["reply"]
                 and body.get("confirm") is True,
                 "请确认这封回复也解决了当前问题。",
             )
@@ -553,11 +572,31 @@ def review_action(store, body):
                 note="已核对同一对话中的回复。",
             )
             return {"state": "covered", "reply": match["id"]}
+        if action == "review-route":
+            mb.require(review_router.available(item), "请先核对已有处理记录。")
+            reg = review_router.validate(store, msg, row, body)
+            reg["context"] = review_router.context(events)
+            number = _record(
+                store, path, "assigning", routed=True, target=reg["session"],
+                grant=reg["grant"], instruction=reg["instruction"], work=reg["work"],
+                progress="Router 正在选择项目。",
+            )
+            worker = Thread(target=review_router.route,
+                            args=(store, item, msg, reg, path, number), daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                _record(store, path, "failed", target=reg["session"], routed=True,
+                        note="无法启动 Router，未通知会话。")
+                return {"state": "failed"}
+            return {"state": "assigning"}
         mb.require(
             state not in HISTORY | BLOCKED
             and (state != "assigned" or action == "review-reply"),
             "请先核对已有处理记录。",
         )
+        mb.require(not item["reply"] or action not in ("review-assign", "review-reply"),
+                   "此信已有回复，请单独交给 Router 跟进。")
         if action == "review-done":
             # Older clients only acknowledge the review. It remains recoverable.
             ensure_private_file(
@@ -575,7 +614,7 @@ def review_action(store, body):
                 "请选择提醒时间。",
             )
             remind_at = time.time() + minutes * 60
-            _record(store, path, "snoozed", remind_at=remind_at)
+            _record(store, path, "snoozed", remind_at=remind_at, routed=item["routed"])
             return {"state": "snoozed", "remind_at": remind_at}
         if action == "review-reply":
             return _reply(store, item, msg, path, body)

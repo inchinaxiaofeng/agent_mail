@@ -22,7 +22,11 @@
       const actor = payload.identity || box?.me;
       const registered = box && (actor === box.me || (box.team && box.identities.includes(actor)));
       const owner = box?.team && actor === box.me && actor.startsWith('human@');
-      const review = ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
+      const route = payload.action === 'review-route' && payload.confirm === true &&
+        typeof payload.instruction === 'string' && payload.instruction.trim() && payload.instruction.length <= 2000 &&
+        typeof payload.session === 'string' && typeof payload.work === 'boolean' &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version','instruction','session','work','confirm'].includes(k));
+      const review = route || ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
         'review-assign','review-cover','review-reply'].includes(payload.action) && (payload.action !== 'review-reply' ||
           (payload.confirm === true && payload.from_agent === payload.receiver &&
            payload.reply_to === payload.id && !payload.cc));

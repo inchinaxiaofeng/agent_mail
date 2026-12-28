@@ -269,6 +269,8 @@ function deliveryControls(mail, {
   };
   const label = state => states[state] || states.open;
   const timeLabel = at => formatExactTime(new Date(at * 1000).toISOString());
+  const isSession = id => typeof id === "string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id);
+  const routing = row => row.routed && row.state === "assigning";
 
   // Invalidate pending list and decision callbacks on navigation. A refresh
   // must not replace a newer detail or the draft the user started there.
@@ -291,15 +293,21 @@ function deliveryControls(mail, {
     const info = element("div", "delivery-info");
     info.append(element("strong", "", row.subject || "（无主题）"),
       element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")));
+    if (row.reply) info.append(element("small", "mono",
+      (row.state === "handled" || row.routed ? "已回复 · " : "回复 ") + row.reply));
     if (ready(row)) {
-      info.append(element("span", "review-reason review-ready", "待确认 · Agent 已返回结果"));
+      info.append(element("span", "review-reason review-ready",
+        row.routed ? "待确认 · Router 已返回汇总" : "待确认 · Agent 已返回结果"));
+      return info;
+    }
+    if (routing(row)) {
+      info.append(element("span", "review-reason", "Router 处理中 · 结果会显示在这里"));
       return info;
     }
     info.append(element("span", "review-reason", label(row.state) + (row.state === "open" ? " · " : " · 原审查原因 · ") + row.reason));
     if (row.remind_at) info.append(element("small", "", "提醒时间 " + timeLabel(row.remind_at)));
     if (row.turn_id && !row.has_result) info.append(element("small", "mono", "目标会话已响应 · 回合 " + row.turn_id));
     if (row.target && !row.has_result) info.append(element("small", "", "目标会话 " + row.target));
-    if (row.reply) info.append(element("small", "mono", "回复 " + row.reply));
     return info;
   }
 
@@ -309,7 +317,7 @@ function deliveryControls(mail, {
   }
 
   // Only poll a read-only detail while the worker is running. Never replace an editor.
-  function watchTransfer(scope, row) {
+  function watchTransfer(scope, row, delay = 2500) {
     const timer = watching = setTimeout(async () => {
       try {
         await reload();
@@ -317,15 +325,40 @@ function deliveryControls(mail, {
         const current = scopes().find(s => s.id === scope.id && s.owner === scope.owner);
         const updated = current?.reviews.find(r => r.id === row.id && r.identity === row.identity);
         if (!updated) return reviews();
-        if (updated.state === "assigning") watchTransfer(current, updated);
-        else await preview(current, updated);
+        const progressChanged = routing(updated) && updated.version !== row.version;
+        if (updated.state !== "assigning" || progressChanged) await preview(current, updated);
+        else watchTransfer(current, updated);
       } catch {
         if (timer === watching) error("review", "进度刷新失败，请返回列表重新核对。");
       }
-    }, 2500);
+    }, delay);
   }
 
-  function showFeedback(feedback) {
+  function sessionLink(parent, session, title, cls) {
+    if (!isSession(session)) return;
+    const link = element("a", "link-btn " + cls, title + " ↗");
+    link.href = "codex://threads/" + session;
+    link.title = session;
+    parent.append(link);
+  }
+
+  function showProjects(parent, projects) {
+    if (!Array.isArray(projects) || !projects.length) return;
+    const list = element("div", "review-projects");
+    for (const project of projects) {
+      if (!project?.label) continue;
+      const section = element("section", "review-project");
+      const bar = element("div", "review-feedback-bar");
+      bar.append(element("strong", "", project.label));
+      sessionLink(bar, project.session, "打开项目会话", "review-project-link");
+      section.append(bar);
+      if (project.summary) section.append(element("pre", "review-summary", project.summary));
+      list.append(section);
+    }
+    if (list.childElementCount) parent.append(list);
+  }
+
+  function showFeedback(feedback, routed) {
     const box = $("review-feedback");
     const header = element("div", "review-feedback-bar");
     const summary = element("pre", "review-summary", feedback.summary);
@@ -339,15 +372,10 @@ function deliveryControls(mail, {
         showToast("请手动复制选中的结论。");
       }
     });
-    header.append(element("strong", "", "Agent 结论"), copy);
-    if (typeof feedback.session === "string" &&
-        /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(feedback.session)) {
-      const link = element("a", "link-btn review-session", "打开 Codex 会话 ↗");
-      link.href = "codex://threads/" + feedback.session;
-      link.title = feedback.session;
-      header.append(link);
-    }
+    header.append(element("strong", "", routed ? "Router 汇总" : "Agent 结论"), copy);
+    sessionLink(header, feedback.session, routed ? "打开 Router 会话" : "打开 Codex 会话", "review-session");
     box.append(header, summary);
+    showProjects(box, feedback.projects);
     if (feedback.truncated) box.append(element("p", "review-reason", "内容已截短，请在原会话查看完整结果。"));
     if (feedback.draft) {
       const draft = element("details", "review-draft");
@@ -371,7 +399,12 @@ function deliveryControls(mail, {
     $("review-thread").disabled = true;
     const result = await request(scope, "review-preview", row, { id: row.id });
     $("review-body").textContent = result?.body || "";
-    if (!result) return;
+    if (!result) {
+      // A project can start between listing and preview. Refresh the version,
+      // retrying only the read-only preview when a newer event is available.
+      if (routing(row)) watchTransfer(scope, row, 250);
+      return;
+    }
     $("review-thread").disabled = false;
     $("review-thread").onclick = () => {
       closeModal("modal-reviews");
@@ -382,18 +415,24 @@ function deliveryControls(mail, {
     const feedback = result.feedback;
     const returned = state === "assigned" && ready(row) && feedback?.summary &&
       feedback.session === row.target && feedback.turn_id === row.turn_id;
-    if (returned || (["handled", "covered"].includes(state) && feedback?.summary)) showFeedback(feedback);
+    if (returned || (["handled", "covered"].includes(state) && feedback?.summary)) {
+      showFeedback(feedback, row.routed || Array.isArray(feedback.projects));
+    }
     if (state === "assigning") watchTransfer(scope, row);
     const events = result.events || [];
     const log = $("review-log");
     log.hidden = !events.length;
     for (const e of events) {
-      log.querySelector("ol").append(element("li", "", [timeLabel(e.at), label(e.state), e.target,
-        e.turn_id, e.remind_at && timeLabel(e.remind_at), e.note, e.reply].filter(Boolean).join(" · ")));
+      const entry = element("li", "", [timeLabel(e.at), e.progress || label(e.state), e.target,
+        e.turn_id, e.remind_at && timeLabel(e.remind_at), e.note, e.reply].filter(Boolean).join(" · "));
+      if (e.instruction) entry.append(element("div", "review-instruction",
+        "给 Router 的要求 · " + (e.work ? "允许项目内修改文件" : "只读") + "\n" + e.instruction));
+      log.querySelector("ol").append(entry);
     }
     const lastEvent = events.at(-1);
     const note = lastEvent?.state === state && lastEvent.note;
-    progress.textContent = returned ? "确认完成会保留结论，不会向发件人发送邮件。" : note || ({
+    progress.textContent = returned ? (row.routed && note ? note + " " : "") +
+      "确认完成会保留结论，不会向发件人发送邮件。" : note || ({
       covered: "已关联同一对话中的回复，没有重复发信。",
       snoozed: "到时会重新显示在待审中。可提前恢复。",
       reviewed: "旧版只记录了已查看。恢复后可继续处理，不会自动唤醒或发送。",
@@ -403,6 +442,14 @@ function deliveryControls(mail, {
       handled: row.receipt === "local" ? "回复已写入本机邮箱。" :
         row.receipt === "cached" ? "回复已在本机缓存的远端记录中找到。" : "处理记录已保存。",
     }[state] || "查看原信不会标为已读，也不会确认或归档。");
+    if (routing(row)) {
+      progress.textContent = lastEvent?.progress || "Router 正在选择项目。处理结果会汇总到这封信。";
+      showProjects(progress, lastEvent?.projects);
+    } else if (state === "uncertain" && row.routed) {
+      // Don't link to a previous dispatch if this one never started a session.
+      const recent = events.findLast(e => e.instruction || e.projects?.length);
+      showProjects(progress, recent?.projects);
+    }
 
     async function decide(action, data = {}) {
       if (pending) return;
@@ -421,7 +468,9 @@ function deliveryControls(mail, {
         tab = done.state === "snoozed" ? "snoozed" :
           ["ignored", "handled", "covered"].includes(done.state) ? "history" : "active";
         reviews();
-        $("review-hint").textContent = done.remind_at ? "将于 " + timeLabel(done.remind_at) + " 重新提醒" :
+        $("review-hint").textContent = action === "route" && done.state === "assigning" ?
+          "已交给 Router。可以关闭窗口，结果会在这里提醒你确认。" :
+          done.remind_at ? "将于 " + timeLabel(done.remind_at) + " 重新提醒" :
           label(done.state) + (done.reply ? " · " + done.reply : "");
       } catch {
         if (epoch === reviewEpoch) error("review", "操作已登记，请刷新核对结果，勿重复提交。");
@@ -470,11 +519,57 @@ function deliveryControls(mail, {
       add("confirm", "已核实处理完成", () => explain("确认完成", "handled"), state !== "assigned");
       add("return", "核实后重新处理", () => explain("确认尚未处理，返回待处理", "open"));
     }
-    if (["open","failed","later","due","assigned"].includes(state)) {
+    const followup = state === "handled" && row.reply;
+    const actionable = ["open","failed","later","due"].includes(state);
+    const router = (returned || followup || actionable) && isSession(result.router?.session) && result.router;
+    if (router) {
+      const action = returned ? "追加要求交给 Router" : followup ? "另交 Router 跟进" : "交给 Router";
+      add("route", action, () => {
+        const input = element("textarea");
+        input.rows = 4;
+        input.maxLength = 2000;
+        input.required = true;
+        input.placeholder = returned ? "例如，补查上次提到的兼容性风险，并汇总验证结果。" :
+          "例如，按项目分别核对这两个 PR，符合条件就准备合并并汇总风险。";
+        if (state === "failed" && row.routed) input.value = events.findLast(e => e.instruction)?.instruction || "";
+        const allow = choice("checkbox", "", "", "允许在选定项目内修改文件", false);
+        allow.firstChild.id = "review-route-work";
+        form("给 Router 的处理要求", input, "确认交给 Router", value => {
+          const instruction = value.trim();
+          if (!instruction || instruction.length > input.maxLength) return;
+          decide("route", {instruction, session:router.session, work:allow.firstChild.checked, confirm:true});
+        });
+        const hint = element("div", "delivery-hint", (router.label || "Router") +
+          (returned ? " 会结合上次结论，" : " 会") + "选择本机已配置的项目，按需新建会话，结果汇总到原信。");
+        hint.id = "review-route-hint";
+        hint.title = router.session;
+        const limits = element("div", "delivery-hint", "默认只读。只执行你写的要求，不会自动回信、推送或合并到远端。");
+        limits.id = "review-route-limits";
+        allow.firstChild.setAttribute("aria-describedby", limits.id);
+        const count = element("small", "review-route-count");
+        const update = () => { count.textContent = input.value.length + " / " + input.maxLength; };
+        input.addEventListener("input", update);
+        update();
+        editor.firstChild.append(count);
+        input.before(hint);
+        const description = [hint.id];
+        if (typeof router.context === "string" && router.context.trim()) {
+          const context = element("pre", "review-summary", router.context);
+          context.id = "review-route-context";
+          context.tabIndex = 0;
+          input.before(element("strong", "", "内部参考 · 请核对"), context);
+          description.push(context.id);
+        }
+        input.setAttribute("aria-describedby", [...description, limits.id].join(" "));
+        input.after(allow, limits);
+        editor.scrollIntoView({block:"nearest"});
+      }, !returned);
+    }
+    if (actionable || state === "assigned") {
       if (row.informational && state !== "assigned") {
-        add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), true);
+        add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), !router);
       }
-      add("reply", returned ? "核对后发送" : "回复", () => {
+      if (!row.reply) add("reply", router || row.routed ? "直接回复 " + row.from : returned ? "核对后发送" : "回复", () => {
         const input = element("textarea");
         input.maxLength = 32000;
         input.rows = 5;
@@ -508,7 +603,7 @@ function deliveryControls(mail, {
           submit.before(edit);
         }
         form("仅回复原发件人 · " + route, input, "核对回复", checkReply);
-      }, !returned && !row.informational);
+      }, !router && !row.routed && !returned && !row.informational);
       if (result.answers?.length) add("cover", "同一对话已答复", () => {
         const select = element("select");
         const body = element("pre", "review-answer");
@@ -524,7 +619,7 @@ function deliveryControls(mail, {
         });
       });
     }
-    if (["open","failed","later","due"].includes(state)) {
+    if (actionable && !row.reply) {
       add("assign", "转交会话", () => {
         const select = element("select");
         select.add(new Option("请选择已登记的会话", ""));
@@ -533,7 +628,9 @@ function deliveryControls(mail, {
           token => decide("assign", {target:token, session:result.targets.find(t=>t.token===token).session, confirm:true}));
       });
       $("review-assign").disabled = !result.targets?.length;
-      if (!result.targets?.length) progress.textContent += " 当前没有符合权限的已登记会话。";
+      if (!router && !result.targets?.length) progress.textContent += " 当前没有符合权限的已登记会话。";
+    }
+    if (actionable) {
       if (!row.informational) add("ignore", "无需回复", () => explain("确认无需回复"));
       add("later", "稍后处理", () => {
         const select = element("select");
@@ -580,7 +677,7 @@ function deliveryControls(mail, {
     const items = rows.map(({scope,row}) => {
       const card = element("section", "review-item delivery-row");
       card.dataset.id = row.id;
-      card.append(reviewInfo(row), button(ready(row) ? "查看结果" : "查看原信", "review-open", () => preview(scope,row)));
+      card.append(reviewInfo(row), button(ready(row) ? "查看结果" : routing(row) ? "查看进度" : "查看原信", "review-open", () => preview(scope,row)));
       return card;
     });
     $("review-list").replaceChildren(...items);
