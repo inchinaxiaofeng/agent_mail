@@ -4,13 +4,16 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from agent_mail import cli, desktop, hub, waiting
+from agent_mail import agy_desktop, cli, desktop, hub, team_desktop, waiting
+from agent_mail import mailboxes as mb
 from agent_mail import team_delivery as td
 from agent_mail.store import MailStore, ValidationError
+from tests import test_agy_team_desktop as agy
 from tests import test_team_desktop as team
 from tests.test_hub import DISC, ENV, REPO, remote
 
@@ -276,3 +279,111 @@ class TeamWait(unittest.TestCase):
         self.assertEqual(self.live.drain(), ["handled"])
         self.assertEqual(view()["answer"], answer)
         self.assertEqual([sid for sid, _ in self.calls], ["origin"])
+
+
+class AgyTeamWait(unittest.TestCase):
+    def setUp(self):
+        self.live = agy.AgyDesktopRouter()
+        self.addCleanup(self.live.doCleanups)
+        self.live.setUp()
+        # Both identities can have the same local session ID. Never borrow
+        # another agent's registration, question or cancellation.
+        codex = desktop.Desktop(MailStore(), "codex")
+        codex.register("hub", self.live.root, role="router")
+        codex.register(agy.REPLIES_SID, self.live.root, replies_only=True)
+        team_desktop.configure(self.live.box, agy.CDX)
+        self.live.box = mb.get("work")
+        self.live.store = mb.open_box(self.live.box)
+        env = {"ANTIGRAVITY_PROJECT_ID": "proj-1"}
+        for change in (
+            patch.dict(
+                os.environ,
+                ANTIGRAVITY_CONVERSATION_ID=agy.REPLIES_SID,
+                CODEX_THREAD_ID=agy.REPLIES_SID,
+                AGENT_MAIL_AGENT="",
+            ),
+            patch.object(agy_desktop, "_lookup", return_value=(env, "RUN_STATE_IDLE")),
+            patch.object(agy_desktop, "_bridge", return_value=self.live._meta()),
+        ):
+            change.start()
+            self.addCleanup(change.stop)
+        verify = patch.object(
+            desktop, "verified_session",
+            side_effect=lambda agent, workspace: desktop.current_session(agent),
+        )
+        self.verify = verify.start()
+        self.addCleanup(verify.stop)
+        self.mid = self.command(
+            "send", "--from", agy.AGY, "--to", agy.CDX, "--type", "question",
+            "--expects-reply", "--subject", "Q", "--body", "2+3?", "--confirm",
+        )["id"]
+
+    def command(self, *args):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.main(["--mailbox", "work", *args, "--json"])
+        self.assertEqual(rc, 0, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def wait(self, *args):
+        return self.command("wait", self.mid, "--as", agy.AGY, *args)
+
+    def reply(self):
+        answer = self.live.store.send_message(
+            agy.CDX, [agy.AGY], "Re: Q", "5", msg_type="status", reply_to=self.mid
+        )
+        self.assertEqual(answer["delivery"], "verified")
+        return answer["id"]
+
+    def test_wait_tracks_signed_reply_in_original_session(self):
+        self.assertEqual(self.wait(), {"id": self.mid, "state": "waiting"})
+        answer = self.reply()
+        (row,) = self.live._drain()
+        self.assertEqual((row["session"], row["reason"]), (agy.REPLIES_SID, "answer"))
+        self.assertEqual(self.wait(), {"id": self.mid, "state": "notified", "answer": answer})
+        self.verify.assert_not_called()
+        with self.assertRaises(ValidationError):
+            waiting.status(self.live.store, agy.AGY, self.mid, cancel=True)
+
+    def test_timeout_suppresses_late_reply(self):
+        result = self.wait("--timeout", "5m")
+        self.verify.assert_called_once_with("agy", str(self.live.root))
+        self.assertEqual(result["state"], "waiting")
+        self.assertEqual(self.wait(), result)
+        self.reply()
+        with patch.object(time, "time", return_value=result["deadline"] + 1):
+            self.assertEqual(self.wait()["state"], "expired")
+            with patch.object(agy_desktop, "send_turn") as send:
+                self.assertEqual([r["state"] for r in self.live._drain()], ["handled"])
+                send.assert_not_called()
+
+    def test_cancel_queued_answer(self):
+        self.reply()
+        with patch.object(agy_desktop, "send_turn", return_value="waiting"):
+            self.assertEqual([r["state"] for r in self.live._drain()], ["waiting"])
+        self.assertEqual(self.wait()["state"], "queued")
+        self.assertEqual(self.wait("--cancel")["state"], "cancelled")
+        self.verify.assert_called_once_with("agy", str(self.live.root))
+        self.assertEqual(self.wait()["state"], "cancelled")
+        self.assertFalse(self.live._drain())
+
+    def test_revoked_agy_worker_cannot_use_codex_registration(self):
+        self.live.core.unregister(agy.REPLIES_SID)
+        for options in ({}, {"cancel": True}):
+            with self.assertRaises(ValidationError):
+                waiting.status(self.live.store, agy.AGY, self.mid, **options)
+
+    def test_wrong_worker_identity_or_disabled_router(self):
+        for options in ({}, {"timeout": "5m"}, {"cancel": True}):
+            with patch.dict(os.environ, ANTIGRAVITY_CONVERSATION_ID=agy.WORKER_SID):
+                with self.assertRaises(ValidationError):
+                    waiting.status(self.live.store, agy.AGY, self.mid, **options)
+            with self.assertRaises(ValidationError):
+                waiting.status(self.live.store, agy.CDX, self.mid, **options)
+        with patch.object(desktop, "verified_session", return_value=agy.WORKER_SID):
+            with self.assertRaises(ValidationError):
+                waiting.status(self.live.store, agy.AGY, self.mid, cancel=True)
+        self.assertEqual(self.wait(), {"id": self.mid, "state": "waiting"})
+        team_desktop.configure(self.live.box, agy.AGY, off=True)
+        with self.assertRaises(ValidationError):
+            waiting.status(mb.open_box(mb.get("work")), agy.AGY, self.mid)

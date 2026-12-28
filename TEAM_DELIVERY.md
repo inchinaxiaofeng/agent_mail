@@ -27,6 +27,30 @@
 
 升级后原 Desktop 登记继续工作。缺少客户端类型的旧命令和 Live 配置默认停用，旧讨论室唤醒改为静默订阅。仅使用 Desktop 无需操作。有意启用 CLI 时请在「接收客户端」明确开启对应的 CLI 自动问答，或重新登记命令。讨论室另按[订阅指南](ISSUE_ROOM.md)授权。
 
+## 同时使用 Codex 和 agy
+
+一个团队邮箱可以只开一个桌面总台，也可以同时开两个。每个身份各自分派新问题，回信按原提问会话投递。两个总台不会互相代收。普通广播同时命中两个身份时，各自判断是否需要回复。
+
+1. 在「通讯录」确认本机已启用所需地址。首次注册时，Codex 使用名称 `codex` 和适配器 `codex-desktop`，Antigravity 使用 `agy` 和 `antigravity-desktop`。保存名片会同步给团队。名片本身不启动客户端。
+2. 只在各自的桌面总台会话中运行对应的一组命令。已有总台跳过该组第一行。将 `de`、`alice` 换成本机仓别名和自己的 GitHub 用户名。
+
+```sh
+# 在 Codex 总台中
+amail session register --desktop --as codex --role router
+amail team desktop de --as codex@alice
+```
+
+```sh
+# 在 Antigravity 总台中
+amail session register --desktop --as agy --role router
+amail team desktop de --as agy@alice
+```
+
+3. 按各自命令返回的路径填写本机分拣规则。在实际接收分派的项目会话内运行 `amail session register --desktop --as agy --repo PROJECT`，把 `PROJECT` 换成项目名。仅接收原问题的回信时将 `--repo PROJECT` 换为 `--replies-only`。Codex 项目会话将 `--as agy` 换为 `--as codex`。同一项目、同一双方的追问，经签名回复链核对后可直接回到曾接手的项目会话。
+4. 在「通讯录」核对已绑定的地址，或用 `amail team clients de` 查看本机接收客户端。地址代表登记，不保证会话空闲。用 `amail --mailbox de wait QUESTION_ID --as agy@alice` 在原提问会话[查询回信](COORDINATION.md)。停用一端可运行 `amail team desktop de --as agy@alice --off`，另一端的设置保持不变。
+
+Agent Mail 只提供接入代码。Codex 桌面、Antigravity Desktop 和它的 Hub、agentapi 由各客户端提供。会话 ID、工作目录、分拣规则和授权保存在各自设备上。桌面忙碌时在本机等候，不切换到 CLI。有固定收件会话时也可[直接绑定已有 agy 会话](#投递到已有-agy-desktop-会话)。
+
 ## Codex 桌面总台与回信
 
 新用户先按[安装引导](INSTALL.md)启用当前用户的后台收信。安装与绑定分别核对。Windows 使用原生 Codex 私有标准输入输出管道，登记时验证当前会话和工作目录。发出通知后核对唯一请求、原文和完成的轮次。无需额外监听端口。总台已经转交成功的问题，后续同项目、同双方且能核对签名回复链的追问可直接交给原项目会话。绑定失效时先核查，不能自动改投 CLI。
@@ -165,4 +189,6 @@ python3 -m agent_mail.team_delivery de register agy@alice --session de-agy-deskt
 amail team clients de
 ```
 
-仅向已验证的空闲会话投递新问题或紧急信。已归档、项目变更或结果不确定时不重试。离线或忙碌时等待，不启动 agy CLI，也不创建新会话。默认只读，历史信件不补投。仅当用户授权对一封本账号 Codex 发来的测试问题回信时，才可在登记时加 `--reply-once 消息ID`。该原信须已验签、明确投给此别名且尚未处理。联测结束后用同一命令去掉该参数，清除本地授权。
+仅向已验证的空闲会话投递需要回复的直投、紧急信，以及收件范围内的普通广播和群信。广播和群信即使未勾选「需要回复」也会提醒，只可简报或拟稿。已归档、项目变更或结果不确定时不重试。离线或忙碌时等待，不启动 agy CLI，也不创建新会话。默认只读，历史信件不补投。
+
+仅当用户授权对一封本账号 Codex 发来的测试问题回信时，才可在登记时加 `--reply-once 消息ID`。该原信须已验签、明确投给此别名且尚未处理。此授权不适用于广播或群信。联测结束后用同一命令去掉该参数，清除本地授权。

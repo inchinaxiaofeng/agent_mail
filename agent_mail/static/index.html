@@ -488,8 +488,7 @@
         <button class="icon-btn modal-close" type="button" data-close-modal="modal-live" aria-label="关闭">&times;</button>
       </div>
       <div class="modal-body">
-        <p class="delivery-hint">仅处理白名单内发件人的新信。直投须勾选「需要回复」。收到普通广播或群信时，Agent 自行决定是否回复。关闭后保留白名单。</p>
-        <p class="delivery-hint">Desktop 接收桌面会话投递。开启 CLI 自动问答会另起本机模型进程，消耗模型额度。仅处理授权发件人新发的需回复直邮。关闭后保留白名单。</p>
+        <p class="delivery-hint">Desktop 投递到已登记的桌面会话。CLI 自动问答需单独开启，会启动本机模型并消耗额度。CLI 只处理白名单内发件人的新信。直投须勾选「需要回复」，普通广播和群信由 Agent 判断是否回复。关闭 CLI 后保留白名单。</p>
         <div id="live-list"></div>
         <div id="live-error" role="alert" hidden></div>
       </div>

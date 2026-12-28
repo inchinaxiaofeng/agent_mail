@@ -118,9 +118,25 @@ class BackgroundSync(unittest.TestCase):
             self.assertTrue(record["watching"])
             self.assertEqual(record["last_sync"], 123)
             self.assertEqual(record["desktop"], "codex@alice")
+            self.assertEqual(record["routers"], {"codex": "codex@alice"})
             self.assertNotIn("private", json.dumps(record))
             self.assertFalse(runtime.describe(dict(box, autosync=False), runtime.owner())["watching"])
         self.assertFalse(runtime.describe(box, runtime.owner())["watching"])
+
+    def test_router_status_is_per_identity_and_redacts_private_bindings(self):
+        box = dict(alias="team", store_id="A"*26,
+                   agy_router={"identity": "agy@alice", "router": "private-agy"})
+        agy = runtime.describe(box, None)
+        self.assertIsNone(agy["desktop"])
+        self.assertEqual(agy["routers"], {"agy": "agy@alice"})
+        box["codex_router"] = {"identity": "codex@alice", "router": "private-codex"}
+        both = runtime.describe(box, None)
+        self.assertEqual(both["desktop"], "codex@alice")
+        self.assertEqual(both["routers"], {"codex": "codex@alice", "agy": "agy@alice"})
+        self.assertNotIn("private", json.dumps(both))
+        observer = runtime.describe(dict(box, observe=True), None)
+        self.assertEqual(observer["routers"], {})
+        self.assertIsNone(observer["desktop"])
 
     @unittest.skipIf(os.name == "nt", "POSIX only")
     def test_never_replace_job_in_another_home(self):

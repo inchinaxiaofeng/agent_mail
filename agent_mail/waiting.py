@@ -38,14 +38,14 @@ def _matches(msg, mid, tid, sender, receiver):
 def _status(store, agent, mid, cancel, timeout):
     box = store.mailbox
     if box:
-        cfg = box.get("codex_router") or {}
+        desktop_agent, cfg = team_desktop._config(box, agent)
         mb.require(
-            mb.team(box) and agent.startswith("codex@") and cfg.get("identity") == agent,
+            mb.team(box) and cfg,
             "该邮箱未启用当前身份的 Desktop 回信路由",
         )
         scope = _scope(box, agent)
         path = mb.config().parent / "receivers.sqlite3"
-        registry = team_desktop.registry()
+        registry = team_desktop.registry(desktop_agent)
     else:
         mb.require(agent in desktop.ENV, "请选择内部 Desktop 身份")
         registry = desktop.Desktop(store, agent, readonly=True)

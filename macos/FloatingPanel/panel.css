@@ -115,8 +115,8 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 .search-box {flex:1;min-width:0}
 .search-input {height:28px;padding-left:30px;border:1px solid var(--border-subtle);background:var(--bg-subtle);font-size:12px;border-radius:10px}
 #filter-unread-btn {height:27px;min-width:46px;justify-content:center}
-#filter-unread-btn:not([aria-pressed=true]),#btn-refresh-mail {background-color:var(--am-field);color:var(--text-secondary)}
-#filter-unread-btn[aria-pressed=true] {background:var(--am-segment);color:var(--accent-text);border-color:var(--accent)}
+#filter-unread-btn:not([aria-pressed=true]),#am-archived,#btn-refresh-mail {background-color:var(--am-field);color:var(--text-secondary)}
+#filter-unread-btn[aria-pressed=true],#am-archived[aria-pressed=true] {background:var(--am-segment);color:var(--accent-text);border-color:var(--accent)}
 #mail-list {padding:0 13px 13px}
 #mail-list .msg-card {margin:0;padding:9px 11px;border-radius:13px;border:1px solid var(--am-stroke);
   gap:3px;min-width:0;background:var(--am-card);transition:border-color .14s}

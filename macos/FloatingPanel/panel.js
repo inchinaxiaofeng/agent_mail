@@ -27,11 +27,18 @@
   for (const [key,label] of Object.entries(labels)) {
     const original = q('[data-nav="mail:'+key+'"]');
     const b = document.createElement('button');
-    b.textContent=label;
     b.id='am-'+key;
-    if (['attention','inbox'].includes(key)) b.append(document.createElement('small'));
+    if (key === 'archived') {
+      b.className = 'icon-btn icon-btn-sm';
+      b.title = label;
+      b.setAttribute('aria-label', label);
+      b.append(original.querySelector('svg')?.cloneNode(true) || label);
+    } else {
+      b.textContent=label;
+      if (['attention','inbox'].includes(key)) b.append(document.createElement('small'));
+      nav.append(b);
+    }
     b.onclick=() => { $('btn-thread-back').click(); original.click(); };
-    nav.append(b);
     buttons[key] = [b,original];
   }
   if ($('room') && $('btn-room')) {
@@ -61,7 +68,7 @@
   $('am-compose').before(reviews);
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
-  toolbar.append($('filter-unread-btn'),$('btn-refresh-mail'));
+  toolbar.append($('filter-unread-btn'),buttons.archived[0],$('btn-refresh-mail'));
   $('filter-unread-btn').textContent='未读';
   $('mail-search-input').placeholder='搜索主题、正文或发件人';
   $('btn-refresh-mail').title='刷新邮件';
@@ -172,7 +179,8 @@
     for(const [k,[b]] of Object.entries(buttons)){
       b.setAttribute('aria-pressed',String(active===k));
       const n=k==='inbox'?unread:attention;
-      if(b.lastElementChild) b.lastElementChild.textContent=n>0?Math.min(99,n)+(n>99?'+':''):'';
+      const badge = b.querySelector('small');
+      if(badge) badge.textContent=n>0?Math.min(99,n)+(n>99?'+':''):'';
     }
     $('am-status').textContent=root.classList.contains('am-offline')?'离线':folded&&unread?unread+' 未读':'';
     $('am-fold').title=folded?'展开':'折叠';

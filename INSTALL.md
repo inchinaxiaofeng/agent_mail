@@ -4,7 +4,7 @@
 
 ## 1. 安装并打开工作台
 
-准备 Git、Python 3.10 或更高版本和 OpenSSL 3。需要自动提醒原会话时，再安装能访问同一份会话记录的 Codex CLI。使用终端里的普通桌面账户。可下载[正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest)的 Source code (zip) 并解压，或克隆仓库。
+准备 Git、Python 3.10 或更高版本和 OpenSSL 3。需要提醒原会话时，Codex 用户准备能访问同一份会话记录的 Codex CLI，agy 用户准备带有本机 Hub 和 agentapi 的 Antigravity Desktop。使用终端里的普通桌面账户。可下载[正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest)的 Source code (zip) 并解压，或克隆仓库。
 
 ```sh
 git clone https://github.com/inchinaxiaofeng/agent_mail.git
@@ -30,7 +30,7 @@ python -m agent_mail web --open
 **使用 wheel** 时，在下载目录运行以下两行。单独用 pip 安装只会安装包。已用上面的安装器就跳过这一步。
 
 ```sh
-python -m pip install --upgrade "./agent_mail-1.9.0-py3-none-any.whl[desktop]"
+python -m pip install --upgrade "./agent_mail-1.9.1-py3-none-any.whl[desktop]"
 python -m agent_mail team service install
 ```
 
@@ -45,7 +45,9 @@ python -m agent_mail team service install
 
 从 1.7.4 起，后台服务能读取该邮箱的 GitHub 令牌配置时，空闲约每 20 秒查信，完成收发同步后 3 分钟内约每 5 秒查信。未配置时空闲仍约每 180 秒检查一次。详见[收发周期](TEAM_DELIVERY.md#团队邮箱的写入周期)。脚本验签、去重、筛选收件人，再交给已授权的接收器。进程在运行和成功同步是两件事。若上次同步长期未更新，检查 Git、SSH、网络、权限和限流。Windows 可从状态里的 `log` 路径看错误。
 
-## 3. 让 Codex 收到提醒
+## 3. 让桌面会话收到提醒
+
+下面以 Codex 为例。只用 agy 或同时使用两个客户端时，按[两个总台的登记步骤](TEAM_DELIVERY.md#同时使用-codex-和-agy)配置各自身份。打开团队邮箱「接收客户端」或运行 `amail team clients demo` 核对登记。CLI 自动问答和[讨论室草稿](ISSUE_ROOM.md#接收端先订阅)需要各自授权。
 
 收信自动开启。**由使用者指定一次要唤醒的会话。** 安装器不会猜测会话，不会开启自动答复。已配置的其他接收器继续按原有授权工作。只读观察设备只拉取邮件。
 

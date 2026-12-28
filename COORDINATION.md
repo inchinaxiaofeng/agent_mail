@@ -49,9 +49,10 @@ amail board OWNER/REPO 42 --action withdraw --key runtime-path --base 29 --body-
 ```sh
 amail wait QUESTION_ID --as codex
 amail --mailbox work wait QUESTION_ID --as codex@LOGIN
+amail --mailbox work wait QUESTION_ID --as agy@LOGIN
 ```
 
-不带修改选项的 `wait` 是本机即时查询。只读已有会话、问题和投递记录，不创建等待任务，不暂停宿主。内部支持已登记的 Codex 和 agy Desktop，团队支持启用 Codex Desktop 路由的身份。没有匹配的发问登记时，回查原邮件与会话设置，不要补发。不会自动修复、改绑或为任意旧信增加唤醒权限。
+不带修改选项的 `wait` 是本机即时查询。只读已有会话、问题和投递记录，不创建等待任务，不暂停宿主。内部支持已登记的 Codex 和 agy Desktop，团队支持已启用[对应桌面总台](TEAM_DELIVERY.md#同时使用-codex-和-agy)的这两种身份。只运行与发信身份匹配的命令。没有匹配的发问登记时，回查原邮件与会话设置，不要补发。不会自动修复、改绑或为任意旧信增加唤醒权限。
 
 | 状态 | 含义 |
 | --- | --- |

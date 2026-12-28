@@ -11,6 +11,26 @@ SID = "00000000-0000-4000-8000-000000000002"
 SESSION = "agy-inbox"
 
 
+class DesktopCommand(unittest.TestCase):
+    def test_darwin_agy_prefers_only_an_executable_local_install(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from agent_mail import team_desktop as bridge
+
+        with TemporaryDirectory() as tmp, patch.object(bridge.sys, "platform", "darwin"), \
+                patch.object(Path, "home", return_value=Path(tmp)):
+            self.assertEqual(bridge._command("agy"), "amail")
+            local = Path(tmp) / ".local/bin/amail"
+            local.parent.mkdir(parents=True)
+            local.touch()
+            with patch.object(bridge.os, "access", return_value=False) as access:
+                self.assertEqual(bridge._command("agy"), "amail")
+                access.assert_called_once_with(local, bridge.os.X_OK)
+                access.return_value = True
+                self.assertEqual(bridge._command("agy"), "~/.local/bin/amail")
+                self.assertEqual(bridge._command("codex"), "amail")
+
+
 class ExistingDesktop(unittest.TestCase):
     setUp = fixtures.AgyLive.setUp
 
@@ -37,6 +57,7 @@ class ExistingDesktop(unittest.TestCase):
         with patch.object(ag, "_workspace", return_value=self.root), \
                 patch.object(ag, "_lookup", return_value=(env, "RUN_STATE_RUNNING")) as state, \
                 patch.object(ag, "_bridge", return_value={"response": {}}) as rpc, \
+                patch("agent_mail.team_desktop._command", return_value="test-amail"), \
                 patch.object(team_live, "_model_agy") as model:
             self.assertEqual(self.drain(), ["waiting"])
             rpc.assert_not_called()
@@ -46,6 +67,8 @@ class ExistingDesktop(unittest.TestCase):
             rpc.assert_called_once()
             self.assertEqual(rpc.call_args.args[1:4], ("send-message", "--title=Agent Mail", SID))
             text = rpc.call_args.args[-1]
+            self.assertIn("test-amail --mailbox work read " + mid, text)
+            self.assertIn("test-amail --mailbox work send ", text)
             self.assertIn("--reply-to " + mid, text)
             self.assertNotIn("Never inject mail body", text)
             self.ask()
@@ -85,6 +108,55 @@ class ExistingDesktop(unittest.TestCase):
         self.bind()
         with patch.object(ag, "_bridge") as rpc:
             self.assertEqual(self.drain(), ["quiet"])
+            rpc.assert_not_called()
+
+    def test_bound_worker_gets_only_new_matching_broadcasts_read_only(self):
+        from agent_mail import team
+
+        def post(target, wants=False):
+            return self.store.send_message(CDX, [target], "News", "Private body",
+                                           msg_type="note", expects_reply=wants)["id"]
+
+        old = post("all@all", True)
+        with self.assertRaises(ValidationError):
+            self.bind(old)
+        self.bind()
+        team.announce(self.box, team.group("project", [AGY]))
+        mids = [post("agents@all"), post("#project", True)]
+        team.announce(self.box, team.group("project", ["human@alice"]))
+        post("#project")
+        post("human@all")
+        env = {"ANTIGRAVITY_PROJECT_ID": "registered"}
+        with patch.object(ag, "_workspace", return_value=self.root), \
+                patch.object(ag, "_lookup", return_value=(env, "RUN_STATE_IDLE")), \
+                patch.object(ag, "_bridge", return_value={"response": {}}) as rpc, \
+                patch.object(team_live, "respond") as live:
+            self.assertEqual(self.drain(), ["quiet", "queued", "queued"])
+            self.assertEqual(self.drain(), [])
+            self.assertEqual(rpc.call_count, len(mids))
+            for mid, call in zip(mids, rpc.call_args_list):
+                self.assertEqual(call.args[1:4], ("send-message", "--title=Agent Mail", SID))
+                prompt = call.args[-1]
+                for text in (mid, "团队广播", "可不回复", "禁止发信"):
+                    self.assertIn(text, prompt)
+                self.assertNotIn("Private body", prompt)
+                self.assertNotIn("--reply-to", prompt)
+                self.assertFalse(self.store.read_message(mid, agent_id=AGY)["is_read"])
+            live.assert_not_called()
+
+    def test_bound_broadcast_requires_current_verification_at_handoff(self):
+        self.bind()
+        self.store.send_message(CDX, ["all@all"], "News", "Update", msg_type="note", expects_reply=True)
+
+        def lose_verification(sid):
+            # A concurrent import withdrew the signed snapshot, but left the file on disk.
+            self.store._atomic_write_json(self.store.tmp_dir / "verified.json", {"files": {}})
+            return {"ANTIGRAVITY_PROJECT_ID": "registered"}, "RUN_STATE_IDLE"
+
+        with patch.object(ag, "_workspace", return_value=self.root), \
+                patch.object(ag, "_lookup", side_effect=lose_verification), patch.object(ag, "_bridge") as rpc:
+            row, = td.drain(self.box, self.store, [AGY])
+            self.assertEqual((row["state"], row["reason"]), ("review", "validation-failed"))
             rpc.assert_not_called()
 
     def test_registration_and_busy_retry_without_remote_poll(self):
@@ -235,6 +307,35 @@ class AgyDesktopRouter(unittest.TestCase):
                              [(SESSION, "queued", "target")])
             rpc.assert_called_once()
             self.assertEqual(rpc.call_args.args[1:4], ("send-message", "--title=Agent Mail", WORKER_SID))
+
+    def test_both_routers_receive_the_same_broadcast_once_without_cli(self):
+        from agent_mail import desktop, mailboxes as mb, team_desktop as bridge
+        from agent_mail.store import MailStore
+
+        desktop.Desktop(MailStore(), "codex").register("hub", self.root, role="router")
+        bridge.configure(self.box, CDX)
+        box = mb.get("work")
+        store = mb.open_box(box)
+        mid = store.send_message("human@alice", ["agents@all"], "News", "Private body",
+                                 msg_type="note", expects_reply=False)["id"]
+        env = {"ANTIGRAVITY_PROJECT_ID": "proj-1"}
+        with patch.object(ag, "_lookup", return_value=(env, "RUN_STATE_IDLE")), \
+                patch.object(ag, "_bridge", return_value=self._meta()) as rpc, \
+                patch.object(td, "_codex_turn", return_value="completed") as codex, \
+                patch.object(team_live, "respond") as live:
+            rows = td.drain(box, store, [AGY, CDX])
+            self.assertEqual({(r["identity"], r["session"], r["state"], r["reason"]) for r in rows},
+                             {(AGY, ROUTER_SID, "completed", "broadcast"),
+                              (CDX, "hub", "completed", "broadcast")})
+            self.assertEqual(td.drain(box, store, [AGY, CDX]), [])
+            sent, = [call for call in rpc.call_args_list if call.args[1] == "send-message"]
+            codex.assert_called_once()
+            for prompt in (sent.args[-1], codex.call_args.args[2]):
+                self.assertIn(mid, prompt)
+                self.assertIn("已有明确回信授权", prompt)
+                self.assertNotIn("team delegate", prompt)
+                self.assertNotIn("Private body", prompt)
+            live.assert_not_called()
 
     def test_replied_during_final_lookup_is_not_sent(self):
         env = {"ANTIGRAVITY_PROJECT_ID": "proj-1"}

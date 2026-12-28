@@ -180,7 +180,10 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
       }));
     } else if (box.autosync) parts.push("等待首次同步");
-    if (!box.observe) parts.push(state.desktop ? "已绑定 " + state.desktop : "未绑定 Codex 总台");
+    if (!box.observe) {
+      const routers = state.routers ? Object.values(state.routers) : [state.desktop].filter(Boolean);
+      parts.push(routers.length ? "已绑定 " + routers.join("、") : "未绑定桌面总台");
+    }
     return parts.join(" · ");
   }
   function renderScope() {

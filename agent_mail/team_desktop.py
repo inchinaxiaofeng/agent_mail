@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from datetime import datetime
@@ -276,7 +277,12 @@ def delegate(box, identity, mid, worker):
     return {"id": mid, "delegated": True}
 
 
-def _command():
+def _command(agent="codex"):
+    if agent == "agy" and sys.platform == "darwin":
+        # Desktop shells may omit the per-user install directory from PATH.
+        local = Path.home() / ".local/bin/amail"
+        if local.is_file() and os.access(local, os.X_OK):
+            return "~/.local/bin/amail"
     if sys.platform != "win32":
         return "amail"
     # Login shortcuts use pythonw.exe. A Desktop turn needs a console and
@@ -296,7 +302,7 @@ def dispatch(box, event, reason):
     sessions = registry(agent).sessions()
     entry = sessions.get(sid)
     mb.require(entry, "Session revoked")
-    amail = "~/.local/bin/amail" if agent == "agy" and sys.platform == "darwin" else _command()
+    amail = _command(agent)
     cmd = f"{amail} --mailbox {box['alias']} check {mid} --as {identity}"
     if reason in ("router", "broadcast"):
         info = _workspace(box, identity) / "ROUTER_INFO.md"

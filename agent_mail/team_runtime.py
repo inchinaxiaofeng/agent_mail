@@ -83,12 +83,19 @@ def lease(auto, aliases):
 
 def describe(box, state):
     """Local health only. Do not expose session IDs, credentials or mail content."""
+    from .team_desktop import ROUTER_KEYS
+
     alias = box["alias"]
     selected = bool(state and (not state["only"] or alias in state["only"]))
     root = mb.location(box["store_id"]) / "tmp"
-    router = box.get("codex_router") or {}
+    # Keep the original Codex-only field for older Web and Float clients.
+    routers = {
+        agent: box[key]["identity"]
+        for agent, key in ROUTER_KEYS.items()
+        if not box.get("observe") and (box.get(key) or {}).get("identity")
+    }
     result = dict(watching=bool(selected and box.get("enabled") and box.get("autosync")),
-                  desktop=router.get("identity") if not box.get("observe") else None)
+                  desktop=routers.get("codex"), routers=routers)
     for filename, key in (("last-sync.json", "last_sync"), ("last-route.json", "last_route")):
         try:
             record = json.loads((root / filename).read_text(encoding="utf-8"))
