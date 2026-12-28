@@ -115,7 +115,7 @@ amail mailbox enable partner
 
 ### 每人独立配置 GitHub 认证
 
-每人使用自己的 GitHub 身份和获准访问该仓的令牌。只需要目标仓 Metadata 读取权限，Git 收发继续用各自的 SSH。配置保存在本机，仓库成员不会自动获得别人的令牌。以下命令用本机别名 `ppt` 举例，按实际别名替换。
+每人使用自己的 GitHub 身份和获准访问该仓的令牌。邮件同步只需要目标仓 Metadata 读取权限，Git 收发继续用各自的 SSH。通过本机网页、浮窗或命令行浏览同仓讨论，需要对应仓库的 Issues 和 Discussions 读取权限。可用 [amail hub ALIAS access](GITHUB_HUB.md) 单独检查 Issues 和 Discussions。配置保存在本机，仓库成员不会自动获得别人的令牌。以下命令用本机别名 `ppt` 举例，按实际别名替换。
 
 - 当前进程已注入 `GITHUB_TOKEN` 时，执行 `amail mailbox auth ppt`，通过一次仓库元数据核验后，只给这个邮箱启用该环境变量。运行时变量缺失则沿用原匿名检查。已提供的令牌被拒绝时，停止当次操作。
 - macOS 后台同步和网页服务推荐 `amail mailbox auth ppt --keychain`。从当前进程读取 `GITHUB_TOKEN`，若没有则在终端隐藏输入。先核对仓库名、编号、私有状态与 main，再存入当前用户的登录钥匙串。仅保存凭据来源到本机邮箱配置。无法读取已配置的钥匙串时会停止当次操作。更新令牌可重新执行相同命令。

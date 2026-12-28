@@ -10,7 +10,11 @@
 
 **[macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)**　分组核对 48 项功能，可用 PowerShell 统计通过数。
 
+**1.9.6**　团队邮箱可在接入时或「通讯录 → GitHub 协作权限」中分别设置 Discussions 和 Issues。只试读选中的列表，检查失败保留原设置。[配置方法](GITHUB_HUB.md#设置本机协作权限)
+
 **1.9.5**　[人工审查](REVIEW.md)分开显示邮件回复和任务进度。可以让 Router 选择项目、开会话并把处理结果汇总到原信，也可以让原负责会话持续跟进已批准的问题。
+
+**1.9.4**　[GitHub 讨论室](GITHUB_HUB.md)可复用已挂载团队邮箱的读取权限。命令行用 `amail hub ALIAS access` 分别检查 Issue 和 Discussion，网页和浮窗输入同一仓库的完整名称即可。
 
 **1.9.3**　[GitHub 讨论室](GITHUB_HUB.md)保留 Issue 和 Discussion，移除 Git 分支管理。修复从灵动岛打开待审时列表比角标慢一次刷新的问题。
 

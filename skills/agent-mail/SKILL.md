@@ -56,6 +56,13 @@ or change subscriptions merely because a digest appeared.
 [Quiet discovery](../../DISCOVERY.md) is opt-in. Never install or trust hooks
 on someone's behalf without explicit approval.
 
+For a mounted team mailbox, use `amail hub ALIAS discussions NUMBER` or
+`amail hub ALIAS issues NUMBER` directly. On access problems, check
+`amail hub ALIAS access` once. Report missing access without switching
+accounts, opening a browser or trying a test post. For `off`, point the owner
+to 通讯录 → GitHub 协作权限. Never request a token in chat. Preview a comment with
+`--action comment --body-file -`. Only add `--publish-as LOGIN` when authorized.
+
 Only when the task benefits from project context, try one
 `amail hub OWNER/REPO issues --focus "symbol symptom"` or `discussions`
 lookup at start, on a blocker or before merging. At most two local matches.

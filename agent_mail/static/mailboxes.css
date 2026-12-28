@@ -144,3 +144,12 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
 .mb-isolated-info {padding:12px 16px;font-size:13px;color:var(--text-secondary);max-height:40%;overflow:auto}
 .mb-isolated-info h3 {margin:10px 0 4px;color:var(--text-primary)}
 #quarantine-body {overflow:auto;white-space:pre-wrap;padding:14px 16px;border-top:1px solid var(--border);user-select:text}
+
+#team-hub { align-self:flex-start }
+.hub-intro, .hub-result, .hub-setup { margin:0; font-size:13px; line-height:1.55; color:var(--text-secondary); overflow-wrap:anywhere }
+.hub-choice { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:13px; font-weight:600 }
+.hub-choice select { min-width:130px; max-width:100% }
+.hub-result { white-space:pre-line; border-radius:var(--radius-md); background:var(--bg-subtle); padding:10px 12px }
+.hub-setup summary, .hub-setup a { color:var(--accent-text,var(--accent)); cursor:pointer }
+.hub-setup > div { margin-top:8px }
+.hub-setup code { display:block; margin-top:6px; padding:8px; background:var(--bg-subtle); white-space:pre-wrap; user-select:all; -webkit-user-select:all }

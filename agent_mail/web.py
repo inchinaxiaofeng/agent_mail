@@ -1276,8 +1276,8 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                                     if segments[-1]=="invite" else discovery.web_local(body))
                     return
                 if segments[-1] == "hub":
-                    from .hub import browse, repository
-                    from .mailboxes import entries, team
+                    from .hub import PermissionDenied, browse, repository
+                    from .hub_access import web_client
                     if body.get("kind") == "compare":
                         from .comparison import compare
                         if set(body) != {"kind","repo","issue","base","workflow","budget","candidates"}:
@@ -1289,21 +1289,26 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                             or not isinstance(body.get("repo"), str)):
                         raise _HTTPError(400, "只允许按仓库浏览")
                     repo = repository(body["repo"])
-                    if (any(b["enabled"] and team(b) and b["repository"].lower() == repo.lower()
-                            for b in entries().values())
-                            and not (os.getenv("AMAIL_HUB_TOKEN") and
-                                     os.getenv("AMAIL_HUB_REPO", "").lower() == repo.lower())):
-                        raise _HTTPError(403, "私有团队仓请单独配置协作区只读凭据。")
-                    if body.get("kind") == "board":
-                        from . import board
-                        if "number" not in body or "cursor" in body:
-                            raise _HTTPError(400, "请选择一条讨论")
-                        self._send_json(200, board.browse(repo, body["number"],
-                                        body.get("focus",""), body.get("page",1), source=body.get("source","discussions")))
-                        return
-                    if "source" in body:
+                    is_board = body.get("kind") == "board"
+                    if is_board and ("number" not in body or "cursor" in body):
+                        raise _HTTPError(400, "请选择一条讨论")
+                    if not is_board and "source" in body:
                         raise _HTTPError(400, "只允许在结论视图选择来源")
-                    self._send_json(200, browse(**body))
+                    source = body.get("source", "discussions") if is_board else body.get("kind", "issues")
+                    owner = (self.web_server.store.home == (Path.home()/".agent_mail").resolve()
+                             and self.web_server.default_agent == "human")
+                    try:
+                        api = web_client(repo, source, local_owner=owner)
+                        body["repo"] = api.repo
+                        if is_board:
+                            from . import board
+                            result = board.browse(api.repo, body["number"], body.get("focus", ""),
+                                                  body.get("page", 1), source=source, api=api)
+                        else:
+                            result = browse(**body, api=api)
+                    except PermissionDenied as exc:
+                        raise _HTTPError(403, str(exc)) from None
+                    self._send_json(200, result)
                     return
                 if segments[-1] == "subscription":
                     from .room_live import local
@@ -1334,7 +1339,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(200, self.web_server.owner_badges(_query_bool(qs, "reviews")))
                     return
                 body = self._read_json_body() if method=="POST" else {}
-                if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:
+                if body.get("action") == "hub-settings" and self.web_server.default_agent != "human":
+                    raise _HTTPError(403, "请使用本机个人邮箱")
+                if body.get("action") in (*CONTROL_ACTIONS, "hub-settings") and self.headers.get("Origin") != "http://" + host:
                     raise _HTTPError(403, "Local browser only")
                 self._send_json(200,request(self.web_server,body,method))
             elif method in ("GET", "HEAD"):

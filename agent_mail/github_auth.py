@@ -71,7 +71,7 @@ def token(box):
     return None
 
 
-def configure(alias, *, keychain=False):
+def configure(alias, *, keychain=False, levels=None):
     """Check the actual repository before enabling a new credential source."""
     from .exchange import private
 
@@ -95,7 +95,19 @@ def configure(alias, *, keychain=False):
                     ) from None
     mb.require(value, "GITHUB_TOKEN is unavailable in this process")
     value = _checked(value)
-    private(box, credential=value)
+    fields = {}
+    if levels is None:
+        private(box, credential=value)
+    else:
+        from .hub_access import access, ready
+
+        mb.require(not os.getenv("AMAIL_TOKEN_" + alias.upper().replace("-", "_")),
+                   "当前邮箱有独立环境变量覆盖，请先核对凭据来源")
+        mb.require(os.getenv("AMAIL_HUB_REPO", "").casefold() != box["repository"].casefold(),
+                   "本仓使用专用 Hub 凭据，请先核对授权来源")
+        report = access(box, levels=levels, candidate=value)
+        mb.require(ready(report), report.get("hint", "仓库未启用所选功能，凭据未保存"))
+        fields["hub_levels"] = levels
     mb.require(mb.get(alias) == box, "Mailbox changed")
     mode = "keychain" if keychain else "environment"
     if keychain:
@@ -106,10 +118,11 @@ def configure(alias, *, keychain=False):
         line = f"add-generic-password -U -s {SERVICE} -a {repo} -w {value}\n"
         _security("-i", line=line.encode("ascii"))
         mb.require(_keychain(box) == value, "Could not confirm Keychain storage")
-    mb.update(alias, github_auth=mode)
+    mb.update(alias, expected=box, github_auth=mode, **fields)
     return {
         "mailbox": alias,
         "repository": box["repository"],
         "verified": True,
+        **({"hub_levels": levels, "write": "not_tested"} if levels else {}),
         "source": mode,
     }

@@ -171,6 +171,9 @@ def _build_parser() -> argparse.ArgumentParser:
     auth = op.add_parser("auth", help="Verify GITHUB_TOKEN for a single local mailbox")
     auth.add_argument("alias")
     auth.add_argument("--keychain", action="store_true", help="Use macOS Keychain for background access")
+    for capability in ("issues", "discussions"):
+        auth.add_argument("--" + capability, choices=("read", "write"),
+                          help="校验该功能可读后保存本机权限，未选功能关闭")
     listen = op.add_parser("listen")
     listen.add_argument("alias")
     listen.add_argument("--port",type=int,default=8787)
@@ -949,7 +952,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "hub":
         from . import hub
         if args.mailbox or home or node:
-            raise ValueError("hub uses a GitHub repository, not a mailbox")
+            raise ValueError("请用 amail hub ALIAS 或 amail hub OWNER/REPO，不加 --mailbox、--home 或 --node")
         print(json.dumps(hub.dispatch(args), ensure_ascii=False, indent=2 if pretty else None,
                          separators=None if pretty else (",", ":")))
         return 0
@@ -983,7 +986,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         action = args.operation
         if action == "auth":
             from .github_auth import configure
-            _emit_json(configure(args.alias, keychain=args.keychain))
+            levels = None
+            if args.issues or args.discussions:
+                levels = dict(issues=args.issues or "off", discussions=args.discussions or "off")
+            _emit_json(configure(args.alias, keychain=args.keychain, levels=levels))
             return 0
         if action == "listen":
             from .mailbox_events import listen

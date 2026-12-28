@@ -67,6 +67,11 @@
         (controls || (canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
           (registered && (['list','thread','quarantine','mark','sync'].includes(payload.action) ||
             (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
+            (owner && payload.action === 'hub-settings' && payload.identity === box.me &&
+              payload.repository === box.repository && payload.levels &&
+              Object.keys(payload).every(k => ['store_id','identity','action','repository','levels','previous'].includes(k)) &&
+              Object.keys(payload.levels).length === 2 && ['issues','discussions'].every(k =>
+                (box.observe ? ['off','read'] : ['off','read','write']).includes(payload.levels[k]))) ||
             (owner && payload.action === 'autosync') ||
             (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :
         url.pathname === '/api/messages' ? payload.from_agent === 'human' :
