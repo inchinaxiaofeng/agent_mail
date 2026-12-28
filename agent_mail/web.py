@@ -186,6 +186,8 @@ def _get_git_status(home: Path) -> Dict[str, Any]:
                 cwd=str(home),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=3,
             )

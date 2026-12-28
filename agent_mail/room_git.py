@@ -53,7 +53,7 @@ def sender_key(box, sender, target):
     check_box(box)
     store = mb.open_box(box)
     inbox = VerifiedInbox(store)
-    anchor = json.loads((store.tmp_dir / "verified.json").read_text())
+    anchor = json.loads((store.tmp_dir / "verified.json").read_text(encoding="utf-8"))
     users, _ = team.directory(inbox._iter_messages())
     active = {
         a["name"] + "@" + user

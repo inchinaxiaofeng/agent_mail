@@ -511,7 +511,7 @@ class VerifiedInbox(ExternalStore):
             return
         stamp = anchor.stat()
         self.generation = (stamp.st_ino, stamp.st_mtime_ns)
-        verified = json.loads(anchor.read_text())
+        verified = json.loads(anchor.read_text(encoding="utf-8"))
         # Older anchors have no store stamp. Never accept a different store's snapshot.
         mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
                    "Verified mailbox binding mismatch")

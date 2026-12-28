@@ -55,7 +55,7 @@ def entries():
     if not path.exists():
         return {}
     try:
-        result = json.loads(path.read_text())
+        result = json.loads(path.read_text(encoding="utf-8"))
         seen = set()
         for alias, box in result.items():
             require(
@@ -155,7 +155,7 @@ def bind(
         original = resolve_home() / ".agent_mail.json"
         if original.exists():
             require(
-                json.loads(original.read_text())["store_id"] != sid, "Internal store ID"
+                json.loads(original.read_text(encoding="utf-8"))["store_id"] != sid, "Internal store ID"
             )
         box = {
             "alias": alias,
@@ -169,7 +169,7 @@ def bind(
         home.mkdir(parents=True, mode=0o700)
         store = ExternalStore(home, node="local")
         store.init()
-        meta = json.loads(store.meta_path.read_text())
+        meta = json.loads(store.meta_path.read_text(encoding="utf-8"))
         meta.update(store_id=sid, external=True, repository_id=str(repository_id))
         if team(box):
             if mounting:
@@ -184,8 +184,9 @@ def bind(
 
 def save(boxes):
     p = config()
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = p.with_suffix("." + generate_id())
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), "w") as f:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), "w", encoding="utf-8") as f:
         json.dump(boxes, f, indent=2)
     os.replace(tmp, p)
 
@@ -213,7 +214,7 @@ def open_box(box):
     store = ExternalStore(root, node="local")
     require(
         store.meta_path.is_file()
-        and json.loads(store.meta_path.read_text())["store_id"] == box["store_id"],
+        and json.loads(store.meta_path.read_text(encoding="utf-8"))["store_id"] == box["store_id"],
         "Wrong local store",
     )
     store.mailbox = box
@@ -312,7 +313,7 @@ def read_intent(store):
     if not intent.exists():
         return None
     require(not intent.is_symlink(), "Unsafe send intent")
-    record = json.loads(intent.read_text())
+    record = json.loads(intent.read_text(encoding="utf-8"))
     name = record["name"]
     mid = name.split("_", 1)[0]
     require(record["store_id"] == store.mailbox["store_id"] and ID.fullmatch(mid)
@@ -333,7 +334,7 @@ def recover_intent(store):
     if path.exists():
         require(path.is_file() and digest(path.read_bytes()) == expected, "Pending message changed")
         queue = store.tmp_dir / "outbox.json"
-        pending = json.loads(queue.read_text()) if queue.exists() else {}
+        pending = json.loads(queue.read_text(encoding="utf-8")) if queue.exists() else {}
         require(pending.get(mid, expected) == expected, "Conflicting send intent")
         pending[mid] = expected
         store._atomic_write_json(queue, pending)

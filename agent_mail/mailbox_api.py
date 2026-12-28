@@ -41,7 +41,7 @@ def _quarantine(box, store, *, token=None, q="", msg_type=None):
     ex = Exchange(box, store)
     if not mb.team(box) or not ex.anchor.is_file() or ex.cache.is_symlink():
         return
-    anchor = json.loads(ex.anchor.read_text())
+    anchor = json.loads(ex.anchor.read_text(encoding="utf-8"))
     if anchor.get("verified_store") != box["store_id"]:
         return
     for path, sha in anchor.get("unsigned", {}).items():
@@ -158,7 +158,7 @@ def request(server, body, method):
             mb.require(me in mb.senders(box), "Wrong identity")
             api = AgentMailWebAPI(store, me)
             queue = store.tmp_dir / "outbox.json"
-            pending = json.loads(queue.read_text()) if queue.exists() else {}
+            pending = json.loads(queue.read_text(encoding="utf-8")) if queue.exists() else {}
             rows.extend(
                 dict(mb.tag(box, m), pending=m["id"] in pending)
                 for m in api.list_messages(agent=me, **opts)["messages"]
@@ -225,7 +225,7 @@ def request(server, body, method):
         for m in thread["messages"]:
             draft = store.tmp_dir / ("draft-" + m["id"] + ".json")
             if draft.is_file():
-                m["suggestion"] = json.loads(draft.read_text())["body"]
+                m["suggestion"] = json.loads(draft.read_text(encoding="utf-8"))["body"]
         return thread
     if action == "send":
         mb.require(

@@ -87,7 +87,7 @@ class Exchange:
         # A different credential has its own quota. Never cache a successful privacy check.
         path = self.cache.parent / "visibility-retry.json"
         if path.is_file():
-            retry = json.loads(path.read_text())
+            retry = json.loads(path.read_text(encoding="utf-8"))
             if retry["authenticated"] == bool(_token(self.box)):
                 return retry["until"]
         return 0
@@ -259,7 +259,7 @@ class Exchange:
         return new
 
     def run(self, pull_only=False, bootstrap=False):
-        pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
+        pending = json.loads(self.queue.read_text(encoding="utf-8")) if self.queue.exists() else {}
         # A writer checks immediately before push in commit(). Read-only syncs
         # check before fetch. Staged SSH data stays private until checked.
         deferred = not pull_only and (bootstrap or bool(pending))
@@ -272,7 +272,7 @@ class Exchange:
         if not (self.cache / "HEAD").exists():
             self.git("init", "--bare")
         head = self.head(allow_empty=bootstrap and not self.anchor.exists())
-        prev = json.loads(self.anchor.read_text()) if self.anchor.exists() else {}
+        prev = json.loads(self.anchor.read_text(encoding="utf-8")) if self.anchor.exists() else {}
         if prev:
             require(head, "Remote history lost")
             self.git("merge-base", "--is-ancestor", prev["head"], head)

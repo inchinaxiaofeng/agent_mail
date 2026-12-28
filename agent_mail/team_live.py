@@ -127,9 +127,9 @@ def _model(model, rows):
     mb.require(cli, "Codex CLI not available")
     with tempfile.TemporaryDirectory(prefix="amail-live-") as temp:
         role = Path(temp) / "role.md"
-        role.write_text(INSTRUCTIONS)
+        role.write_text(INSTRUCTIONS, encoding="utf-8")
         schema = Path(temp) / "answer.json"
-        schema.write_text(json.dumps(SCHEMA))
+        schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
         cmd = [
             cli,
             "exec",
@@ -183,6 +183,8 @@ def _model(model, rows):
             capture_output=True,
             timeout=120,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -221,7 +223,7 @@ def _model_agy(model, rows):
     mb.require(cli, "AGY CLI not available")
     with tempfile.TemporaryDirectory(prefix="amail-live-agy-") as temp:
         schema = Path(temp) / "answer.json"
-        schema.write_text(json.dumps(SCHEMA))
+        schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
         prompt = INSTRUCTIONS + "\n\n" + _payload(rows)
         cmd = [
             cli,
@@ -249,6 +251,8 @@ def _model_agy(model, rows):
             capture_output=True,
             timeout=120,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]

@@ -178,7 +178,7 @@ def configure(alias, name, adapter, capabilities=(), enabled=True, mount=True):
         if addr in box.get("local_agents", []) and not (mount and enabled):
             store = mb.open_box(box)
             queue = store.tmp_dir / "outbox.json"
-            pending = json.loads(queue.read_text()) if queue.exists() else {}
+            pending = json.loads(queue.read_text(encoding="utf-8")) if queue.exists() else {}
             check(
                 not any(store.read_message(mid)["from"] == addr for mid in pending),
                 "Sync pending mail before unmounting this agent",
@@ -307,7 +307,7 @@ def prepare(box, store, msg):
     pub = sign(box["store_id"], msg)
     anchor = store.tmp_dir / "verified.json"
     if anchor.exists():
-        pins = json.loads(anchor.read_text()).get("keys", {})
+        pins = json.loads(anchor.read_text(encoding="utf-8")).get("keys", {})
         check(
             pins.get(user, pub) == pub,
             "This device does not have the registered account key",

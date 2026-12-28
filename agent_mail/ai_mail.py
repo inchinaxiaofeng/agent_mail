@@ -121,7 +121,7 @@ def _session_state(store, agent, msg):
 
 def _pending(store, agent):
     queue = store.tmp_dir / "outbox.json"
-    pending = json.loads(queue.read_text()) if queue.exists() else {}
+    pending = json.loads(queue.read_text(encoding="utf-8")) if queue.exists() else {}
     intent = mb.read_intent(store)
     if intent and intent[1].is_file():
         mid, _, expected = intent

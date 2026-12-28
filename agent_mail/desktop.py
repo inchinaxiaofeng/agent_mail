@@ -99,7 +99,7 @@ def context(msg, sessions):
 class Desktop:
     def __init__(self, store, agent, *, readonly=False):
         require(agent in ENV and not store.mailbox, "Internal Desktop identity required")
-        meta = json.loads(store.meta_path.read_text())
+        meta = json.loads(store.meta_path.read_text(encoding="utf-8"))
         require(
             not meta.get("external") and ID.fullmatch(meta.get("store_id", "")),
             "Invalid internal store",

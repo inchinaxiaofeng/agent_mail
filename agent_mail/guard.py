@@ -42,6 +42,8 @@ def _run_git(cwd: Path, args: List[str]) -> subprocess.CompletedProcess:
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
 

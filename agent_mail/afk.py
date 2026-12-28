@@ -31,13 +31,13 @@ def switch(home: Path, command: str) -> dict:
         raise ValueError("Expected /afk:on or /afk:off")
     folder = home / "tmp"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / "afk.lock").open("a") as lock:
+    with (folder / "afk.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = status(home)
         if current["enabled"] == COMMANDS[command]:
             return current
         updated = {"enabled": COMMANDS[command], "changed_at": utc_now_iso()}
-        with NamedTemporaryFile(dir=folder, mode="w", delete=False) as temp:
+        with NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as temp:
             name = Path(temp.name)
             try:
                 json.dump(updated, temp)
