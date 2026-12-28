@@ -47,6 +47,19 @@ def includes(target, recipient, refs):
     )
 
 
+def is_broadcast_for(msg, identity):
+    """An ordinary, signed team broadcast addressed to this Agent at send time."""
+    return (
+        len(msg.to) == 1
+        and broadcast(msg.to[0])
+        and not identity.startswith("human@")
+        and msg.from_agent != identity
+        and not msg.cc and not msg.target_session
+        and DIRECTORY not in msg.refs
+        and includes(msg.to[0], identity, msg.refs)
+    )
+
+
 def profile(username, specs):
     check(address("human@" + username), "Invalid GitHub username")
     agents = []

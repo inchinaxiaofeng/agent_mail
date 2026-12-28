@@ -131,10 +131,15 @@ class InboxRouting(unittest.TestCase):
             deliver.assert_not_called()
             with self.peer():
                 peer = mb.open_box(mb.get("work"))
-                peer.send_message(PEER, ["all@all"], "广播", "上线", msg_type="question")
+                news = peer.send_message(PEER, ["all@all"], "广播", "上线", msg_type="note")
                 peer.send_message(PEER, [ME], "通知", "进度正常", msg_type="note")
             team_client.refresh("work")
-            deliver.assert_not_called()
+            server.send.assert_called_once()
+            sid, _, prompt = server.send.call_args.args
+            self.assertEqual(sid, self.hub)
+            self.assertIn(news["id"], prompt)
+            self.assertNotIn("上线", prompt)
+            server.send.reset_mock()
 
             with patch.dict(os.environ, CODEX_THREAD_ID=self.worker):
                 sent = self.command("--mailbox", "work", "send", "--from", ME, "--to", PEER,

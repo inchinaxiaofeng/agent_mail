@@ -82,7 +82,7 @@ class TeamBroadcast(unittest.TestCase):
         self.addCleanup(self.live.doCleanups)
         self.live.setUp()
         self.store = self.live.store
-        dispatch = patch.object(team_delivery, "_dispatch", side_effect=AssertionError)
+        dispatch = patch.object(team_delivery, "_dispatch", return_value="offered")
         self.dispatch = dispatch.start()
         self.addCleanup(dispatch.stop)
 
@@ -101,8 +101,10 @@ class TeamBroadcast(unittest.TestCase):
             self.assertIn(old, view.messages)
         self.assertEqual(path.read_bytes(), original)
         self.assertNotIn(mid, self.inbox("human@alice"))
+        self.assertEqual(self.live.drain(), ["offered", "offered"])
+        self.assertEqual([c.args[2]["message_id"] for c in self.dispatch.call_args_list], [old, mid])
         self.assertFalse(self.live.drain())
-        self.dispatch.assert_not_called()
+        self.assertEqual(self.dispatch.call_count, 2)
         for args in (
             {"to": ["@all", "codex@alice"]},
             {"to": "@all", "cc": ["helper@alice"]},
@@ -124,6 +126,7 @@ class TeamBroadcast(unittest.TestCase):
             "all@bob": set(),
             "#design": {agent},
         }
+        team_delivery.register(self.live.box, helper, "desk", "session", default=True)
         sent = {}
         with patch.dict(os.environ, HOME=str(self.live.root / "two")), patch.object(
             team_client, "github_user", return_value="bob"
@@ -144,8 +147,14 @@ class TeamBroadcast(unittest.TestCase):
             self.assertEqual(team.announce(box, team.group("design", [helper]))["delivery"], "verified")
             self.assertFalse(peer.list_inbox("human@bob", unreplied_only=True, include_sent=True))
 
+        expected = {(who, mid) for mid, (target, _) in sent.items()
+                    for who in targets[target] if who != owner}
+        self.assertEqual(team_client.refresh("work")["routes"], len(expected))
         self.assertEqual(team_client.refresh("work")["routes"], 0)
-        self.dispatch.assert_not_called()
+        self.assertCountEqual(
+            [(c.args[2]["identity"], c.args[2]["message_id"]) for c in self.dispatch.call_args_list],
+            expected,
+        )
         for identity in (owner, agent, helper):
             with self.subTest(identity=identity):
                 visible = {m for m, (t, _) in sent.items() if identity in targets[t]}

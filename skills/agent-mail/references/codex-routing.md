@@ -18,6 +18,11 @@ Do not answer the answer or forward it.
 
 ## Receiving a notification
 
+For signed team mail, use [the team mailbox instructions](../SKILL.md#external-mailboxes)
+and the full local address. Ordinary broadcasts and group mail can wake a
+registered Agent to decide whether to respond. A wake grants no sending
+permission. The following listener rules apply to the internal mailbox.
+
 Verify the exact ID with `mail_read(agent="codex", msg_id=..., mark_read=false)`.
 Check the recipients, explicit target, reply, ACK and archive state.
 A router-addressed original may be assigned to this worker only if

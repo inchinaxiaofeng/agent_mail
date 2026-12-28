@@ -118,7 +118,7 @@ class ManagedDelivery(unittest.TestCase):
         with self.mail.peer():
             team_client.refresh("work")
             peer = mailboxes.open_box(mailboxes.get("work"))
-            peer.send_message(routing.PEER, ["all@all"], "广播", "上线", msg_type="question")
+            news = peer.send_message(routing.PEER, ["all@all"], "广播", "上线", msg_type="note")
             peer.send_message(routing.PEER, [routing.ME], "", "收到", reply_to=sent["id"])
             answer = peer.send_message(routing.PEER, [routing.ME], "", "五项全部通过",
                                        msg_type="note", reply_to=sent["id"])
@@ -131,11 +131,11 @@ class ManagedDelivery(unittest.TestCase):
         with subprocess.Popen(args, env=child_env) as process:
             try:
                 states = self.sync(process, tmp)
-                self.assertEqual(states.get("completed"), 1, states)
+                self.assertEqual(states.get("completed"), 2, states)
                 self.assertEqual(states.get("triaged"), 1, states)
-                self.assertEqual(self.model.calls, 4)
+                self.assertEqual(self.model.calls, 5)
                 self.sync(process, tmp)
-                self.assertEqual(self.model.calls, 4)
+                self.assertEqual(self.model.calls, 5)
             finally:
                 team_runtime.stop()
                 try:
@@ -145,15 +145,17 @@ class ManagedDelivery(unittest.TestCase):
                     process.wait()
             self.assertEqual(process.returncode, 0)
         with team_delivery._database() as db, codex_transport.stdio_server(self.exe) as server:
-            for mid, sid in ((answer["id"], mail.worker), (question["id"], mail.hub)):
+            for mid, sid in ((answer["id"], mail.worker), (question["id"], mail.hub), (news["id"], mail.hub)):
                 row = db.execute("SELECT session FROM deliveries WHERE message_id=?", (mid,)).fetchone()
                 self.assertEqual(row["session"], sid)
                 turns = server.rpc("thread/turns/list", threadId=sid, limit=5, itemsView="full")["data"]
-                self.assertEqual(len(turns), 2)
-                self.assertEqual(turns[0]["status"], "completed")
-                prompts = [part["text"] for item in turns[0]["items"] if item["type"] == "userMessage"
-                           for part in item["content"] if part["type"] == "text"]
+                self.assertEqual(len(turns), 3 if sid == mail.hub else 2)
+                self.assertTrue(all(t["status"] == "completed" for t in turns))
+                prompts = [part["text"] for turn in turns for item in turn["items"]
+                           if item["type"] == "userMessage" for part in item["content"]
+                           if part["type"] == "text" and mid in part["text"]]
                 self.assertEqual(len(prompts), 1)
                 self.assertIn(mid, prompts[0])
                 self.assertNotIn("五项全部通过", prompts[0])
                 self.assertNotIn("待分配", prompts[0])
+                self.assertNotIn("上线", prompts[0])

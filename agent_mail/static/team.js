@@ -77,7 +77,9 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       const group = box.groups?.find(g => groupName(g.name) === target);
       const scope = group ? target + " · " + group.members.length + " 个地址" : addressLabel(target);
       note.classList.toggle("team-wide", bulk);
-      note.textContent = [box.repository, scope, "全仓可见", bulk && "不唤醒 Agent，回复仅发给发件人"].filter(Boolean).join(" · ");
+      const peopleOnly = target === "human@all" || group?.members?.every(m => m.startsWith("human@"));
+      const hint = peopleOnly ? "仅发给人" : "按收件端设置唤醒，已启用的 Agent 自行决定是否回复";
+      note.textContent = [box.repository, scope, "全仓可见", bulk && hint, bulk && "只回原发件人"].filter(Boolean).join(" · ");
       $("btn-compose-submit").textContent = bulk ? "群发到 " + target : "发送到 " + box.name;
     };
     const options = value => {

@@ -148,7 +148,8 @@ class TeamReliability(unittest.TestCase):
         started, released, fetched = threading.Event(), threading.Event(), threading.Event()
         other, timed_out = [], []
 
-        def slow(box, cfg, event):
+        def slow(box, cfg, event, is_broadcast):
+            self.assertFalse(is_broadcast)
             if event["message_id"] == mid:
                 started.set()
                 if not released.wait(3):

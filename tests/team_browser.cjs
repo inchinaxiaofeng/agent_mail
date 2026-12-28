@@ -283,7 +283,7 @@ async function exercise(browser, float, narrow = false) {
     ["", "all@all", "agents@all", "human@all"]);
   await recipient.selectOption("all@all");
   assert.match(await $("#mb-compose-note").textContent(), /全仓广播/);
-  assert.match(await $("#mb-compose-note").textContent(), /不唤醒 Agent/);
+  assert.match(await $("#mb-compose-note").textContent(), /已启用的 Agent 自行决定是否回复/);
   await $("#compose-subject").fill("news");
   await $("#compose-body").fill("test");
   await snap("compose");

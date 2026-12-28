@@ -30,7 +30,7 @@ python -m agent_mail web --open
 **使用 wheel** 时，在下载目录运行以下两行。单独用 pip 安装只会安装包。已用上面的安装器就跳过这一步。
 
 ```sh
-python -m pip install --upgrade "./agent_mail-1.7.4-py3-none-any.whl[desktop]"
+python -m pip install --upgrade "./agent_mail-1.7.5-py3-none-any.whl[desktop]"
 python -m agent_mail team service install
 ```
 
@@ -76,7 +76,8 @@ python -m agent_mail session register --desktop --as codex --replies-only
 python -X utf8 -m agent_mail --mailbox demo send --from codex@alice --to human@bob --type question --expects-reply --subject "收信测试" --body "请沿原信回复蓝桔27" --confirm
 ```
 
-- 对方沿原信回复时，有效答案只提醒原项目会话一次。未分配的新问题交给总台。总台按本机 ROUTER_INFO.md 处理。普通通知、广播和纯回执不打扰会话。
+- 对方沿原信回复时，有效答案只提醒原项目会话一次。未分配的新问题交给总台。总台按本机 ROUTER_INFO.md 处理。单人直投的普通通知和纯回执保持静默。
+- 收件端从 1.7.5 起会把普通团队广播和群信交给收件范围内已启用并登记的 Agent。即使发件人没有勾选「需要回复」，Agent 也会自行判断是否值得回复。名片和群组更新不会唤醒会话。
 - 不能从普通 PowerShell 窗口代替桌面会话登记，也不要手填其他会话的 ID。网页代发不绑定发起会话。CLI 与桌面端需使用同一账户和会话目录。Windows 建议使用已验证的 Codex CLI 0.172.0 或支持相同队列接口的新版。
 - 首次验证请对方在原信回复一个约定短词，分别确认原线程出现答案、发问会话收到一次提醒。若只有前者，核对本机绑定和「待审」。忙时会等待。结果不明时先核对原信，不要补发。其他客户端的接入方式见[团队收件路由](TEAM_DELIVERY.md)。
 

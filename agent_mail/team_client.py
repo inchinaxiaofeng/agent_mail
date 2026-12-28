@@ -343,7 +343,7 @@ def _route_verified(box, store):
     stamp = _generation(store.tmp_dir)
     routed = drain(box, store, mb.senders(box))
     counts = dict(routes=len(routed), route_states=dict(Counter(r["state"] for r in routed)))
-    if any(r["state"] == "waiting" and r["reason"] in ("answer", "router", "router-delegation", "thread-worker", "desktop-busy", "desktop-unavailable")
+    if any(r["state"] == "waiting" and r["reason"] in ("answer", "router", "broadcast", "router-delegation", "thread-worker", "desktop-busy", "desktop-unavailable")
            for r in routed):
         counts["retry_at"] = time.time() + 15
     if stamp is not None:

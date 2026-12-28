@@ -115,6 +115,45 @@ class TeamDesktop(unittest.TestCase):
         self.assertEqual(self.live.drain(), ["quiet", "triaged"])
         self.assertEqual([sid for sid, _ in self.calls], ["project"])
 
+    def test_broadcast_is_optional_even_without_a_reply_request(self):
+        mids = [self.live.ask(text, to=target, kind=kind, expects=expects)
+                for text, target, kind, expects in (
+                    ("PRIVATE_TEXT", "all@all", "note", False),
+                    ("收到", "agents@all", "status", False),
+                    ("Confirm?", "all@alice", "question", True),
+                )]
+        self.live.ask("human only", to="human@all")
+        self.live.ask("self", author=ME, to="all@all")
+        self.assertEqual(self.live.drain(), ["completed"] * len(mids))
+        self.assertEqual(self.live.drain(), [])
+        self.assertEqual(len(self.calls), len(mids))
+        for mid, (sid, prompt) in zip(mids, self.calls):
+            self.assertEqual(sid, "hub")
+            self.assertIn(mid, prompt)
+            self.assertIn("可不回复", prompt)
+            self.assertIn("原发件人", prompt)
+            self.assertNotIn("PRIVATE_TEXT", prompt)
+            self.assertFalse(self.live.store.read_message(mid, agent_id=ME)["is_read"])
+
+    def test_busy_broadcast_retries_once_and_honors_revocation(self):
+        mid = self.live.ask("News", to="agents@all", kind="note", expects=False)
+        with patch.object(td, "_codex_turn", return_value="waiting"):
+            result = team_client._route_verified(self.live.box, self.live.store)
+        self.assertIn("retry_at", result)
+        self.assertEqual(self.live.drain(), ["completed"])
+        self.assertEqual(self.live.drain(), [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn(mid, self.calls[0][1])
+        self.live.ask("Next", to="agents@all")
+        with patch.object(td, "_codex_turn", return_value="waiting"):
+            self.assertEqual(self.live.drain(), ["waiting"])
+        bridge.configure(self.live.box, ME, off=True)
+        self.live.box = mb.get("work")
+        self.live.store = mb.open_box(self.live.box)
+        with patch("agent_mail.team_live.respond") as live:
+            self.assertEqual(self.live.drain(), ["review"])
+            live.assert_not_called()
+
     def test_busy_retry_without_network(self):
         q = self.question()
         self.live.ask("answer", kind="status", expects=False, parent=q)

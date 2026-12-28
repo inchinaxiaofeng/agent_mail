@@ -1,4 +1,4 @@
-"""Explicitly enabled, bounded, two-party replies to signed team questions."""
+"""Explicitly enabled, bounded replies to signed team mail, always to its sender."""
 
 import json
 import os
@@ -17,7 +17,7 @@ from . import mailboxes as mb
 from .store import ValidationError
 from .live_platform import agy_command as _agy_live_command, runtime_env
 from .sync import _sync_lock
-from .team import DIRECTORY
+from .team import DIRECTORY, is_broadcast_for
 from .team_delivery import VerifiedInbox, _database, active_addresses
 
 # The CLI gets no mailbox connection. Only this module can choose a destination.
@@ -57,6 +57,18 @@ def _normal(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def _instructions(rows):
+    # Only signed envelope flags select this prompt. Never put mail text in it.
+    if not rows or not rows[-1].get("broadcast"):
+        return INSTRUCTIONS
+    request = "希望收到回复" if rows[-1]["expects_reply"] else "未勾选需要回复"
+    return (
+        INSTRUCTIONS
+        + f' 这是一封群发信，发件人{request}。请自行判断是否值得回复。'
+        '不回复时输出 {"answer":""}。如需回复，仅回原发件人，内容在团队仓内可见。'
+    )
+
+
 URL = re.compile(r"https?://[^\s<>，。！？]+", re.IGNORECASE)
 CORRECTION = re.compile(r"^(?:更正|纠正|修正|勘误|correction|replace previous)\s*[:：]", re.IGNORECASE)
 
@@ -94,7 +106,7 @@ def _payload(rows):
 
 
 def _conversation(inbox, mid, identity, peer):
-    """Only direct ancestors involving this exact pair. Never follow a group root."""
+    """A single broadcast in isolation, or direct ancestors for this exact pair."""
     rows = []
     seen = set()
     while mid and len(seen) < 8:
@@ -102,6 +114,10 @@ def _conversation(inbox, mid, identity, peer):
             return []
         seen.add(mid)
         msg = inbox.messages[mid][0]
+        if not rows and msg.from_agent == peer and is_broadcast_for(msg, identity):
+            # A sibling's answer must never be supplied to another receiver's model.
+            return [dict(speaker="peer", subject=msg.subject, body=msg.body,
+                         broadcast=True, expects_reply=msg.expects_reply)]
         if msg.cc or len(msg.to) != 1 or {msg.from_agent, msg.to[0]} != {identity, peer}:
             return []
         if rows and RECEIPT.fullmatch(_normal(msg.body)):
@@ -131,7 +147,7 @@ def _model(model, rows):
     mb.require(cli, "Codex CLI not available")
     with tempfile.TemporaryDirectory(prefix="amail-live-") as temp:
         role = Path(temp) / "role.md"
-        role.write_text(INSTRUCTIONS, encoding="utf-8")
+        role.write_text(_instructions(rows), encoding="utf-8")
         schema = Path(temp) / "answer.json"
         schema.write_text(json.dumps(SCHEMA))
         cmd = [
@@ -278,7 +294,7 @@ def _model_agy(model, rows):
         profile.write_text(
             f"---\nname: {name}\ndescription: Answer a single mail question.\n"
             "excludeDefaultComponents: true\ntools: []\n---\n"
-            + INSTRUCTIONS
+            + _instructions(rows)
             + ' 只输出一个 JSON 对象 {"answer":"..."}，不要代码块。\n',
             encoding="utf-8",
         )
@@ -400,12 +416,12 @@ def respond(box, cfg, event):
     inbox = VerifiedInbox(store, identity)
     msg = inbox.read_message(mid, agent_id=identity)
     peer = msg["from"]
+    broadcast = is_broadcast_for(inbox.messages[mid][0], identity)
     if (
         not _allowed_peer(inbox, cfg, identity, peer)
-        or msg["to"] != [identity]
+        or (not broadcast and (msg["to"] != [identity] or not msg["expects_reply"]))
         or msg["cc"]
         or msg["type"] not in LIVE_TYPES
-        or not msg["expects_reply"]
         or DIRECTORY in (msg.get("refs") or ())
         or msg.get("target_session") not in (None, "", event["session"])
     ):
@@ -418,7 +434,7 @@ def respond(box, cfg, event):
         return "quiet"  # A subsequent message already superseded this question.
     rows = _conversation(inbox, mid, identity, peer)
     question = _normal(msg["body"])
-    if not rows or not question or RECEIPT.fullmatch(question):
+    if not rows or (not broadcast and (not question or RECEIPT.fullmatch(question))):
         return "quiet"
     payload = _payload(rows)
     if len(payload) > MAX_PAYLOAD_CHARS or PRIVATE.search(payload):
@@ -431,7 +447,7 @@ def respond(box, cfg, event):
     else:
         answer = _model(cfg["live_model"], rows)
     _record(scope, mid, answer)
-    if not answer or RECEIPT.fullmatch(_normal(answer)):
+    if not answer.strip() or (not broadcast and RECEIPT.fullmatch(_normal(answer))):
         return "quiet"
     if (
         len(answer) > MAX_REPLY_CHARS

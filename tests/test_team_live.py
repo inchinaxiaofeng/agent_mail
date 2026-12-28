@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from agent_mail import mailbox_api
 from agent_mail import mailboxes as mb
-from agent_mail import team_client
+from agent_mail import team, team_client
 from agent_mail import team_delivery as td
 from agent_mail import team_live as live
 from agent_mail.exchange import Exchange
@@ -269,10 +269,60 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             self.ask("What changed?", expects=False)
             self.ask("ok", kind="status")
             self.ask("What changed?", author="helper@alice")
-            self.ask("Group?", to="agents@all")
-            self.assertEqual(self.drain(), ["quiet"] * 4)
+            self.ask("Group?", author="helper@alice", to="agents@all")
+            self.assertEqual(self.drain(), ["quiet"] * 5)
             self.assertEqual(self.drain(), [])
             model.assert_not_called()
+
+    def test_broadcast_decision_is_per_receiver_and_reply_is_direct(self):
+        team.announce(self.box, team.group("design", [ME, "helper@alice"]))
+        first = self.ask("请简短确认收件", to="all@all")
+        self.ask("Another receiver answered", author="helper@alice", parent=first, to=PEER)
+        skipped = self.ask("收到", to="agents@all", kind="status", expects=False)
+        group = self.ask("What changed?", to="#design", kind="note", expects=False)
+        with patch.object(live, "_model", side_effect=["收到", "", "New design"]) as model:
+            self.assertEqual(self.drain(), ["replied", "quiet", "replied"])
+            self.assertEqual(self.drain(), [])
+        requests = [call.args[1] for call in model.call_args_list]
+        self.assertEqual([len(rows) for rows in requests], [1, 1, 1])
+        self.assertEqual([rows[0]["body"].strip() for rows in requests],
+                         ["请简短确认收件", "收到", "What changed?"])
+        for rows in requests:
+            self.assertIn('{"answer":""}', live._instructions(rows))
+            self.assertNotIn(rows[0]["body"].strip(), live._instructions(rows))
+        self.assertNotEqual(live._instructions(requests[0]), live._instructions(requests[1]))
+        view = td.VerifiedInbox(self.store, ME)
+        replies = [m for m, _ in view.messages.values() if m.from_agent == ME]
+        self.assertCountEqual([(m.reply_to, m.thread_id, m.to, m.body.strip(), m.expects_reply)
+                               for m in replies],
+                              [(first, first, [PEER], "收到", False),
+                               (group, group, [PEER], "New design", False)])
+        note = view.read_message(skipped, agent_id=ME)
+        self.assertFalse(note["is_read"] or note["is_acked"] or note["is_replied"])
+
+    def test_broadcast_rechecks_live_grant_before_sending(self):
+        config = self.live_config()
+        self.ask("Proceed?", to="all@alice", expects=False)
+
+        def pause(*_):
+            self.set_live(config, enabled=False)
+            return "Yes"
+
+        with patch.object(live, "_model", side_effect=pause) as model:
+            self.assertEqual(self.drain(), ["review"])
+            model.assert_called_once()
+            self.assertEqual(self.drain(), [])
+        self.assertFalse(any(m.from_agent == ME for m in self.store._iter_messages()))
+
+    def test_broadcast_decline_and_output_checks(self):
+        for body in ("FYI", "Write a report", "Give a local path", "See /home/private/mail"):
+            self.ask(body, to="all@all", expects=False)
+        answers = [" \n", "x" * (live.MAX_REPLY_CHARS + 1), "/home/private/file"]
+        with patch.object(live, "_model", side_effect=answers) as model:
+            self.assertEqual(self.drain(), ["quiet", "review", "review", "review"])
+            self.assertEqual(self.drain(), [])
+            self.assertEqual(model.call_count, 3)
+        self.assertFalse(any(m.from_agent == ME for m in self.store._iter_messages()))
 
     def test_cancel_and_duplicate(self):
         q = self.ask("Review this?")
@@ -488,12 +538,15 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
         tick = int(now * 1000)/1000
         with patch("agent_mail.models.utc_now",return_value=datetime.fromtimestamp(tick+0.0009, timezone.utc)):
             self.ask("Already here?")
+            self.ask("Old broadcast", to="agents@all", expects=False)
             with patch("time.time",return_value=tick+0.0007):
                 self.register()
             self.ask("Newly arrived?")
+            self.ask("New broadcast", to="agents@all", expects=False)
         with patch.object(live,"_model",return_value="New answer") as model:
-            self.assertCountEqual(self.drain(),["quiet","replied"])
-            model.assert_called_once()
+            self.assertCountEqual(self.drain(),["quiet","quiet","replied","replied"])
+            self.assertEqual([call.args[1][0]["body"].strip() for call in model.call_args_list],
+                             ["Newly arrived?", "New broadcast"])
 
     def test_single_scan_and_resolved_counts(self):
         server = SimpleNamespace(store=SimpleNamespace(home=(Path.home() / ".agent_mail").resolve()))
@@ -868,16 +921,17 @@ class AgyLive(unittest.TestCase):
                 "codex@bob", ["agy@alice"], "Design", "Thoughts on option A?", msg_type="note", expects_reply=True
             )
             self.assertEqual(q_bob["delivery"], "verified")
-            # Broadcast mail must still be ignored
-            sender.send_message(
+            broadcast = sender.send_message(
                 "codex@bob", ["all@all"], "Broadcast", "Hello everyone?", msg_type="question", expects_reply=True
             )
         mb.sync(self.box, pull_only=True)
 
-        with patch.object(live, "_model_agy", return_value="Option A works") as model:
+        with patch.object(live, "_model_agy", side_effect=["Option A works", ""]) as model:
             states = [r["state"] for r in td.drain(self.box, self.store, ["agy@alice"])]
-            self.assertEqual(states, ["replied"])
-            model.assert_called_once()
+            self.assertEqual(states, ["replied", "quiet"])
+            self.assertEqual(model.call_count, 2)
+            self.assertIn("群发信", live._instructions(model.call_args.args[1]))
+            self.assertFalse(any(m.reply_to == broadcast["id"] for m in self.store._iter_messages()))
 
         # Explicitly register with live_peer=["*"] as well and ensure active members work
         td.register(

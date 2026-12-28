@@ -150,16 +150,21 @@ class Delivery(unittest.TestCase):
             self.assertEqual(adapter.call_count, 1)
         self.assertEqual(self.cli("status")["deliveries"][0]["state"], "review")
 
-    def test_verified_only_direct_and_private(self):
+    def test_verified_recipients_only_and_private(self):
         td.register(self.box, AGENT, "inbox", "session", default=True)
         self.deliver(refs=[td.DIRECTORY, "other"])
-        for target in ["all@all", "agents@all", "#rtl", "all@alice", "cc@alice"]:
-            self.deliver(target=target, refs=["amail:member:" + AGENT])
+        allowed = {self.deliver(target=target) for target in ["all@all", "agents@all", "all@alice"]}
+        allowed.add(self.deliver(target="#rtl", refs=["amail:member:" + AGENT]))
+        for target in ["#rtl", "all@bob", "human@all", "cc@alice"]:
+            self.deliver(target=target, refs=["amail:member:cc@alice"])
+        self.deliver(target="all@all", target_session="inbox")
+        self.deliver(target="all@all", cc=[AGENT])
         tampered = self.deliver()
         _, path = self.store._resolve_message(tampered)
         path.write_text(path.read_text() + "tamper")
         read = self.deliver()
         self.store.read_message(read, agent_id=AGENT, mark_read=True)
+        self.assertCountEqual([r["message_id"] for r in self.drain()], allowed)
         self.assertEqual(self.drain(), [])
         with self.assertRaises(ValidationError):
             td.register(self.box, "cc@bob", "new", "human")
@@ -419,15 +424,18 @@ class MountedDelivery(unittest.TestCase):
 
         with patch.object(td, "_dispatch", wraps=td._dispatch) as adapter:
             synced = team_client.refresh("work")
-            self.assertEqual(synced["routes"], 4)
+            self.assertEqual(synced["routes"], 9)
             self.assertEqual(
                 {
                     (e["identity"], e["session"], e["message_id"])
-                    for _, _, e in (call.args for call in adapter.call_args_list)
+                    for _, _, e, _ in (call.args for call in adapter.call_args_list)
                 },
-                {(AGENT, "main", a), ("cc@alice", "main", b), ("codex@alice", "dedicated", c)},
+                {(AGENT, "main", a), ("cc@alice", "main", b), ("codex@alice", "dedicated", c),
+                 (AGENT, "main", group), ("cc@alice", "main", group),
+                 (AGENT, "main", broadcast), ("cc@alice", "main", broadcast),
+                 ("codex@alice", "dedicated", broadcast)},
             )
-            self.assertEqual(adapter.call_count, 3)
+            self.assertEqual(adapter.call_count, 8)
             self.assertEqual(td.drain(box, store, [AGENT])[0]["state"], "waiting")
             td.register(box, AGENT, "dedicated", "session")
             unchanged = team_client.refresh("work")
@@ -436,7 +444,7 @@ class MountedDelivery(unittest.TestCase):
             self.assertEqual(adapter.call_args.args[2]["message_id"], wait)
             self.assertEqual(adapter.call_args.args[2]["identity"], AGENT)
             self.assertEqual(team_client.refresh("work")["routes"], 0)
-            self.assertEqual(adapter.call_count, 4)
+            self.assertEqual(adapter.call_count, 9)
         self.assertEqual(
             {a, group, broadcast, wait},
             td.VerifiedInbox(store, AGENT).messages.keys() & {a, b, c, group, broadcast, wait},

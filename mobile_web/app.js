@@ -205,10 +205,10 @@
 
   const state = {
     bootstrapped: false,
-    appVersion: "1.7.4",
+    appVersion: "1.7.5",
     bundleSource: "builtin",
     bundleSha: "",
-    bundleVersion: "1.7.4",
+    bundleVersion: "1.7.5",
     ota: defaultOta(),
     otaBanner: null,
     settings: defaultSettings(),
@@ -1896,7 +1896,7 @@
       '<div class="top-bar-subtitle">App v' +
       escapeHtml(state.appVersion) +
       " · UI " +
-      escapeHtml(state.bundleVersion || "1.7.4") +
+      escapeHtml(state.bundleVersion || "1.7.5") +
       " (" +
       (isOta ? "OTA" : "Built-in") +
       ")</div>" +
@@ -1915,7 +1915,7 @@
       "</div>" +
       '<div class="settings-kv-grid">' +
       '<div class="kv-item"><span class="kv-label">Bundle Version</span><span class="kv-value">' +
-      escapeHtml(state.bundleVersion || "1.7.4") +
+      escapeHtml(state.bundleVersion || "1.7.5") +
       "</span></div>" +
       '<div class="kv-item"><span class="kv-label">Bundle SHA</span><span class="kv-value mono">' +
       escapeHtml(state.bundleSha ? shortSha(state.bundleSha) : "built-in") +
@@ -2797,7 +2797,7 @@
         escapeHtml(s.to) +
         '" placeholder="' + (s.box?.team ? "完整地址或 @all" : "agy, cc, @plan:id, @all") +
         '" autocomplete="off" autocapitalize="none" spellcheck="false">' +
-        (s.box?.team ? '<small class="mb-scope-note" id="broadcastHint" hidden>广播不会自动唤醒 Agent。要求回复时，收件人可在待处理列表中直接回复原发件人。</small>' : "") +
+        (s.box?.team ? '<small class="mb-scope-note" id="broadcastHint" hidden>如有 Agent 收件，按收件端设置唤醒，由 Agent 自行决定是否回复。只回原发件人。</small>' : "") +
         "</div>" +
         '<div class="field-group">' +
         '<label class="field-label" for="cmpCc">Cc (optional)</label>' +

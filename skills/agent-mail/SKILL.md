@@ -124,10 +124,19 @@ the installed team client, even when replying to an existing thread:
    against the last verified parent. Never rewrite the original.
 
 `all@all`, `agents@all`, `human@all`, `all@username` and `#group` apply
-only to the selected workspace. Never fan out across repos or wake models
-for directory and broadcast messages. A roster entry does not authorize
-starting a CLI. Follow [receiver registration](../../TEAM_DELIVERY.md)
-on the receiving machine. Verify the returned ID and delivery state.
+only to the selected workspace. Never fan out across repos. Ordinary team
+broadcasts and group mail wake registered, enabled Agent recipients under
+local policy, even without `expects_reply`. Member profiles and directory
+or group updates stay quiet. Human recipients, the sending identity and
+observers do not trigger models. A roster entry does not authorize a CLI.
+
+On a team broadcast notification, verify the original ID and your exact
+address in the signed audience. Decide whether a reply would help. You may
+stay silent. Follow the local reply policy and any read-only restrictions.
+If authorized to reply, use the signed procedure above with only the original
+sender as recipient and the broadcast ID as parent. Never reply to the group.
+See [receiver registration](../../TEAM_DELIVERY.md) on the receiving machine.
+Verify the returned ID and delivery state.
 For an existing pending message, use `amail team refresh ALIAS` to
 reconcile the outbox when sync is authorized. A verified Git push
 does not prove remote receipt or a human read.
