@@ -61,6 +61,8 @@ class ProjectJobs(unittest.TestCase):
             return self.response
         if method == "thread/read":
             return {"thread": self.thread}
+        if method == "thread/turns/list":
+            return {"data": [self.full]}
         if method == "turn/start":
             self.created.assert_called_once_with("session")
             self.assertEqual(self.ready.call_count, 2)
@@ -176,8 +178,34 @@ class ProjectJobs(unittest.TestCase):
                 with self.subTest(key=key), patch.dict(target, {key: value}), self.assertRaises(RuntimeError):
                     self.submit()
 
+    def test_only_persisted_receipt_is_recovered_after_incomplete_read(self):
+        self.server.last.side_effect = [self.done, dict(self.full, items=[self.user, {"type": "reasoning"}])]
+        result = self.submit()
+        self.assertEqual(result["summary"], "结果")
+        self.assertEqual(len(self.sent), 1)
+        self.created.assert_called_once()
+        self.assertEqual(self.ready.call_count, 3)
+
+    def test_unloaded_readback_checks_cwd_turn_client_and_single_turn(self):
+        self.thread.update(status={"type": "notLoaded"}, environments=None)
+        self.user["clientId"] = "client"
+        params = (self.project, "session", "turn", "client", "要求", self.thread["path"],
+                  Path(self.project["path"]).stat())
+        self.assertEqual(jobs.read_result(*params)["summary"], "结果")
+        for target, changes in ((self.thread, {"projectId": "other", "cwd": "/", "status": {"type": "active"}}),
+                                (self.user, {"clientId": "wrong"}), (self.full, {"id": "other"})):
+            for key, value in changes.items():
+                with patch.dict(target, {key: value}), self.assertRaises((RuntimeError, ValueError)):
+                    jobs.read_result(*params)
+        self.server.rpc.side_effect = [dict(project=self.row), dict(thread=self.thread),
+                                       dict(data=[self.full, self.full])]
+        with self.assertRaises(RuntimeError):
+            jobs.read_result(*params)
+        self.assertFalse(self.sent)
+
     def test_timeout_does_not_resend(self):
-        with patch.object(jobs.time, "monotonic", side_effect=[0, 901]), self.assertRaises(TimeoutError):
+        self.full["status"] = "interrupted"
+        with patch.object(jobs.time, "monotonic", side_effect=[0, 901]), self.assertRaises(RuntimeError):
             self.submit()
         self.assertEqual(len(self.sent), 1)
 

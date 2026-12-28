@@ -1,6 +1,7 @@
 """Owner-directed work, separate from the passive inbox and the reply outbox."""
 
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -189,6 +190,16 @@ def _project_prompt(project, msg, instruction, work, previous):
     )
 
 
+def feedback(rows, reason=""):
+    if not rows:
+        summary = "Router 未启动项目会话。" + reason
+    else:
+        summary = "\n".join(r["label"] + " · " + r["summary"].strip().splitlines()[0][:220]
+                            for r in rows)
+    return dict(summary=summary, draft="", projects=rows,
+                truncated=any(r.get("truncated") for r in rows))
+
+
 def route(store, item, msg, reg, path, number):
     """One durable reservation. Never requeue a submission after losing a receipt."""
     from . import review_projects as jobs
@@ -250,8 +261,9 @@ def route(store, item, msg, reg, path, number):
                                     summary=result["summary"][:8000],
                                     truncated=len(result["summary"]) > 8000)
                 progress()
-        except Exception:
+        except Exception as error:
             # A missing receipt does not prove that a project session never started.
+            logging.warning("Unable to verify project receipt (%s)", type(error).__name__)
             return
 
     state = "failed"
@@ -303,14 +315,9 @@ def route(store, item, msg, reg, path, number):
                 rows.append(answers[k] if k in answers else
                             dict(started.get(k, {"label": p["label"]}),
                                  summary="未取得可核实的结果，请先核对会话，勿重复交办。"))
-            if not rows:
-                summary = "Router 未启动项目会话。" + reason
-            else:
-                summary = "\n".join(r["label"] + " · " + r["summary"].strip().splitlines()[0][:220]
-                                    for r in rows)
-            result["feedback"] = dict(summary=summary, draft="", projects=rows,
-                                      truncated=any(r.get("truncated") for r in rows))
-            note = f"已返回 {len(answers)}/{len(rows)} 份项目结果，请核对。" if rows else summary
+            result["feedback"] = feedback(rows, reason)
+            note = (f"已返回 {len(answers)}/{len(rows)} 份项目结果，请核对。"
+                    if rows else result["feedback"]["summary"])
             if rows and not answers:
                 state = "uncertain"
                 result = dict(turn_id=receipt["turn_id"], projects=list(started.values()))

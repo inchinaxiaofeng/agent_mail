@@ -1,5 +1,6 @@
 """Run one owner-approved review in a fresh, local Codex Project thread."""
 
+import logging
 import os
 import time
 import uuid
@@ -98,6 +99,10 @@ def _config(server, cwd):
     }
 
 
+class _Mismatch(RuntimeError):
+    """A conflicting receipt must never be replaced by a later read."""
+
+
 def _answer(server, sid, tid, cid, prompt):
     start = time.monotonic()
     while time.monotonic() - start < 900:
@@ -115,21 +120,54 @@ def _answer(server, sid, tid, cid, prompt):
                 raise TimeoutError("No persisted project turn")
             continue
         if last["id"] != tid:
-            raise RuntimeError("Project turn changed")
+            raise _Mismatch("Project turn changed")
         if last["status"] == "inProgress":
             continue
-        if last["status"] != "completed" or not last.get("completedAt") or last.get("error"):
-            raise RuntimeError("Project turn did not complete")
+        if last["status"] != "completed" or last.get("error"):
+            raise _Mismatch("Project turn did not complete")
+        if not last.get("completedAt"):
+            raise RuntimeError("Project completion time not yet persisted")
         row = server.last(sid, "full")
-        if (row.get("id") == tid and row.get("status") == "completed" and row.get("completedAt")
-                and any(item["type"] == "userMessage" and item.get("clientId") == cid
-                        and any(p.get("type") == "text" and p.get("text") == prompt
-                                for p in item["content"]) for item in row["items"])):
-            text = codex_transport._final_text(row)
-            if text:
-                return text.strip()
-        raise RuntimeError("No matching final answer")
+        return _matched(row, tid, cid, prompt)
     raise TimeoutError("Project turn completion")
+
+
+def _matched(row, tid, cid, prompt):
+    if (tid and cid and row.get("id") == tid and row.get("status") == "completed"
+            and row.get("completedAt") and any(
+                item["type"] == "userMessage" and item.get("clientId") == cid
+                and any(p.get("type") == "text" and p.get("text") == prompt for p in item["content"])
+                for item in row["items"])):
+        text = codex_transport._final_text(row)
+        if text:
+            return text.strip()
+        types = [item["type"] for item in row["items"]]
+        if (types.count("userMessage") == 1 and "agentMessage" not in types
+                and row.get("itemsView", "full") == "full" and not row.get("error")):
+            raise RuntimeError("Final answer not yet persisted")
+    raise _Mismatch("No matching final answer")
+
+
+def read_result(project, sid, tid, cid, prompt, path, root):
+    """Recover a persisted receipt without resuming the thread or submitting input."""
+    cwd = project["path"]
+    environments = [dict(environmentId="local", cwd=cwd, runtimeWorkspaceRoots=[cwd])]
+    with _server() as server:
+        _verify_project(server, project, root)
+        thread = server.rpc("thread/read", threadId=sid, includeTurns=False)["thread"]
+        # Another private app-server sees an unloaded local thread without
+        # live environments. The project, cwd and original path must still match.
+        if thread["status"]["type"] == "notLoaded" and thread.get("environments") is None:
+            environments = None
+        elif thread["status"]["type"] != "idle":
+            raise RuntimeError("Project session busy")
+        _verify_thread(thread, sid, project, environments, path)
+        page = server.rpc("thread/turns/list", threadId=sid, limit=2, itemsView="full")
+        if len(page["data"]) != 1 or page.get("nextCursor"):
+            raise RuntimeError("Project thread changed")
+        summary = _matched(page["data"][0], tid, cid, prompt)
+        _verify_project(server, project, root)
+        return dict(session=sid, turn_id=tid, summary=summary)
 
 
 def run(project, prompt, ready, started, *, work=False):
@@ -183,8 +221,21 @@ def run(project, prompt, ready, started, *, work=False):
         if (not desktop.SESSION.fullmatch(tid) or turn.get("error")
                 or turn.get("status") in ("failed", "interrupted")):
             raise RuntimeError("Invalid project turn receipt")
-        summary = _answer(server, sid, tid, cid, prompt)
-        thread = server.rpc("thread/read", threadId=sid, includeTurns=False)["thread"]
-        _verify_thread(thread, sid, project, environments, path)
-        _verify_project(server, project, root)
-        return dict(session=sid, turn_id=tid, summary=summary)
+        try:
+            summary = _answer(server, sid, tid, cid, prompt)
+            thread = server.rpc("thread/read", threadId=sid, includeTurns=False)["thread"]
+            if thread["status"]["type"] == "notLoaded" and thread.get("environments") is None:
+                raise RuntimeError("Project thread unloaded before final check")
+            _verify_thread(thread, sid, project, environments, path)
+            _verify_project(server, project, root)
+            return dict(session=sid, turn_id=tid, summary=summary)
+        except (_Mismatch, ValueError):
+            raise
+        except Exception as error:
+            # Turn completion may be visible before the final record has
+            # settled. A second reader only ever verifies the same receipt.
+            logging.warning("Checking persisted project receipt after %s", type(error).__name__)
+    time.sleep(1)
+    if not ready():
+        raise ValueError("Project task authorization changed")
+    return read_result(project, sid, tid, cid, prompt, path, root)
