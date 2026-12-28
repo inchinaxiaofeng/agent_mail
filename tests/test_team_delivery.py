@@ -360,6 +360,109 @@ class Delivery(unittest.TestCase):
             self.assertEqual(self.drain()[0]["session"], "new-desktop")
             self.assertEqual(post.call_count, 1)
 
+    def test_unmatched_backoff_and_immediate_wakeup(self):
+        mid = self.deliver()
+        with patch("time.time", return_value=1000.0):
+            first = self.drain()
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["state"], "waiting")
+            self.assertEqual(first[0]["reason"], "unmatched")
+            self.assertEqual(self.cli("status")["deliveries"][0]["updated"], 1000.0)
+        with patch("time.time", return_value=1020.0):
+            self.assertEqual(self.drain(), [])
+            self.assertEqual(self.cli("status")["deliveries"][0]["updated"], 1000.0)
+        with patch("time.time", return_value=1000.0 + td.UNMATCHED_RETRY_SECONDS + 1):
+            retry = self.drain()
+            self.assertEqual(len(retry), 1)
+            self.assertEqual(retry[0]["state"], "waiting")
+            self.assertEqual(retry[0]["reason"], "unmatched")
+            self.assertEqual(
+                self.cli("status")["deliveries"][0]["updated"],
+                1000.0 + td.UNMATCHED_RETRY_SECONDS + 1,
+            )
+        with patch("time.time", return_value=1000.0 + td.UNMATCHED_RETRY_SECONDS + 10):
+            self.assertEqual(self.drain(), [])
+            td.register(self.box, AGENT, "inbox", "session", default=True)
+            self.assertEqual(self.cli("status")["deliveries"][0]["updated"], 0)
+            routed = self.drain()
+            self.assertEqual(len(routed), 1)
+            self.assertEqual(routed[0]["message_id"], mid)
+            self.assertEqual(routed[0]["state"], "offered")
+            self.assertEqual(routed[0]["session"], "inbox")
+
+    def test_unmatched_wakeup_on_configure_and_unregister(self):
+        from agent_mail import team_desktop
+
+        codex_id = "codex@alice"
+        self.box["local_agents"] = [AGENT, codex_id]
+        self.deliver(target=codex_id)
+        with patch("time.time", return_value=2000.0):
+            self.assertEqual(td.drain(self.box, self.store, [codex_id])[0]["reason"], "unmatched")
+        with patch("time.time", return_value=2010.0):
+            self.assertEqual(td.drain(self.box, self.store, [codex_id]), [])
+            with patch.object(mb, "update"):
+                team_desktop.configure(self.box, codex_id, off=True)
+            res = td.drain(self.box, self.store, [codex_id])
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["reason"], "unmatched")
+
+        self.deliver(repo="other")
+        td.register(self.box, AGENT, "api-only", "session", repo="api")
+        with patch("time.time", return_value=3000.0):
+            self.assertEqual(self.drain()[0]["reason"], "unmatched")
+        with patch("time.time", return_value=3010.0):
+            self.assertEqual(self.drain(), [])
+            self.cli("unregister", "--session", "api-only")
+            res = self.drain()
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["reason"], "unmatched")
+
+    def test_non_unmatched_waiting_retries_unaffected(self):
+        sid = "12345678-1234-4567-abcd-1234567890ab"
+        reg = td.register(self.box, AGENT, sid, "codex-desktop", default=True)
+        fake = MagicMock()
+        fake.Busy = RuntimeError
+        server = fake.private_server.return_value.__enter__.return_value
+        server.rpc.return_value = {"thread": {"cwd": reg["workspace"]}}
+        server.check.side_effect = [RuntimeError(), RuntimeError(), "previous"]
+        with patch.object(td, "codex_transport", fake):
+            self.deliver()
+            with patch("time.time", return_value=4000.0):
+                first = self.drain()
+                self.assertEqual(first[0]["state"], "waiting")
+                self.assertEqual(first[0]["reason"], "desktop-busy")
+            with patch("time.time", return_value=4005.0):
+                second = self.drain()
+                self.assertEqual(second[0]["state"], "waiting")
+                self.assertEqual(second[0]["reason"], "desktop-busy")
+            with patch("time.time", return_value=4010.0):
+                third = self.drain()
+                self.assertEqual(third[0]["state"], "completed")
+
+        # thread-busy also retries immediately on back-to-back drains
+        root = self.deliver()
+        child = self.deliver(thread_id=root)
+        scope = (self.box["store_id"], AGENT)
+        with td._database() as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
+                (*scope, root, root, sid, "reserved", "default", 5000.0),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
+                (*scope, child, root, None, "waiting", "thread-busy", 5000.0),
+            )
+        with (
+            patch.object(td, "fcntl", None),
+            patch("os.name", "posix"),
+            patch("time.time", return_value=5005.0),
+        ):
+            res = self.drain()
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["message_id"], child)
+            self.assertEqual(res[0]["state"], "waiting")
+            self.assertEqual(res[0]["reason"], "thread-busy")
+
 
 class MountedDelivery(unittest.TestCase):
     """Two independently signed accounts on a bare Git remote. No production services."""

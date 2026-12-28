@@ -42,6 +42,7 @@ ADAPTERS = (
 LIVE_ADAPTERS = {"codex-live": "codex@", "agy-live": "agy@"}
 DESKTOP_ADAPTERS = {"codex-desktop", "agy-desktop"}
 COMMAND_ADAPTERS = {"cli", "custom", *LIVE_ADAPTERS}
+UNMATCHED_RETRY_SECONDS = 1800
 
 
 def client_kind(adapter):
@@ -108,6 +109,17 @@ def _database():
         yield db
     finally:
         db.close()
+
+
+def _reset_unmatched(scope, db=None):
+    sql = "UPDATE deliveries SET updated=0 WHERE store=? AND identity=? AND state='waiting' AND reason='unmatched'"
+    if db is not None:
+        db.execute(sql, scope)
+        return
+    if not (mb.config().parent / "receivers.sqlite3").is_file():
+        return
+    with _database() as conn, conn:
+        conn.execute(sql, scope)
 
 
 def _scope(box, identity):
@@ -253,6 +265,7 @@ def update_live_receiver(store, body):
             "UPDATE receivers SET config=? WHERE store=? AND identity=? AND session=?",
             (json.dumps(cfg), *scope, session),
         )
+        _reset_unmatched(scope, db)
         return _live_receiver(row, cfg, active)
 
 
@@ -381,6 +394,7 @@ def register(
             "INSERT OR REPLACE INTO receivers VALUES (?,?,?,?,?)",
             (*scope, session, json.dumps(cfg), time.time() + ttl if ttl else 0),
         )
+        _reset_unmatched(scope, db)
     if desktop_session:
         # Reconsider waiting mail locally, even when the remote has no changes.
         (mb.location(scope[0]) / "tmp" / "last-route.json").unlink(missing_ok=True)
@@ -753,10 +767,17 @@ def _drain_locked(box, store, scopes):
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     old = db.execute(
-                        "SELECT state,reason,session FROM deliveries WHERE store=? AND identity=? AND message_id=?",
+                        "SELECT state,reason,session,updated FROM deliveries WHERE store=? AND identity=? AND message_id=?",
                         (*scope, mid),
                     ).fetchone()
                     if old and old["state"] != "waiting":
+                        continue
+                    if (
+                        old
+                        and old["reason"] == "unmatched"
+                        and old["updated"]
+                        and 0 <= time.time() - old["updated"] < UNMATCHED_RETRY_SECONDS
+                    ):
                         continue
                     router = any((box.get(k) or {}).get("identity") == identity
                                  for k in ("codex_router", "agy_router"))
@@ -928,6 +949,7 @@ def main(argv=None):
                         (*scope, args.session),
                     )
                 mb.require(changed.rowcount == 1, "Unknown session")
+                _reset_unmatched(scope, db)
                 output = {"ok": True}
     print(json.dumps(output))
 

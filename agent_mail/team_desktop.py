@@ -101,7 +101,7 @@ def router(sessions, cfg):
 
 
 def configure(box, identity, sid=None, off=False):
-    from .team_delivery import VerifiedInbox, _live_window, _scope, _workspace
+    from .team_delivery import VerifiedInbox, _live_window, _reset_unmatched, _scope, _workspace
 
     scope = _scope(box, identity)
     agent = _agent(identity)
@@ -109,6 +109,7 @@ def configure(box, identity, sid=None, off=False):
     key = ROUTER_KEYS[agent]
     if off:
         mb.update(box["alias"], **{key: None})
+        _reset_unmatched(scope)
         return {"enabled": False}
     view = VerifiedInbox(mb.open_box(box), identity)
     cfg = dict(identity=identity, client="desktop", router=sid, **_live_window(view, identity))
@@ -125,6 +126,7 @@ def configure(box, identity, sid=None, off=False):
             )
     mb.require(info.is_file() and not info.is_symlink(), "Invalid Router rules")
     mb.update(box["alias"], **{key: cfg})
+    _reset_unmatched(scope)
     (mb.location(scope[0]) / "tmp" / "last-route.json").unlink(missing_ok=True)
     return {"enabled": True, "client": "desktop", "router": selected, "info": str(info)}
 
@@ -344,7 +346,7 @@ def choose(db, box, scope, view, msg, old, fallback):
 
 
 def delegate(box, identity, mid, worker):
-    from .team_delivery import _database, _scope
+    from .team_delivery import _database, _reset_unmatched, _scope
 
     scope = _scope(box, identity)
     agent, cfg = _config(box, identity)
@@ -376,6 +378,7 @@ def delegate(box, identity, mid, worker):
             (worker, time.time(), *scope, mid, sid),
         )
         mb.require(changed.rowcount == 1, "Not awaiting router assignment")
+        _reset_unmatched(scope, db)
     # A late assignment should wake the local scanner even without a new fetch.
     (mb.location(scope[0]) / "tmp" / "last-route.json").unlink(missing_ok=True)
     return {"id": mid, "delegated": True}
