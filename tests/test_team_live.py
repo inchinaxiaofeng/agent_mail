@@ -48,7 +48,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             ex.url = str(remote)
 
         for change in [
-            patch.dict(os.environ, self.profile("one"), AGENT_MAIL_HOME="", AMAIL_TOKEN_WORK=""),
+            patch.dict(os.environ, Live.profile(self, "one"), AGENT_MAIL_HOME="", AMAIL_TOKEN_WORK=""),
             patch.object(Exchange, "__init__", local),
             patch("agent_mail.exchange.private"),
             patch.object(team_client, "github_user", return_value="alice"),
