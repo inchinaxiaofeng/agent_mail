@@ -167,11 +167,30 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     $("team-error").textContent = text;
     $("team-error").hidden = !text;
   }
+  function syncStatus(box) {
+    const state = box?.listener;
+    if (!state) return "";
+    const parts = [!box.autosync ? "已关闭自动同步" :
+      state.watching ? "后台收信中" : "未检测到新版收信服务"];
+    if (state.last_sync) {
+      const date = new Date(state.last_sync * 1000);
+      parts.push("上次同步 " + date.toLocaleString([], {
+        month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
+      }));
+    } else if (box.autosync) parts.push("等待首次同步");
+    if (!box.observe) parts.push(state.desktop ? "已绑定 " + state.desktop : "未绑定 Codex 总台");
+    return parts.join(" · ");
+  }
   function renderScope() {
     $("team-scope").textContent = ctx
       ? [ctx.repository, ctx.me, !isOwner() && (ctx.autosync ? "自动同步" : "手动同步"),
           ctx.observe && "本机只读"].filter(Boolean).join(" · ")
       : "使用本机 SSH 身份";
+    const health = $("team-sync-status");
+    if (health) {
+      health.textContent = syncStatus(ctx);
+      health.hidden = !health.textContent;
+    }
     $("team-sync-label").hidden = !isOwner();
     $("team-sync").checked = !!ctx?.autosync;
     $("team-sync-label").querySelector("span").textContent = ctx?.observe

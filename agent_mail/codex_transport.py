@@ -17,23 +17,28 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 
+_RPC_TIMEOUT = 15
+
+
 class Busy(Exception):
     """The queue has not been touched. A later attempt is safe."""
 
 
 def matches_thread(thread, sid, project):
+    path = Path(thread.get("path") or "")
+    if (
+        thread["id"] != sid
+        or thread.get("canAcceptDirectInput") is False
+        or "archived_sessions" in {os.path.normcase(p) for p in path.parts}
+    ):
+        return False
     cwd = Path(thread["cwd"])
-    if os.path.isabs(project):
-        # Native Windows may report a verbatim path for the same workspace.
-        matches = cwd.samefile(project) if os.name == "nt" else cwd.resolve() == Path(project).resolve()
-    else:
-        matches = cwd.name == project
-    return (
-        thread["id"] == sid
-        and matches
-        and "archived_sessions" not in {os.path.normcase(p) for p in Path(thread.get("path") or "").parts}
-        and thread.get("canAcceptDirectInput") is not False
-    )
+    if not os.path.isabs(project):
+        return cwd.name == project
+    # Native Windows may report a verbatim path for the same workspace.
+    if os.name == "nt":
+        return cwd.samefile(project)
+    return cwd.resolve() == Path(project).resolve()
 
 
 class Server:
@@ -52,9 +57,13 @@ class Server:
     def rpc(self, method, **params):
         self.seq += 1
         self.ws.send(json.dumps(dict(id=self.seq, method=method, params=params)))
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + _RPC_TIMEOUT
         while time.monotonic() < deadline:
-            obj = json.loads(self.ws.recv())
+            if self.url is None:
+                raw = self.ws.recv(timeout=max(0, deadline - time.monotonic()))
+            else:
+                raw = self.ws.recv()
+            obj = json.loads(raw)
             if "method" in obj:
                 if "id" in obj:
                     # Never grant unattended approval or interactive input.
@@ -212,9 +221,9 @@ class _Stdio:
     def send(self, payload):
         self._outgoing.put(payload.encode("utf-8") + b"\n")
 
-    def recv(self):
+    def recv(self, timeout):
         try:
-            line = self._incoming.get(timeout=15)
+            line = self._incoming.get(timeout=timeout)
         except queue.Empty:
             raise TimeoutError("Codex app-server response") from None
         if line is None:

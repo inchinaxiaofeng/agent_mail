@@ -35,7 +35,8 @@ def _shortcut():
         raise ValidationError("The Windows startup installer requires native Windows")
     from win32com.shell import shell, shellcon
 
-    folder = shell.SHGetFolderPath(0, shellcon.CSIDL_STARTUP | shellcon.CSIDL_FLAG_CREATE, None, 0)
+    # CSIDL_FLAG_DONT_VERIFY lets status work before the Startup folder exists.
+    folder = shell.SHGetFolderPath(0, shellcon.CSIDL_STARTUP | 0x4000, None, 0)
     return Path(folder) / (_NAME + ".lnk")
 
 

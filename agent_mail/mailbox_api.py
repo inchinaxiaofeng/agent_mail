@@ -76,6 +76,9 @@ def request(server, body, method):
     enabled = internal.home == (Path.home() / ".agent_mail").resolve()
     boxes = [b for b in mb.entries().values() if b["enabled"]] if enabled else []
     if method == "GET":
+        from . import team_runtime
+
+        daemon = team_runtime.owner() if enabled else {}
         data = []
         for b in boxes:
             row = {k: b[k] for k in ("alias", "store_id", "me", "peers", "repository")}
@@ -101,6 +104,7 @@ def request(server, body, method):
                     counts_by_identity=counts,
                     observe=b.get("observe", False),
                     autosync=b.get("autosync", False),
+                    listener=team_runtime.describe(b, daemon),
                     identity_peers={i: [a for a in contacts if a != i] for i in ids},
                 )
                 if not b.get("observe") and b["me"].startswith("human@"):

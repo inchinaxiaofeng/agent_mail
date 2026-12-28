@@ -33,4 +33,4 @@ jobs:
           & $binary.FullName --version
           "AMAIL_TEST_CODEX_BIN=$($binary.FullName)" >> $env:GITHUB_ENV
       - name: Check background sync, real Windows shortcut and session delivery
-        run: python -X utf8 -m unittest -v tests.test_team_runtime tests.test_team_service tests.test_windows_routing tests.test_windows_transport
+        run: python -X utf8 -m unittest -v tests.test_team_runtime tests.test_team_service tests.test_windows_routing tests.test_windows_transport tests.test_windows_integration

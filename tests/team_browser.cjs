@@ -19,6 +19,7 @@ function box(alias) {
   const identities = [human, agent, receiver];
   return {
     store_id: alias + "-store", alias, repository: "owner/" + alias, team: true,
+    listener: { watching: true, desktop: receiver, last_sync: 1700000000 },
     me: human, identities, peers: all.filter(a => a !== human),
     identity_peers: Object.fromEntries(identities.map(id => [id, all.filter(a => a !== id)])),
     unread: 2, counts_by_identity: { [human]: { unread: 2 }, [agent]: { unread: 5 }, [receiver]: { unread: 1 } },
@@ -192,10 +193,12 @@ async function exercise(browser, float, narrow = false) {
     return;
   }
   await $("#team-people").click();
+  assert.match(await $("#team-sync-status").innerText(), /已关闭自动同步/);
   await $("#team-sync").check();
   await page.waitForFunction(() => !document.querySelector("#team-browser").inert);
   assert.deepEqual(last("autosync"), { action: "autosync", store_id: "de-store", identity: human, enabled: true });
   assert(await $("#team-sync").isChecked());
+  assert.match(await $("#team-sync-status").innerText(), /后台收信中.*上次同步.*已绑定 codex@alice/);
   await $("#team-query").fill("review");
   assert.equal(await $(".team-row").count(), 1);
   assert.equal(await $("#team-rows b").count(), 0);

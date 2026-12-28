@@ -3,9 +3,11 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -48,6 +50,15 @@ class InboxRouting(unittest.TestCase):
     def register(self, role, ok=True):
         return self.command("session", "register", "--desktop", "--as", "codex",
                             "--workspace", str(self.workspace), "--role", role, ok=ok)
+
+    def test_powershell_command_uses_console_python_without_path_lookup(self):
+        launch = self.root / "O'Brien & 用户" / "pythonw.exe"
+        with patch.object(sys, "platform", "win32"), patch.object(sys, "executable", str(launch)):
+            command = team_desktop._command()
+        self.assertTrue(command.startswith("& '"))
+        self.assertIn("O''Brien & 用户", command)
+        self.assertIn("python.exe' -E", command)
+        self.assertTrue(command.endswith("-X utf8 -m agent_mail"))
 
     def test_register_verifies_original_thread_before_initializing(self):
         with patch.object(codex_transport, "stdio_server") as connect:
@@ -168,5 +179,19 @@ class InboxRouting(unittest.TestCase):
             self.assertEqual([c.args[0] for c in server.send.call_args_list],
                              [self.worker, self.hub, self.worker, self.worker, self.hub])
             self.assertTrue(live_platform.private_file(mb.config().parent / "receivers.sqlite3"))
-            self.assertFalse(team_delivery.VerifiedInbox(store, ME).read_message(
-                again["id"], agent_id=ME)["is_read"])
+            view = team_delivery.VerifiedInbox(store, ME)
+            self.assertFalse(view.read_message(again["id"], agent_id=ME)["is_read"])
+            item = view.messages[again["id"]][0]
+            cfg = box["codex_router"]
+            with team_delivery._database() as db:
+                def assigned(candidate, identity=ME, repo=box["store_id"], config=cfg):
+                    return team_desktop._assigned_worker(db, (repo, identity), view, candidate, config)
+                self.assertEqual(assigned(item), self.worker)
+                self.assertIsNone(assigned(item, identity="codex@other"))
+                self.assertIsNone(assigned(item, repo="other"))
+                self.assertIsNone(assigned(item, config={"since": 1e12}))
+                self.assertIsNone(assigned(replace(item, from_agent="someone@else")))
+                self.assertIsNone(assigned(replace(item, reply_to=None)))
+                with patch.object(view, "unchanged", return_value=False):
+                    with self.assertRaises(mb.ValidationError):
+                        assigned(item)

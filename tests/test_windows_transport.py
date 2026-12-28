@@ -13,13 +13,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_mail import codex_transport as transport
+from agent_mail import codex_transport as transport, desktop
 
 
 # Run the other side of both OS pipes in a child. No console encoding or
 # shell interpolation should ever affect the actual queue payload.
 _PEER = r"""
-import json, os, sys
+import json, os, sys, time
 scenario = sys.argv[1]
 assert sys.argv[2:] == ["app-server", "--listen", "stdio://"]
 queued = None
@@ -40,6 +40,9 @@ for line in sys.stdin.buffer:
         reply = json.loads(sys.stdin.buffer.readline())
         assert reply["id"] == "ask" and reply["error"]["code"] == -32601
         result = {}
+    elif method == "stall":
+        time.sleep(0.4)
+        break
     elif method == "thread/read":
         result = {"thread": {"id": params["threadId"], "cwd": os.getcwd(),
                              "status": {"type": "active" if scenario == "busy" else "idle"}}}
@@ -105,9 +108,28 @@ class StdioTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     server.send("sid", "before", "text")
 
+    def test_silent_pipe_has_a_deadline(self):
+        with _peer("ok") as server, patch.object(transport, "_RPC_TIMEOUT", 0.1):
+            with self.assertRaises(TimeoutError):
+                server.rpc("stall")
+
     def test_unsupported_rpc_does_not_retry(self):
         with _peer("ok") as server, self.assertRaises(RuntimeError):
             server.rpc("unsupported")
+
+
+class _CodexHome(tempfile.TemporaryDirectory):
+    """Allow Windows to release CLI file handles after app-server exits."""
+
+    def cleanup(self):
+        deadline = time.monotonic() + 12
+        while True:
+            try:
+                return super().cleanup()
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33, 145) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
 
 
 class _Model(BaseHTTPRequestHandler):
@@ -146,7 +168,7 @@ class CodexSmoke(unittest.TestCase):
         self.addCleanup(model.server_close)
         threading.Thread(target=model.serve_forever, daemon=True).start()
         self.addCleanup(model.shutdown)
-        with tempfile.TemporaryDirectory() as home:
+        with _CodexHome() as home:
             root = Path(home).resolve()
             (root / "config.toml").write_text(
                 'model_provider = "fixture"\nmodel = "test-only"\n'
@@ -159,12 +181,15 @@ class CodexSmoke(unittest.TestCase):
                 "PATH", "PATHEXT", "LANG", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC",
                 "PROGRAMFILES", "PROGRAMDATA", "USERNAME", "COMPUTERNAME",
             ) if k in os.environ}
-            env.update(HOME=home, USERPROFILE=home, CODEX_HOME=home,
+            env.update(HOME=home, USERPROFILE=home, CODEX_HOME=home, AMAIL_CODEX_BIN=str(binary),
                        APPDATA=home, LOCALAPPDATA=home, TEMP=home, TMP=home, TMPDIR=home)
             with patch.dict(os.environ, env, clear=True):
+                # The isolated profile is disposable. A transient helper on
+                # Windows can outlive the CLI and hold the thread cwd open.
+                workspace = Path(__file__).resolve().parent
                 with transport.stdio_server(binary) as seed:
                     sid = seed.rpc(
-                        "thread/start", cwd=str(root), approvalPolicy="never", sandbox="read-only",
+                        "thread/start", cwd=str(workspace), approvalPolicy="never", sandbox="read-only",
                     )["thread"]["id"]
                     seed.rpc("turn/start", threadId=sid, input=[dict(type="text", text="first")])
                     for _ in range(100):
@@ -179,9 +204,10 @@ class CodexSmoke(unittest.TestCase):
                     else:
                         self.fail("Seed turn did not finish")
                 self.assertEqual(model.calls, 1)
+                self.assertTrue(desktop.verify_codex(sid, workspace))
                 connect = transport.private_server if os.name == "nt" else transport.stdio_server
                 with connect(binary) as server:
-                    before = server.check(sid, str(root))
+                    before = server.check(sid, str(workspace))
                     self.assertEqual(model.calls, 1)
                     receipt = server.send(sid, before, '新邮件 & "first" %LOCAL%')
                     self.assertNotEqual(before, receipt)

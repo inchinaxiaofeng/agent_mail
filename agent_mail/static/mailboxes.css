@@ -67,7 +67,7 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
   background-color:var(--bg-subtle); border:1px solid var(--border);
 }
 #team-tools .btn { height:28px; padding:0 9px }
-#team-scope, .team-info small, .team-empty {
+#team-scope, #team-sync-status, .team-info small, .team-empty {
   color:var(--text-muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere;
 }
 #team-scope { margin-top:3px }
