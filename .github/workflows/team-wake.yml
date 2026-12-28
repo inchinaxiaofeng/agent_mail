@@ -1,0 +1,36 @@
+name: Team mail background delivery
+on:
+  push:
+    branches: [dev, "codex/windows-mail-wake"]
+    paths: ["agent_mail/**", "install.py", "install.cmd", "tests/test_team*.py", "tests/test_windows*.py", ".github/workflows/team-wake.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  delivery:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install ".[desktop]"
+      - name: Provision native Codex CLI on Windows for the offline model test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$env:RUNNER_TEMP/cli" "@openai/codex@0.172.0-win32-x64"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = Get-ChildItem "$env:RUNNER_TEMP/cli/node_modules" -Filter codex.exe -Recurse | Select-Object -First 1
+          if (!$binary) { throw "Native Codex CLI missing" }
+          & $binary.FullName --version
+          "AMAIL_TEST_CODEX_BIN=$($binary.FullName)" >> $env:GITHUB_ENV
+      - name: Check background sync, real Windows shortcut and session delivery
+        run: python -X utf8 -m unittest -v tests.test_team_runtime tests.test_team_service tests.test_windows_routing tests.test_windows_transport

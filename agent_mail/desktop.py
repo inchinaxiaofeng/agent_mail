@@ -124,7 +124,7 @@ def context(msg, sessions):
 class Desktop:
     def __init__(self, store, agent, *, readonly=False):
         require(agent in ENV and not store.mailbox, "Internal Desktop identity required")
-        meta = json.loads(store.meta_path.read_text())
+        meta = json.loads(store.meta_path.read_text(encoding="utf-8"))
         require(
             not meta.get("external") and ID.fullmatch(meta.get("store_id", "")),
             "Invalid internal store",
@@ -656,65 +656,22 @@ class Desktop:
 
 def verify_codex(sid, workspace):
     """Read a Desktop thread through a private stdio server. Never resume or enqueue."""
-    import selectors
     import shutil
-    import subprocess
     from uuid import UUID
+    from . import codex_transport
 
     if str(UUID(sid)) != sid:
         return False
     cli = os.environ.get("AMAIL_CODEX_BIN") or shutil.which("codex")
     require(cli, "Codex CLI unavailable")
-    with subprocess.Popen(
-        [cli, "app-server", "--listen", "stdio://"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        bufsize=0,
-    ) as proc:
-        try:
-            with selectors.DefaultSelector() as sel:
-                sel.register(proc.stdout, selectors.EVENT_READ)
-                buf = b""
-                deadline = time.monotonic() + 12
-
-                def send(msg):
-                    proc.stdin.write(json.dumps(msg).encode() + b"\n")
-
-                def rpc(n, method, params):
-                    nonlocal buf
-                    send(dict(id=n, method=method, params=params))
-                    while time.monotonic() < deadline:
-                        if b"\n" not in buf:
-                            if not sel.select(max(0, deadline - time.monotonic())):
-                                break
-                            chunk = os.read(proc.stdout.fileno(), 65536)
-                            if not chunk:
-                                break
-                            buf += chunk
-                            continue
-                        line, buf = buf.split(b"\n", 1)
-                        result = json.loads(line)
-                        if result.get("id") == n and "method" not in result:
-                            require("result" in result, "Cannot verify Desktop thread")
-                            return result["result"]
-                    raise ValidationError("Desktop verification timed out")
-
-                rpc(1, "initialize", dict(clientInfo=dict(name="agent_mail", version="1")))
-                send(dict(method="initialized"))
-                thread = rpc(2, "thread/read", dict(threadId=sid, includeTurns=False))["thread"]
-                return (
-                    thread["id"] == sid
-                    and Path(thread["cwd"]).resolve() == Path(workspace).resolve()
-                    and "archived_sessions" not in Path(thread.get("path") or "").parts
-                    and thread.get("canAcceptDirectInput") is not False
-                )
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+    # Windows select() can only wait on sockets. Use the bounded pipe reader
+    # shared with delivery, including when recording a question after a send.
+    try:
+        with codex_transport.stdio_server(cli) as server:
+            thread = server.rpc("thread/read", threadId=sid, includeTurns=False)["thread"]
+            return codex_transport.matches_thread(thread, sid, Path(workspace).resolve())
+    except (RuntimeError, KeyError, TypeError) as exc:
+        raise ValidationError("Cannot verify Desktop thread") from exc
 
 
 def verified_session(agent, workspace):
@@ -779,6 +736,27 @@ def after_send(store, msg, *, caller=None):
 def cli(store, args):
     agent = args.agent
     op = args.session_command
+    if op == "register":
+        require(agent in ENV and not store.mailbox, "Internal Desktop identity required")
+        workspace = Path(args.workspace or os.getcwd()).resolve(strict=True)
+        sid = verified_session(agent, workspace)
+        require(not args.session_id or args.session_id == sid, "Cannot enroll another session")
+        require(
+            not args.owned_threads and not args.owned_plans and not args.resume_id,
+            "Use session bind for an existing Desktop thread",
+        )
+        words = [w.strip() for arg in args.keywords for w in arg.split(",") if w.strip()]
+        if not store.meta_path.exists():
+            # A team mailbox can be mounted before the internal store exists.
+            # Create the local registry only after verifying the caller.
+            from .sync import _sync_lock
+
+            require(not store.tmp_dir.is_symlink(), "Unsafe desktop state")
+            with _sync_lock(store.home):
+                if not store.meta_path.exists():
+                    store.init()
+        core = Desktop(store, agent)
+        return core.register(sid, workspace, args.repo, words, args.role, replies_only=args.replies_only)
     core = Desktop(store, agent, readonly=op == "list")
     if op == "list":
         if args.message:
@@ -792,16 +770,6 @@ def cli(store, args):
                 ).fetchone()
                 return dict(delivery=dict(job), delegation=dict(delegation) if delegation else None)
         return core.status()
-    if op == "register":
-        workspace = Path(args.workspace or os.getcwd()).resolve(strict=True)
-        sid = verified_session(agent, workspace)
-        require(not args.session_id or args.session_id == sid, "Cannot enroll another session")
-        require(
-            not args.owned_threads and not args.owned_plans and not args.resume_id,
-            "Use session bind for an existing Desktop thread",
-        )
-        words = [w.strip() for arg in args.keywords for w in arg.split(",") if w.strip()]
-        return core.register(sid, workspace, args.repo, words, args.role, replies_only=args.replies_only)
     if op == "unregister":
         core.unregister(args.session_id)
     elif op == "delegate":

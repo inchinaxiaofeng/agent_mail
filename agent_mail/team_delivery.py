@@ -421,7 +421,9 @@ def _codex_turn(session, project, prompt, ready=None):
     with codex_transport.private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
         if not ready:
             thread = server.rpc("thread/read", threadId=session, includeTurns=False)["thread"]
-            mb.require(Path(thread["cwd"]).resolve() == Path(project), "Desktop scope changed")
+            cwd = Path(thread["cwd"])
+            matches = cwd.samefile(project) if os.name == "nt" else cwd.resolve() == Path(project)
+            mb.require(matches, "Desktop scope changed")
         try:
             previous = server.check(session, project)
             if ready:
@@ -508,7 +510,7 @@ class VerifiedInbox(ExternalStore):
             return
         stamp = anchor.stat()
         self.generation = (stamp.st_ino, stamp.st_mtime_ns)
-        verified = json.loads(anchor.read_text())
+        verified = json.loads(anchor.read_text(encoding="utf-8"))
         # Older anchors have no store stamp. Never accept a different store's snapshot.
         mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
                    "Verified mailbox binding mismatch")

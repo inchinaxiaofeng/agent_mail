@@ -1,19 +1,39 @@
 """Local Desktop queue shared by the internal listener and team mailboxes."""
 
+import io
 import json
 import logging
 import os
+import queue
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 
 class Busy(Exception):
     """The queue has not been touched. A later attempt is safe."""
+
+
+def matches_thread(thread, sid, project):
+    cwd = Path(thread["cwd"])
+    if os.path.isabs(project):
+        # Native Windows may report a verbatim path for the same workspace.
+        matches = cwd.samefile(project) if os.name == "nt" else cwd.resolve() == Path(project).resolve()
+    else:
+        matches = cwd.name == project
+    return (
+        thread["id"] == sid
+        and matches
+        and "archived_sessions" not in {os.path.normcase(p) for p in Path(thread.get("path") or "").parts}
+        and thread.get("canAcceptDirectInput") is not False
+    )
 
 
 class Server:
@@ -64,18 +84,7 @@ class Server:
 
     def check(self, sid, project):
         thread = self.rpc("thread/read", threadId=sid, includeTurns=False)["thread"]
-        cwd = Path(thread["cwd"])
-        matches = (
-            cwd.resolve() == Path(project).resolve()
-            if os.path.isabs(project)
-            else cwd.name == project
-        )
-        if (
-            thread["id"] != sid
-            or not matches
-            or "archived_sessions" in Path(thread.get("path") or "").parts
-            or thread.get("canAcceptDirectInput") is False
-        ):
+        if not matches_thread(thread, sid, project):
             raise ValueError("Target no longer matches")
         last = self.last(sid)
         # A separate app-server can label an ongoing Desktop turn as interrupted.
@@ -88,6 +97,25 @@ class Server:
         return last["id"]
 
     def send(self, sid, previous, text):
+        if self.url is None:
+            # Same queue as codex queue --resume. Never retry an ambiguous enqueue
+            # or substitute turn/start, which could interrupt another user's turn.
+            cid = str(uuid.uuid4())
+            queued = self.rpc(
+                "thread/queue/add", threadId=sid, clientUserMessageId=cid,
+                input=[{"type": "text", "text": text}],
+            )["queuedSubmission"]
+            if not queued.get("id") or queued.get("clientUserMessageId") != cid:
+                raise RuntimeError("Unconfirmed queue receipt")
+            resumed = self.rpc("thread/resume", threadId=sid, excludeTurns=True)
+            if resumed["thread"]["id"] != sid:
+                raise RuntimeError("Unexpected resumed thread")
+        else:
+            cid = None
+            self._queue_remote(sid, text)
+        return self._wait(sid, previous, text, cid)
+
+    def _queue_remote(self, sid, text):
         result = subprocess.run(
             [
                 self.cli,
@@ -114,6 +142,8 @@ class Server:
             logging.warning(
                 "Queue response inconclusive. Checking the turn without resending."
             )
+
+    def _wait(self, sid, previous, text, cid):
         start = time.monotonic()
         deadline = start + 300
         while time.monotonic() < deadline:
@@ -129,17 +159,101 @@ class Server:
             matches = any(
                 part.get("text") == text
                 for item in row.get("items", [])
-                if item["type"] == "userMessage"
+                if item["type"] == "userMessage" and (cid is None or item.get("clientId") == cid)
                 for part in item.get("content", [])
             )
-            if row.get("status") == "completed" and matches:
-                return
+            if (
+                row.get("status") == "completed"
+                and row.get("completedAt")
+                and row.get("id")
+                and row["id"] == last.get("id")
+                and matches
+            ):
+                return row["id"]
             raise RuntimeError("No matching completed turn")
         raise TimeoutError("Turn completion")
 
 
+class _Stdio:
+    """A private JSONL channel. Windows select() cannot wait on anonymous pipes."""
+
+    def __init__(self, proc):
+        self._incoming = queue.SimpleQueue()
+        self._outgoing = queue.SimpleQueue()
+        self._proc = proc
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._writer = threading.Thread(target=self._write, daemon=True)
+        self._reader.start()
+        self._writer.start()
+
+    def _read(self):
+        try:
+            with io.BufferedReader(self._proc.stdout) as stream:
+                for line in stream:
+                    self._incoming.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._incoming.put(None)
+
+    def _write(self):
+        # Keep RPC timeouts effective even if a child stops reading a full pipe.
+        try:
+            with self._proc.stdin as stream:
+                for line in iter(self._outgoing.get, None):
+                    while line:
+                        size = stream.write(line)
+                        if not size:
+                            raise BrokenPipeError()
+                        line = line[size:]
+        except (OSError, ValueError):
+            self._incoming.put(None)
+
+    def send(self, payload):
+        self._outgoing.put(payload.encode("utf-8") + b"\n")
+
+    def recv(self):
+        try:
+            line = self._incoming.get(timeout=15)
+        except queue.Empty:
+            raise TimeoutError("Codex app-server response") from None
+        if line is None:
+            raise RuntimeError("Codex app-server pipe closed")
+        return line
+
+    def close(self):
+        self._outgoing.put(None)
+        try:
+            self._proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+        self._writer.join(timeout=1)
+        self._reader.join(timeout=1)
+
+
+@contextmanager
+def stdio_server(cli):
+    """Own one private app-server. Only constant arguments reach a Windows npm shim."""
+    exe = shutil.which(os.fspath(cli))
+    if not exe:
+        raise FileNotFoundError("Codex CLI unavailable")
+    proc = subprocess.Popen(
+        [exe, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    with closing(_Stdio(proc)) as channel:
+        yield Server(exe, None, channel)
+
+
 @contextmanager
 def private_server(cli):
+    if os.name == "nt":
+        with stdio_server(cli) as server:
+            yield server
+        return
+
     import websocket
 
     with tempfile.TemporaryDirectory(prefix="amail-", dir="/tmp") as folder:

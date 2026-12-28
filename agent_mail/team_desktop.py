@@ -14,6 +14,9 @@ from .store import MailStore, message_requires_reply
 from .team import address
 
 
+ROUTED_REASONS = ("router", "answer", "router-delegation", "thread-worker")
+
+
 def registry():
     # Read only the Desktop registration. Mail and questions stay in their own stores.
     return desktop.Desktop(
@@ -98,6 +101,37 @@ def remember(box, msg):
         )
 
 
+def _assigned_worker(db, scope, view, item, cfg):
+    """Follow signed direct replies back to a completed local delegation."""
+    if not item.reply_to:
+        return None
+    delegated = dict(db.execute(
+        "SELECT message_id,session FROM deliveries WHERE store=? AND identity=? AND thread=? "
+        "AND state='completed' AND reason='router-delegation' AND updated>=?",
+        (*scope, item.thread_id, cfg["since"]),
+    ))
+    if not delegated:
+        return None
+    identity, peer = scope[1], item.from_agent
+    seen, owners = {item.id}, set()
+    mid = item.reply_to
+    while mid:
+        parent = view.messages.get(mid)
+        mb.require(parent and mid not in seen and view.unchanged(mid), "Invalid reply chain")
+        seen.add(mid)
+        msg = parent[0]
+        if (msg.thread_id != item.thread_id or msg.cc or msg.target_session
+                or not ((msg.from_agent == identity and msg.to == [peer])
+                        or (msg.from_agent == peer and msg.to == [identity]))
+                or (msg.repo and msg.repo != item.repo)):
+            break
+        if mid in delegated and msg.repo == item.repo:
+            owners.add(delegated[mid])
+        mid = msg.reply_to
+    mb.require(len(owners) <= 1, "Ambiguous thread worker")
+    return next(iter(owners), None)
+
+
 def choose(db, box, scope, view, msg, old, fallback):
     """Run inside the same immediate transaction that reserves this delivery."""
     from .team_delivery import active_addresses
@@ -106,13 +140,15 @@ def choose(db, box, scope, view, msg, old, fallback):
     cfg = box.get("codex_router")
     identity = scope[1]
     if not cfg or cfg["identity"] != identity:
-        if old and old["reason"] in ("router", "answer", "router-delegation"):
+        if old and old["reason"] in ROUTED_REASONS:
             return "review"
         return fallback
     mid = msg["id"]
     item = view.messages[mid][0]
     sent = datetime.fromisoformat(item.created_at.replace("Z", "+00:00")).timestamp()
     if mid in cfg["initial_ids"] or sent < int(cfg["since"] * 1000) / 1000:
+        if old and old["reason"] in ROUTED_REASONS:
+            return "review"
         return fallback
     if fallback[2] == "thread-busy":
         return fallback
@@ -147,7 +183,16 @@ def choose(db, box, scope, view, msg, old, fallback):
     if not message_requires_reply(item, identity) and item.priority != "urgent":
         return "quiet"
     try:
-        sid = router(registry().sessions(), cfg)
+        sessions = registry().sessions()
+        sid = router(sessions, cfg)
+        worker = _assigned_worker(db, scope, view, item, cfg)
+        if old and old["reason"] == "thread-worker" and old["session"] != worker:
+            return "review"
+        if worker:
+            entry = sessions.get(worker, {})
+            if worker == sid or entry.get("role") != "worker" or entry.get("replies_only"):
+                return "review"
+            return worker, None, "thread-worker"
     except (ValueError, OSError, mb.ValidationError):
         return "review"
     return sid, None, "router"
@@ -183,6 +228,17 @@ def delegate(box, identity, mid, worker):
     return {"id": mid, "delegated": True}
 
 
+def _command():
+    if sys.platform != "win32":
+        return "amail"
+    # Login shortcuts use pythonw.exe. A Desktop turn needs a console and
+    # cannot assume the user's Scripts directory is on PATH.
+    python = Path(sys.executable).with_name("python.exe")
+    quoted = str(python).replace("'", "''")
+    safe_path = " -P" if sys.version_info >= (3, 11) else ""
+    return f"& '{quoted}' -E{safe_path} -X utf8 -m agent_mail"
+
+
 def dispatch(box, event, reason):
     from .team_delivery import VerifiedInbox, _codex_turn, _scope, _workspace
 
@@ -190,7 +246,8 @@ def dispatch(box, event, reason):
     sessions = registry().sessions()
     entry = sessions.get(sid)
     mb.require(entry, "Session revoked")
-    cmd = f"amail --mailbox {box['alias']} check {mid} --as {identity}"
+    amail = _command()
+    cmd = f"{amail} --mailbox {box['alias']} check {mid} --as {identity}"
     if reason == "router":
         info = _workspace(box, identity) / "ROUTER_INFO.md"
         mb.require(
@@ -201,7 +258,7 @@ def dispatch(box, event, reason):
         )
         purpose = (
             f"总台分拣。仅按本机 {info} 和已登记职责，唯一匹配时只可本地执行 "
-            f"amail team delegate {box['alias']} --as {identity} --message {mid} --to 会话ID，"
+            f"{amail} team delegate {box['alias']} --as {identity} --message {mid} --to 会话ID，"
             "不确定则留待人工审查。"
         )
     else:

@@ -331,7 +331,7 @@ def _route_verified(box, store):
     stamp = _generation(store.tmp_dir)
     routed = drain(box, store, mb.senders(box))
     counts = dict(routes=len(routed), route_states=dict(Counter(r["state"] for r in routed)))
-    if any(r["state"] == "waiting" and r["reason"] in ("answer", "router", "router-delegation")
+    if any(r["state"] == "waiting" and r["reason"] in ("answer", "router", "router-delegation", "thread-worker", "desktop-busy", "desktop-unavailable")
            for r in routed):
         counts["retry_at"] = time.time() + 15
     if stamp is not None:
@@ -382,7 +382,7 @@ class _SyncBackoff:
         self.failures.pop(alias, None)
 
 
-def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
+def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, managed=False):
     # Watch atomic replacements via the parent directory. Subscribe before
     # recomputing deadlines, so a concurrent delivery cannot be missed.
     boxes = [mb.get(a) for a in selected]
@@ -403,7 +403,7 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
                     flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
                     fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE)], 0, 0)
         now = time.time()
-        delays = [max(8, interval)]
+        delays = [3 if managed else max(8, interval)]
         for box in boxes:
             local = _local_delay(box, live, now)
             if local is not None:
@@ -424,7 +424,7 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=()):
             queue.control(None, 1, min(delays))
 
 
-def run(aliases=(), once=False, interval=180, live=()):
+def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=None):
     backoff = _SyncBackoff()
     local_backoff = _SyncBackoff()
 
@@ -491,7 +491,7 @@ def run(aliases=(), once=False, interval=180, live=()):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as room_pool, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
-        while True:
+        while not (stopping and stopping()):
             # Separate read credential and opt-in. Never use mailbox credentials to fetch topics.
             if (os.getenv("AMAIL_HUB_REPO") and os.getenv("AMAIL_HUB_TOKEN")
                     and time.monotonic() >= next_check and (topic_task is None or topic_task.done())):
@@ -501,9 +501,13 @@ def run(aliases=(), once=False, interval=180, live=()):
                 a: b for a, b in mb.entries().items()
                 if b["enabled"] and mb.team(b) and b.get("autosync") and (not aliases or a in aliases)
             }
+            # Newly mounted and disabled mailboxes take effect without a restart.
+            # Keep Issue drafts on their original explicit --live allowlist.
+            if auto:
+                live = frozenset(selected)
             results = []
             for alias, box in selected.items():
-                if not once and alias in live and not box.get("observe"):
+                if not auto and not once and alias in live and not box.get("observe"):
                     try:
                         error = rooms.tick(box, room_pool)
                         if error:
@@ -537,7 +541,9 @@ def run(aliases=(), once=False, interval=180, live=()):
                 print(json.dumps(results), flush=True)
             if once:
                 return int(any("error" in r for r in results))
-            _wait_live(selected, live, interval, backoff, local_backoff, routing)
+            if auto and stopping():
+                break
+            _wait_live(selected, live, interval, backoff, local_backoff, routing, managed=auto)
 
 
 def cli(sub, common):
@@ -587,7 +593,10 @@ def cli(sub, common):
         else:
             p.add_argument("--message", required=True)
             p.add_argument("--to", required=True)
+    service = ops.add_parser("service", help="Manage automatic team sync at user login")
+    service.add_argument("action", choices=("install", "status", "uninstall"))
     p = ops.add_parser("daemon")
+    p.add_argument("--auto", action="store_true", help="Watch all auto-sync mailboxes as a login service")
     p.add_argument("--only", action="append", default=[])
     p.add_argument("--live", action="append", default=[], help="Adaptive checks for this mailbox")
     p.add_argument("--interval", type=int, default=180)
@@ -597,7 +606,31 @@ def cli(sub, common):
 def dispatch(args):
     op = args.operation
     if op == "daemon":
-        return run(args.only, args.once, args.interval, args.live)
+        from . import team_runtime
+        if args.auto:
+            mb.require(not (args.live or args.only or args.once),
+                       "Managed sync cannot be combined with --only, --live or --once")
+            if os.name == "nt":
+                from .team_service import background_log
+                background_log()
+        if args.once:
+            return run(args.only, True, args.interval, args.live)
+        with team_runtime.lease(args.auto, args.only) as stopping:
+            while True:
+                try:
+                    return run(args.only, False, args.interval, args.live,
+                               auto=args.auto, stopping=stopping)
+                except (OSError, ValueError, mb.ValidationError) as exc:
+                    if not args.auto:
+                        raise
+                    # A temporarily unavailable profile must not kill the login service.
+                    print(json.dumps({"sync_error": type(exc).__name__}), flush=True)
+                    time.sleep(3)
+    if op == "service":
+        from . import team_runtime
+        result = team_runtime.service(args.action)
+        print(json.dumps(result))
+        return int(args.action == "install" and not result.get("running"))
     if op == "discover":
         result = discover(args.repository)
     elif op == "mount":
