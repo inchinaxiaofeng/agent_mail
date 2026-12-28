@@ -119,6 +119,12 @@ async function exercise(browser, float, narrow = false) {
         repository: "owner/agent_mail_data_Demo", repository_id: "1234", store_id: "demo-store", username: "alice"
       } });
     }
+    if (p.action === "hub-settings") {
+      const denied = p.levels.issues !== "off";
+      if (!denied) target.hub_levels = p.levels;
+      return route.fulfill({ json: { repo: target.repository, login: "alice", credential: "mailbox",
+        saved: !denied, issues: denied ? "forbidden" : "off", discussions: "readable", write: "not_tested" } });
+    }
     if (p.action === "autosync") {
       target.autosync = p.enabled;
       return route.fulfill({ json: { autosync: target.autosync } });
@@ -248,6 +254,29 @@ async function exercise(browser, float, narrow = false) {
   const status = await $("#team-sync-status").innerText();
   assert.match(status, /后台收信中.*上次同步.*已绑定/);
   assert(status.endsWith(float ? "已绑定 agy@alice" : narrow ? "已绑定 codex@alice" : "已绑定 codex@alice、agy@alice"));
+  assert.equal(last("hub-settings"), undefined);
+  await $("#team-hub").click();
+  assert.equal(await $("#hub-level-discussions").inputValue(), "off");
+  await $("#hub-level-discussions").selectOption("write");
+  await $("#hub-level-issues").selectOption("read");
+  assert.equal(last("hub-settings"), undefined);
+  await $("#team-submit").click();
+  await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("未保存"));
+  assert.deepEqual(last("hub-settings"), {action:"hub-settings", identity:human, store_id:"de-store",
+    repository:"owner/de", previous:null, levels:{discussions:"write",issues:"read"}});
+  assert.equal(await $("#hub-setup a").last().getAttribute("href"),
+    "https://github.com/settings/personal-access-tokens/new?target_name=owner&name=AgentMail-de&discussions=write&issues=read");
+  assert.equal(await $("#team-editor input").count(), 0);
+  assert(await $("#team-editor").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await snap("permissions");
+  await $("#hub-level-issues").selectOption("off");
+  await $("#team-submit").click();
+  await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("已保存到本机"));
+  assert.match(await $("#hub-check-result").innerText(), /写权限未测试/);
+  await $("#team-cancel").click();
+  await $("#team-hub").click();
+  assert.equal(await $("#hub-level-discussions").inputValue(), "write");
+  await $("#team-cancel").click();
   await $("#team-query").fill("review");
   assert.equal(await $(".team-row").count(), 1);
   assert.equal(await $("#team-rows b").count(), 0);
@@ -313,6 +342,7 @@ async function exercise(browser, float, narrow = false) {
   await $("#team-people").click();
   assert(await $("#team-new").isHidden());
   assert(await $("#team-sync").isHidden());
+  assert(await $("#team-hub").isHidden());
   await close();
   await compose();
   assert.equal(await $("#compose-body").inputValue(), "");
@@ -406,8 +436,18 @@ async function exercise(browser, float, narrow = false) {
   assert.equal(await $('input[name="alias"]').inputValue(), "demo");
   await $('input[name="observe"]').check();
   assert.equal(await $("#team-submit").innerText(), "只读接入");
+  await $("#team-setup-hub").check();
   await snap("mount");
   await $("#team-submit").click();
+  await $("#hub-level-discussions").waitFor();
+  assert.equal(await $('#hub-level-discussions option[value="write"]').count(), 0);
+  assert.equal(last("hub-settings").store_id, "de-store");
+  await $("#hub-level-discussions").selectOption("read");
+  await $("#team-submit").click();
+  await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("已保存到本机"));
+  assert.equal(last("hub-settings").store_id, "demo-store");
+  assert.equal(posts.filter(p => p.action === "mount").length, 1);
+  await close();
   await $("#modal-team").waitFor({ state: "hidden" });
   assert.deepEqual(last("mount"), { ...mount, action: "mount" });
   assert.equal(await picker.inputValue(), "demo-store");

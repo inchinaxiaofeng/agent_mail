@@ -107,6 +107,7 @@ def request(server, body, method):
                     counts_by_identity=counts,
                     observe=b.get("observe", False),
                     autosync=b.get("autosync", False),
+                    hub_levels=b.get("hub_levels"),
                     listener=team_runtime.describe(b, daemon),
                     identity_peers={i: [a for a in contacts if a != i] for i in ids},
                 )
@@ -183,6 +184,9 @@ def request(server, body, method):
         return result
     box = next((b for b in boxes if b["store_id"] == sid), None)
     mb.require(box, "Select one external mailbox")
+    if action == "hub-settings":
+        from .hub_access import settings
+        return settings(box, body)
     store = mb.open_box(box)
     me = body.get("identity", box["me"])
     mb.require(me in mb.senders(box), "Wrong identity")

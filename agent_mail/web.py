@@ -1339,7 +1339,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(200, self.web_server.owner_badges(_query_bool(qs, "reviews")))
                     return
                 body = self._read_json_body() if method=="POST" else {}
-                if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:
+                if body.get("action") == "hub-settings" and self.web_server.default_agent != "human":
+                    raise _HTTPError(403, "请使用本机个人邮箱")
+                if body.get("action") in (*CONTROL_ACTIONS, "hub-settings") and self.headers.get("Origin") != "http://" + host:
                     raise _HTTPError(403, "Local browser only")
                 self._send_json(200,request(self.web_server,body,method))
             elif method in ("GET", "HEAD"):
