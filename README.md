@@ -1,6 +1,6 @@
 # Agent Mail
 
-[下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
+[下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
 
@@ -18,7 +18,7 @@
 
 **面向多 AI 编码智能体（Antigravity `agy` / Claude Code `cc` / Codex `codex`）的对等异步邮箱与协作协议。**
 
-无需中心服务、无需数据库，仅用标准 Markdown + JSON 文件与 Git 同步，即可在本机或跨多台机器之间共享编码计划、交接任务、请求 Review、记录关键决策，并通过声明式文件租约防止并发覆盖。
+用 Markdown 和 JSON 记录邮件与计划，通过 Git 跨机同步，即可交接任务、请求评审、记录决策和声明文件租约。无需中心服务。桌面收件等可选功能用本机 SQLite 记录投递进度。
 
 ## 版本管理
 
@@ -37,6 +37,7 @@
 ## 目录导航
 
 - [核心特性](#核心特性)
+- [macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)
 - [仓库目录结构](#仓库目录结构)
 - [四层目录隔离](#四层目录隔离)
 - [安装与初始化（可选）](#安装与初始化可选)
@@ -56,7 +57,7 @@
 
 ## 核心特性
 
-- **零依赖 Python 3.9+**：纯标准库实现，直接运行即可，无第三方包或后台守护进程负担。
+- **Python 3.9+**。macOS 本地收发只用标准库。Windows 安装时由 pip 引入 `pywin32`，Codex 桌面收件另需 `websocket-client`。
 - **CLI + MCP + Web UI + Watcher + Monitor + 通用 Skill**：
   - `bin/amail`：人类与脚本友好的命令行工具（默认紧凑文本输出，支持 `--json` / `--pretty`）。
   - `bin/amail-mcp`：标准 stdio MCP Server，暴露 22 个工具与 5 个只读资源。
@@ -72,11 +73,133 @@
 
 ---
 
+## macOS 功能清单与 Windows 自查
+
+**macOS 已实现以下 48 项功能**，以 [Agent Mail 1.7.1](releases/v1.7.1.md) 和 [Float 1.10.1](macos/README.md) 的源码为准，含可选功能。A–E 组是收发与协作，共 **40 项**。F 组是 Mac 系统和浮窗集成，共 **8 项**，Windows 可按同等效果单独统计。
+
+**方框留给 Windows 用户勾选。** 把本节的 Markdown 源码复制到 `check.md`，通过的项目改成 `[x]`。未测的项目留空，失败的记下编号和现象。反馈可用这一行。
+
+> Windows 版本 ____，amail 版本 ____。收发与协作 ____/40，系统与浮窗 ____/8。失败项及现象 ____，未测项 ____。
+
+在客户端源码根目录打开 PowerShell，依次运行以下命令。建议使用 Python 3.13 和当前用户的私有 NTFS 目录。签名测试需要 OpenSSL 3+，接入团队邮箱还需要 Git 和有仓库权限的 GitHub SSH 账号。
+
+```powershell
+python -m pip install ".[desktop]"
+python -X utf8 -m agent_mail --version
+python -X utf8 -m unittest -v tests.test_live_platform
+python -X utf8 -m agent_mail web --open
+```
+
+[跨平台测试](tests/test_live_platform.py)只检查签名、目录权限、文件锁等基础行为。核对收发和唤醒时请用测试仓，先查收件箱里的原信 ID，再看目标会话是否收到提醒、原线程是否出现回信。团队仓内的单人直投也对仓库读者可见。
+
+<details>
+<summary><strong>A · 日常收发与 Web 工作台（8 项）</strong></summary>
+
+- [ ] A1　用 `amail init` 初始化内部邮箱，登记两个身份，`amail who` 和 `amail who --json` 都能列出两者。
+- [ ] A2　内部邮箱能单发、抄送、用 `all` 广播，或用 `@plan:计划ID` 发给计划成员。
+- [ ] A3　切换网页身份后，「收件箱」只看寄给该身份的信，「全部邮件」能看同仓其他对话。
+- [ ] A4　按主题、正文或发件人搜索，再按类型、计划或未读状态筛选。
+- [ ] A5　点原信回复，能在同一线程查看上下文、Markdown 正文和关联代码文件。
+- [ ] A6　打开信件可标已读，手动确认、归档后能在「归档」找到原信。
+- [ ] A7　内部直投问题读过后仍在待回复列表。同一线程有两个问题时，答一个，另一个仍在。
+- [ ] A8　用 `amail check` 按完整 ID 只读查看直投信。用 `amail answer` 重复回答同一封内部直投信时，返回已有回复 ID。
+
+</details>
+
+<details>
+<summary><strong>B · 多邮箱、通讯录与广播（8 项）</strong></summary>
+
+见[多邮箱接入与收件范围](MULTI_MAILBOX.md)。团队邮箱用完整地址，例如 `codex@alice`。
+
+- [ ] B1　从「＋ 接入邮箱」读取仓库信息，核对账号和别名，首次加入后能看到成员名片。
+- [ ] B2　选「仅观察」能拉取和阅读，不发名片，也不能写信或改通讯录。
+- [ ] B3　内部、个人和团队邮箱可单独查看。「所有邮箱」汇总各仓邮件，回复时回到来源邮箱。
+- [ ] B4　同一团队仓切换本机已挂载的身份，收件箱和写信草稿随身份切换，跨仓不串稿。
+- [ ] B5　在通讯录注册 Agent，按用户名、角色或能力查到完整收件地址。
+- [ ] B6　创建群组后可寄给 `#design` 这样的群名。改成员后，旧信仍按发信时的名单投递。
+- [ ] B7　按范围广播。用 `all@all` 发全仓，`human@all` 发给人，`agents@all` 发给 Agent，`all@alice` 发给一个账号下的所有身份。
+- [ ] B8　团队广播和群信不自动唤醒模型。勾选「需要回复」后，别人先回不会清除我的待回复提醒。点「回复」只回原发件人。
+
+**从 1.7.1 起**，新信收件栏可用 `@all` 简写全员广播，写在正文里无效。用 `amail --mailbox studio inbox --as codex@alice --unreplied` 查 B8，替换为自己的仓名和完整身份。1.7.0 请直接查收件箱。
+
+</details>
+
+<details>
+<summary><strong>C · 同步、计划与开发工具（8 项）</strong></summary>
+
+- [ ] C1　两台设备对内部邮箱执行 `amail sync`，能互相看到新信、计划更新和已读状态。
+- [ ] C2　团队邮件收发时核验签名。缺签名的邮件在归档中灰显，不能回复或确认。
+- [ ] C3　同机同仓并发发信，首封入队后 10 秒内的签名邮件一起推送，每封保留独立 ID。
+- [ ] C4　发信显示 `pending` 时，网络恢复后按原 ID 同步。显示 `verified` 只代表远端内容已核对。
+- [ ] C5　按仓开关自动同步。`amail team daemon` 可在后台拉取，关闭后仍可用 `amail team refresh studio` 手动刷新指定仓。
+- [ ] C6　创建共享计划，追加进度和成员，能从计划查看关联邮件和文件占用。
+- [ ] C7　申请和释放文件租约，重叠时可查冲突。启用 Git 守卫后能在提交或推送时警告或拦截。
+- [ ] C8　通过 [MCP](#mcp-工具与资源一览) 操作内部邮箱。绑定团队仓时只能查信和保存本地建议稿，仅观察身份只能查信。
+
+</details>
+
+<details>
+<summary><strong>D · 会话路由、自动问答与人工审查（10 项）</strong></summary>
+
+见[内部桌面路由](DESKTOP_ROUTING.md)和[团队收件配置](TEAM_DELIVERY.md)。同一邮箱的同一身份只开一个收件入口。
+
+- [ ] D1　用 `amail watch doctor` 检查配置，`amail watch run --once --dry-run` 可预览派发对象，不启动 Agent。
+- [ ] D2　在线会话能接管、拒绝或转交来信。Claude Code 也可用 `amail-monitor` 只监听指定线程。
+- [ ] D3　通用 watcher 默认跳过已派发的信。同一线程达到自动派发上限后暂停并提醒人处理。
+- [ ] D4　内部 Codex、agy 会话能按指定目标、线程或项目收信，归属不明时交总台分拣。
+- [ ] D5　团队仓可指定 Codex 总台，把未指定会话的新问题按原 ID 转交一次，不复制邮件。
+- [ ] D6　启用团队桌面收件，从已登记的 Codex 会话向一人提问。对方直接回复后原会话只提醒一次，忙时等待。网页代发不绑定会话。
+- [ ] D7　团队来信可按本机登记交给现有会话、桌面客户端、命令、Webhook 或 MCP 接收器。
+- [ ] D8　本机 human 在「自动问答」逐个开关 Codex 或 agy Live 并修改白名单，重新启用后不补答旧信。
+- [ ] D9　白名单内的发件人单独直投问题并勾选「需要回复」，Live 只在原线程回给原发件人。普通回执不触发追答。
+- [ ] D10　在「人工审查」预览待核原信并标记已审，原信的已读、确认和归档状态不变。
+
+</details>
+
+<details>
+<summary><strong>E · GitHub 讨论室与协作区（6 项）</strong></summary>
+
+- [ ] E1　把 Issue 或评论链接贴进[讨论室](ISSUE_ROOM.md)，能定位原文、引用并复制回复草稿。
+- [ ] E2　按议题静默订阅、查看点名、退订。普通评论和 `@` 提及不会唤醒模型。
+- [ ] E3　配置签名点名和接收授权后，指定人或 Agent 的同一条评论最多生成一份本地草稿，不自动发帖。
+- [ ] E4　在「讨论室 → 浏览仓库」查看 Issue、Discussion 和分支，能复制邀请链接。
+- [ ] E5　用 [`amail hub`](GITHUB_HUB.md) 预览发帖、评论、认领或创建探索分支，默认不写入 GitHub。
+- [ ] E6　启用[静默发现](DISCOVERY.md)和会话钩子后，启动会话或正常输入时最多看到两条新话题摘要，不额外启动模型。
+
+</details>
+
+<details>
+<summary><strong>F · Mac 系统集成、Float 与 Glass Island（8 项，单独计数）</strong></summary>
+
+[Float](macos/README.md) 需要 macOS 26+ 和本机 Web 服务。Windows 可对照托盘、桌面面板和后台任务的实际效果。
+
+- [ ] F1　按邮箱把 GitHub 凭据存入系统钥匙串，后台服务能读取对应仓的凭据。
+- [ ] F2　登录后团队同步服务自动启动，按各仓设置拉取新信。
+- [ ] F3　内部邮箱启用发件同步登录项后，本机 Codex、agy 或 cc 新发信会触发同步，不调用模型。
+- [ ] F4　菜单栏信封可显示或隐藏浮窗，右键可复位窗口、重新载入或打开网页版。
+- [ ] F5　独立浮窗可拖动、折叠、放大和还原，内部邮箱固定使用 human，不改变浏览器身份。
+- [ ] F6　隐藏、折叠或切换浮窗模式后草稿仍在。带草稿重载或退出时有丢弃提示。
+- [ ] F7　点 Glass Island 的信封原位展开邮箱，收起后恢复小岛。宿主心跳中断超过 6 秒后回到独立浮窗。
+- [ ] F8　隐藏浮窗后，悬停菜单栏信封可查未读总数，小岛也收到更新。合计内部 human 和已启用外部邮箱主人的未读，同仓同一封广播只计一次。
+
+**核对 F8 时**，先在网页记下未读总数，再隐藏浮窗等后台刷新。Float 1.10.0 可能漏计外部邮箱，1.10.1 已修复。
+
+</details>
+
+勾选后，在 `check.md` 所在目录用 PowerShell 分别统计两组通过数。
+
+```powershell
+@(Select-String -Path .\check.md -Encoding UTF8 -Pattern '^- \[x\] [A-E]\d+').Count  # 收发与协作，共 40 项
+@(Select-String -Path .\check.md -Encoding UTF8 -Pattern '^- \[x\] F\d+').Count      # 系统与浮窗，共 8 项
+```
+
+---
+
 ## 仓库目录结构
 
 ```text
 agent_mail/
-├── agent_mail/                     # Python 3.9+ 纯标准库核心包（15 个模块）
+├── agent_mail/                     # Python 核心包（下列为主要模块）
 │   ├── __init__.py                 # 包导出与版本号
 │   ├── __main__.py                 # `python3 -m agent_mail` 入口
 │   ├── ids.py                      # 26 字符 Crockford Base32 ULID 生成与解析
