@@ -597,11 +597,16 @@ function deliveryControls(mail, {
   // Glass Island opens the owner's review list. Do not dismiss an existing
   // modal, switch identity or replace a draft when the host is clicked.
   window.addEventListener("am-open-reviews", async () => {
-    const busy = () => pending || mail.sending.size || document.querySelector(".modal-overlay:not([hidden]), #room[open]");
-    if (busy()) return;
+    const busy = () => pending || mail.sending.size || document.querySelector(".modal-overlay:not(#modal-reviews):not([hidden]), #room[open]");
+    const listing = () => !$("modal-reviews").hidden && $("review-detail").hidden && !currentOnly && tab === "active";
+    const reopen = listing();
+    if (busy() || (!reopen && !$("modal-reviews").hidden)) return;
     try { await reload(); }
     catch { showToast("无法刷新待审，请稍后重试。", "warn"); return; }
-    if (!busy() && !$("review-alert").hidden) $("review-alert").click();
+    if (busy()) return;
+    if (reopen) {
+      if (listing()) reviews();
+    } else if ($("modal-reviews").hidden && !$("review-alert").hidden) $("review-alert").click();
   });
   $("btn-reviews").onclick = () => open("modal-reviews", reviews, false);
   $("review-alert").onclick = () => {

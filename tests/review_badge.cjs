@@ -98,6 +98,24 @@ async function exercise(browser, float) {
     assert.match(await badge.getAttribute("title"), new RegExp("待审 " + n + " 封"));
   };
   await expectCount(6);
+  // The host asks for reviews at the same time that a waking panel polls.
+  // Both replies contain the new count, but the earlier ticket resolves first.
+  await page.waitForLoadState("networkidle");
+  count = 7;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("am-open-reviews"));
+    document.getElementById("btn-refresh-mail").click();
+  });
+  await expectCount(7);
+  await page.locator("#review-tabs").waitFor();
+  await page.waitForLoadState("networkidle");
+  assert.equal(await page.locator(".review-open").count(), 7, "stale review list on wake");
+  count = 6;
+  await page.evaluate(() => window.dispatchEvent(new Event("am-open-reviews")));
+  await expectCount(6);
+  assert.equal(await page.locator(".review-open").count(), 6);
+  await page.keyboard.press("Escape");
+
   for (const w of float ? [900,390] : [1280,901,820,701,470,409,320,390]) {
     await size(w);
     if ([1280,900,390].includes(w)) await snap((float ? "float-" : "web-") + w);
@@ -187,6 +205,9 @@ async function exercise(browser, float) {
   assert.equal(await $("#review-input").inputValue(), feedback.draft);
   assert(await $("#review-input").isEditable());
   await $("#review-input").fill("改过的草稿");
+  await page.evaluate(() => window.dispatchEvent(new Event("am-open-reviews")));
+  await page.waitForLoadState("networkidle");
+  assert.equal(await $("#review-input").inputValue(), "改过的草稿");
   await $("#review-submit").click();
   assert(await $("#review-submit").isDisabled());
   assert(!await $("#review-consent").isChecked());
