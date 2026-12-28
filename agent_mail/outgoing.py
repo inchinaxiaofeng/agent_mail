@@ -105,7 +105,8 @@ def sync_once(home: Path, dest: str) -> int:
 
 def run(home: Path, dest: str) -> int:
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
-    os.environ["GIT_SSH_COMMAND"] = "/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=10"
+    ssh_bin = "ssh" if sys.platform == "win32" else "/usr/bin/ssh"
+    os.environ["GIT_SSH_COMMAND"] = f"{ssh_bin} -o BatchMode=yes -o ConnectTimeout=10"
     try:
         while True:
             n = sync_once(home, dest)

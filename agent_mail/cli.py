@@ -163,8 +163,9 @@ def _build_parser() -> argparse.ArgumentParser:
         sub.add_parser(command, parents=[common], help="Set local availability without sending mail")
 
     # init
-    from . import team_client
+    from . import team_client, outgoing_service
     team_client.cli(sub, common)
+    outgoing_service.cli(sub, common)
     mb = sub.add_parser("mailbox", parents=[common], help="Manage isolated GitHub mailboxes")
     op = mb.add_subparsers(dest="operation",required=True)
     op.add_parser("list")
@@ -982,6 +983,9 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "team":
         from . import team_client
         return team_client.dispatch(args)
+    if cmd == "outgoing":
+        from . import outgoing_service
+        return outgoing_service.dispatch(args)
     if cmd == "mailbox":
         action = args.operation
         if action == "auth":
