@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -106,6 +107,9 @@ def _start(executable):
         if proc.poll() is not None or time.monotonic() >= deadline:
             raise ValidationError(f"Background sync did not start. Check {_log()}")
         time.sleep(0.1)
+    # The CLI exits immediately. A long-lived embedding process should also
+    # release the process handle after the independent watcher eventually exits.
+    threading.Thread(target=proc.wait, daemon=True).start()
 
 
 def install():

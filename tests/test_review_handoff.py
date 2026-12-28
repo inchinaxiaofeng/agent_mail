@@ -110,7 +110,9 @@ class TeamHandoff(unittest.TestCase):
 
 class DesktopReceipt(unittest.TestCase):
     def test_matching_user_prompt_and_same_completed_turn_are_required(self):
-        server = Mock(cli="codex", url="local")
+        # Exercise the real send path, including its queue and receipt helpers.
+        server = object.__new__(codex_transport.Server)
+        server.cli, server.url, server.last = "codex", "local", Mock()
         last = {"id": "after", "status": "completed", "completedAt": 1}
         full = dict(
             last, items=[{"type": "userMessage", "content": [{"text": "notice"}]}]
@@ -124,7 +126,7 @@ class DesktopReceipt(unittest.TestCase):
         ):
             server.last.side_effect = [last, full]
             self.assertEqual(
-                codex_transport.Server.send(server, "worker", "before", "notice"),
+                server.send("worker", "before", "notice"),
                 "after",
             )
             for change in (
@@ -134,4 +136,4 @@ class DesktopReceipt(unittest.TestCase):
             ):
                 server.last.side_effect = [last, dict(full, **change)]
                 with self.assertRaises(RuntimeError):
-                    codex_transport.Server.send(server, "worker", "before", "notice")
+                    server.send("worker", "before", "notice")

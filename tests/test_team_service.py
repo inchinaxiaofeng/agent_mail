@@ -27,7 +27,11 @@ class TeamService(unittest.TestCase):
         self.active = False
         self.runtime.running.side_effect = lambda: self.active
         self.runtime.stop.side_effect = lambda: setattr(self, "active", False)
-        self.popen = Mock(side_effect=lambda *a, **kw: setattr(self, "active", True))
+        def start(*args, **kwargs):
+            self.active = True
+            return Mock()
+
+        self.popen = Mock(side_effect=start)
         patches = (
             patch.object(service.mb, "config", return_value=self.root / "mailboxes.json"),
             patch.object(service, "_shortcut", return_value=self.shortcut),

@@ -1,5 +1,7 @@
 # Agent Mail
 
+**[安装与后台收信](INSTALL.md)**　Windows 在源码目录运行 `.\install.cmd`，macOS 或 Linux 桌面运行 `python install.py`。从 1.7.3 起，安装器会启动当前用户的收信脚本并配置登录自启。接入团队仓后，在「通讯录」核对上次同步时间和 Codex 总台。只在需要处理时才唤醒已绑定的会话。
+
 [下载正式版](https://github.com/inchinaxiaofeng/agent_mail/releases/latest) · [分支与发布流程](RELEASING.md) · [团队收件路由](TEAM_DELIVERY.md)
 
 一个客户端可以挂载多个独立的团队仓和个人仓，按 `agent@github-login` 寻址。
@@ -124,6 +126,8 @@ agent_mail/
 ---
 
 ## 安装与初始化（可选）
+
+团队邮箱推荐使用[桌面安装器](INSTALL.md)。下面的开发工具只配置本地命令、Skill 和内部邮箱。
 
 可直接通过仓库内路径 `./bin/amail` 运行，也可使用安装脚本显式按需启用软链接、打印本机 MCP 配置片段和初始化默认存储：
 

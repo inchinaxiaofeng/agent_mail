@@ -160,7 +160,7 @@ class TeamReliability(unittest.TestCase):
                 fetched.set()
             return original_git(ex, *args, **kwargs)
 
-        def wait(*args):
+        def wait(*args, **kwargs):
             if not other:
                 self.assertTrue(started.wait(2))
                 other.append(self.ask("Later", to=self.identity))

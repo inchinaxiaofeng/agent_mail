@@ -34,3 +34,19 @@ jobs:
           "AMAIL_TEST_CODEX_BIN=$($binary.FullName)" >> $env:GITHUB_ENV
       - name: Check background sync, real Windows shortcut and session delivery
         run: python -X utf8 -m unittest -v tests.test_team_runtime tests.test_team_service tests.test_windows_routing tests.test_windows_transport tests.test_windows_integration
+      - name: Check the installation command from the Windows quick start
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne "github-hosted") { throw "Disposable profile required" }
+          if (Test-Path "$HOME/.config/agent-mail/mailboxes.json") { throw "Profile already in use" }
+          try {
+            & .\install.cmd
+            if ($LASTEXITCODE -ne 0) { throw "Installer failed" }
+            Push-Location $env:RUNNER_TEMP
+            $status = python -X utf8 -m agent_mail team service status | ConvertFrom-Json
+            if (!$status.installed -or !$status.running) { throw "Missing background service" }
+          } finally {
+            $stopped = python -X utf8 -m agent_mail team service uninstall | ConvertFrom-Json
+            if (!$stopped -or $stopped.installed -or $stopped.running) { throw "Uninstall failed" }
+          }

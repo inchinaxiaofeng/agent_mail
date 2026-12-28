@@ -51,6 +51,8 @@ amail team mount studio owner/new-mail --repository-id "$RID" --username alice -
 
 ### 自动同步与验证
 
+1.7.3 起优先按[安装引导](INSTALL.md)安装自动收信。接入邮箱后，脚本自动发现新仓。`amail team service status` 分别列出登录自启、运行状态、每仓上次同步时间和已配置的 Codex 身份。以下是手动安装的替代方式。请勿同时运行两套服务。
+
 发送时立即执行推送并核对 Git 远端文件。收到 `pending` 时保留原 ID，待后台恢复或用 `amail team refresh studio`，不要重发。启用事件中继时可以走签名 Webhook。macOS 运行一次以下安装命令后，登录时及每 180 秒检查启用自动同步的团队仓。仓库没有变化且无待发时只查远端分支头。其他系统可长期运行 `amail team daemon`。关闭自动同步后仍可手动刷新，主动发信仍尝试立即推送。
 
 ```sh
