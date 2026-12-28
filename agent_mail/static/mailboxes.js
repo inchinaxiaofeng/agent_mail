@@ -25,10 +25,19 @@ function createMailboxes(api, onSelect, onMount) {
       const peers = box.team ? (box.identity_peers?.[me] || box.peers).filter(p => p !== me) : box.peers;
       return { ...box, id, me, peers, identities, name: mb.name(id), owner: box.me };
     },
+    resolve(ref) {
+      if (ref === "internal" || ref === "all") return { id: ref, box: null };
+      const box = boxes.find(b => b.store_id === ref) || boxes.find(b => b.alias === ref);
+      return box ? { id: box.store_id, box } : null;
+    },
     selectIdentity(id, identity) {
       const ctx = mb.context(id);
-      if (!ctx.team || !ctx.identities.includes(identity)) throw Error("请选择已挂载的身份");
-      active.set(id, identity);
+      if (ctx.team) {
+        if (!ctx.identities.includes(identity)) throw Error("请选择已挂载的身份");
+        active.set(id, identity);
+        return;
+      }
+      if (identity !== ctx.me) throw Error("请选择已挂载的身份");
     },
     deliveryScopes(persona) {
       if (mb.id === "internal" && persona !== "human") return [];

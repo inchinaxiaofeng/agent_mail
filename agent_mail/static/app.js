@@ -95,6 +95,7 @@
   const externalKinds = new Set(["note", "status", "question", "decision", "handoff"]);
   let listTicket = 0, detailTicket = 0, overviewTicket = 0;
   let replyContext = null, composeContext = null;
+  let deepLinkBlocked = false;
   const syncNotes = new Map();
   const desktop = window.matchMedia("(min-width: 901px)");
   const originalIntro = document.querySelector("#thread-empty-state p").textContent;
@@ -154,10 +155,11 @@
   $("btn-invites").onclick = () => openModal("modal-invites");
 
   function switchMailbox(id, identity) {
-    if (hasOpenModal() || mail.sending.size || (id === mail.id && !identity)) {
+    if (hasOpenModal() || mail.sending.size || (!deepLinkBlocked && id === mail.id && !identity)) {
       mail.picker.value = mail.id;
       return;
     }
+    deepLinkBlocked = false;
     resetDetail();
     if (identity) mail.selectIdentity(id, identity);
     mail.id = mail.source = id;
@@ -3331,7 +3333,7 @@
 
   let lastRevision = "", lastCheck = 0;
   async function pollTick() {
-    if (state.pollingPaused || document.hidden || state.isPolling || hasOpenModal()) return;
+    if (deepLinkBlocked || state.pollingPaused || document.hidden || state.isPolling || hasOpenModal()) return;
     const typing = isUserTyping();
     state.isPolling = true;
     updatePollIndicator("syncing");
@@ -3921,6 +3923,88 @@
     }
   }
 
+  function parseDeepLink() {
+    const params = new URLSearchParams(location.search);
+    const mailbox = (params.get("mailbox") || "").trim();
+    const identity = (params.get("identity") || "").trim();
+    const thread = (params.get("thread") || "").trim();
+    const msg = (params.get("msg") || "").trim();
+    if (!mailbox && !identity && !thread && !msg) return null;
+    return { mailbox, identity, thread, msg };
+  }
+
+  function showDeepLinkError(message) {
+    deepLinkBlocked = true;
+    state.messages = [];
+    state.messageTotal = 0;
+    if (mail.picker.isConnected) mail.picker.value = "";
+    $("mail-list").innerHTML =
+      `<div class="list-empty-state deep-link-error" role="alert">` +
+        `<p>${escapeHtml(message)}</p>` +
+      `</div>`;
+    $("mail-result-count").textContent = "0 封";
+    $("thread-empty-state").querySelector("p").textContent = message;
+    showToast(message, "error", 8000);
+  }
+
+  async function applyDeepLink(deepLink) {
+    try {
+      await mail.refresh();
+    } catch (err) {
+      showDeepLinkError(`无法加载邮箱列表 · ${err.message}`);
+      return true;
+    }
+    const mbRef = deepLink.mailbox || (deepLink.identity.includes("@") ? "" : "internal");
+    if (!mbRef) {
+      showDeepLinkError(`未指定目标邮箱，无法定位身份「${deepLink.identity}」。`);
+      return true;
+    }
+    const target = mail.resolve(mbRef);
+    if (!target) {
+      showDeepLinkError(`未找到邮箱「${mbRef}」，请确认该邮箱已挂载到当前工作台。`);
+      return true;
+    }
+    if (target.id === "all") {
+      if (deepLink.identity) {
+        showDeepLinkError("「所有邮箱」视图不支持指定单一身份。");
+        return true;
+      }
+      state.mailView = "all";
+      switchMailbox("all");
+      return true;
+    }
+    if (target.id === "internal") {
+      if (deepLink.identity) {
+        if (deepLink.identity.includes("@")) {
+          showDeepLinkError(`本机邮箱不包含团队身份「${deepLink.identity}」。`);
+          return true;
+        }
+        state.persona = deepLink.identity;
+        renderPersonaSelect();
+      }
+      await Promise.all([loadOverview(), loadAllPlansCatalog(), loadPeers(), loadMessages()]);
+      if (deepLink.thread || deepLink.msg) {
+        await openThread(deepLink.thread || deepLink.msg, deepLink.msg || null, {
+          markRead: false, preview: true, source: "internal",
+        });
+      }
+      return true;
+    }
+    const ctx = mail.context(target.id);
+    if (deepLink.identity && !ctx.identities.includes(deepLink.identity)) {
+      showDeepLinkError(`邮箱「${ctx.name}」未挂载身份「${deepLink.identity}」。`);
+      return true;
+    }
+    const chosenIdentity = deepLink.identity || ctx.me;
+    switchMailbox(target.id, chosenIdentity);
+    if (deepLink.thread || deepLink.msg) {
+      await openThread(deepLink.thread || deepLink.msg, deepLink.msg || null, {
+        markRead: false, preview: true, source: target.id,
+      });
+    }
+    return true;
+  }
+
   // --------------------------------------------------------------------------
   // Bootstrap
   // --------------------------------------------------------------------------
@@ -3947,6 +4031,12 @@
     updateNavHighlight();
 
     try {
+      const deepLink = parseDeepLink();
+      if (deepLink) {
+        await applyDeepLink(deepLink);
+        startTimers();
+        return;
+      }
       if (!state.hasSavedPersona) {
         const ov = await apiRequest("/api/overview");
         await mail.refresh().catch(() => {});
