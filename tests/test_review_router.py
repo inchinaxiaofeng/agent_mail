@@ -15,7 +15,7 @@ class Route:
         self.choices = [dict(id=k, label=k, path="/" + k) for k in ("Island", "Mail")]
         self.prompts = []
         self.enterContext(patch.object(rr, "BUSY_DELAYS", (0.01,)))
-        self.plan = '{"projects":[1,2],"reason":"两边要一起看。"}'
+        self.plan = '{"tasks":[{"project":1,"session":"new"},{"project":2,"session":"new"}],"reason":"两边要一起看。"}'
         self.lookup = self.enterContext(patch.object(jobs, "projects", return_value=self.choices))
         self.router = self.enterContext(patch.object(td, "_codex_turn", side_effect=self.dispatch))
         self.worker = self.enterContext(patch.object(jobs, "run", side_effect=self.project))
@@ -27,8 +27,8 @@ class Route:
         receipt.update(turn_id="decision", final_text=self.plan)
         return "completed"
 
-    def project(self, project, prompt, ready, started, *, work):
-        k = project["id"]
+    def project(self, project, prompt, ready, started, *, work, target=None):
+        k = target["sid"] if target else project["id"]
         self.assertTrue(ready())
         started(k)
         self.assertTrue(ready())
@@ -180,7 +180,7 @@ class Local(Route, unittest.TestCase):
         self.assertEqual(row["state"], "failed")
         self.assertEqual(self.preview(row)["events"][0]["instruction"], data["instruction"])
         self.router.side_effect = self.dispatch
-        self.plan = '{"projects":[],"reason":"请说明仓库名称。"}'
+        self.plan = '{"tasks":[],"reason":"请说明仓库名称。"}'
         row = self.run_order(self.order(row))
         self.assertIn("请说明", self.preview(row)["feedback"]["summary"])
         self.worker.assert_not_called()
@@ -218,8 +218,38 @@ class Local(Route, unittest.TestCase):
     def test_plan_accepts_only_local_indexes(self):
         for keys in ([True], [0], [1, 1], [3], ["/tmp"], None):
             with self.assertRaises(ValueError):
-                rr._plan(json.dumps({"projects": keys, "reason": "x"}), self.choices)
+                rr._plan(json.dumps({"tasks": keys, "reason": "x"}), self.choices)
         with self.assertRaises(ValueError):
             rr._plan(self.plan, [self.choices[0]] * 2)
         plan = "```json\n" + self.plan + "\n```\n<oai-mem-citation>example</oai-mem-citation>"
-        self.assertEqual(rr._plan(plan, self.choices)[0], self.choices)
+        self.assertEqual(rr._plan(plan, self.choices)[0], [dict(p, session="new") for p in self.choices])
+
+    def test_direct_answer_no_worker(self):
+        self.lookup.return_value = []
+        self.plan = "可以直接回答。\n依据在原信。"
+        row = self.run_order(self.order())
+        self.assertEqual(self.preview(row)["feedback"]["summary"], self.plan)
+        self.assertTrue(row["has_result"])
+        self.worker.assert_not_called()
+
+    def test_continuation_uses_receipt_and_keeps_multiline_answer(self):
+        row = self.run_order(self.order())
+        self.plan = '{"tasks":[{"project":1,"session":"Island"}],"reason":"原会话有依据"}'
+        self.prompts.clear()
+        with patch.object(jobs, "sessions", return_value=[dict(sid="Island", last="turn-Island", title="")]):
+            row = self.run_order(dict(self.order(row), instruction="补查\n证据"))
+        feedback = self.preview(row)["feedback"]
+        self.assertTrue(feedback["projects"][0]["reused"])
+        self.assertIn("有问题。", feedback["summary"])
+        self.assertIn("有问题。", self.prompts[0])
+        self.assertTrue(self.prompts[1].startswith("补查\n证据"))
+        self.assertNotIn("本人要求", self.prompts[1])
+        self.assertNotIn("上次结论", self.prompts[1])
+
+    def test_busy_or_foreign_thread_never_creates(self):
+        for sessions in ([], [dict(sid="busy", last=None, title="a")]):
+            self.plan = '{"tasks":[{"project":1,"session":"busy"}],"reason":"原会话"}'
+            with patch.object(jobs, "sessions", return_value=sessions):
+                row = self.run_order(self.order())
+            self.assertIn("未派发", self.preview(row)["feedback"]["summary"])
+        self.worker.assert_not_called()

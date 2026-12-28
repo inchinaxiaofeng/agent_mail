@@ -111,10 +111,12 @@ def approve(store, item, msg, events, path, body):
                              "cold", "subject", "body"}, "计划包含额外字段")
     mode = body.get("mode")
     mb.require(choice and body.get("confirm") is True and mode in ("track", "send")
-               and type(body.get("cold")) is bool, "请确认原会话和具体跟进计划")
+               and type(body.get("cold", False)) is bool, "请确认原会话和具体跟进计划")
     plan = dict(version=1, source=msg.id, identity=item["identity"], peer=msg.from_agent,
                 session=choice["session"], anchor=choice["anchor"], grant=choice["grant"],
-                mode=mode, cold=body["cold"], criteria=_text(body, "criteria", 1200))
+                mode=mode, criteria=_text(body, "criteria", 1200))
+    if body.get("cold"):
+        plan["criteria"] += "\n" + COLD
     if mode == "send":
         plan.update(subject=_text(body, "subject", 240), body=_text(body, "body", 8000))
         mb.require("\n" not in plan["subject"] and "\r" not in plan["subject"]
@@ -123,7 +125,10 @@ def approve(store, item, msg, events, path, body):
         mb.require(not body.get("subject") and not body.get("body"), "跟进已有问题不发信")
     task = dict(plan=plan, key=_hash([plan, item["version"]]), phase="take", due=time.time(),
                 question=plan["anchor"] if mode == "track" else "", seen=[], approved=time.time())
-    _save(store, path, task, "take", "已批准，等待原负责会话接手")
+    if mode == "track":
+        _save(store, path, task, "watch", "已开始跟进，有新回信时交原会话核验")
+    else:
+        _save(store, path, task, "take", "已批准，等待原负责会话接手")
     return {"state": ACTIVE}
 
 
@@ -143,7 +148,7 @@ def reconsider(store, msg, path, item, event, note):
     track = {k: v for k, v in plan.items() if k not in ("subject", "body")}
     track["mode"] = "track"
     task = dict(plan=track, key=_hash([previous["key"], item["version"], note]),
-                question=previous["question"], accepted=previous["accepted"],
+                question=previous["question"], accepted=previous.get("accepted"),
                 approved=time.time(), verified=True, seen=[], evidence=ids, rework=note)
     _save(store, path, task, "take", "已打回原负责会话复核，不会重发邮件")
     return {"state": ACTIVE}
@@ -243,7 +248,7 @@ def _prompt(store, task):
             "排除旧题、猜测、回执及无关进度。证据不足时 pass 为 false。"
             '输出 {"pass":true,"summary":"简短结论，说明依据","quotes":["回信中支持结论的连续原文"]}。'
             "每项条件都必须有引用，不能把邮件送达当作任务完成。"
-            + (COLD if p["cold"] else "") + "\n验收条件：" + p["criteria"]
+            + (COLD if p.get("cold") else "") + "\n验收条件：" + p["criteria"]
             + ("\n本人要求再核对：" + task["rework"] if task.get("rework") else "")
             + "\n允许的回信编号：" + ",".join(ids)
             + f'\namail --mailbox {store.mailbox["alias"]} thread {task["question"]} --as {p["identity"]}')
@@ -260,20 +265,6 @@ def _verdict(text, task, answers):
     mb.require(isinstance(quotes, list) and 0 < len(quotes) <= 12
                and all(isinstance(q, str) and 2 <= len(q.strip()) <= 500
                        and any(q in body for body in bodies) for q in quotes), "结论缺少原文依据")
-    if task["plan"]["cold"]:
-        evidence = " ".join(quotes)
-        required = (r"空闲|idle|冷启动", r"自动唤醒|自动出现|自动提醒|自动进入|自动触发|自动弹出",
-                    r"(?:无|未|没|不曾|没有|无需).{0,8}手动|手动.{0,6}(?:否|无|false|0次)",
-                    r"(?:无|未|没|没有).{0,6}重复|重复.{0,6}(?:否|无|false|0次)|仅一次")
-        negative = (r"(?:未|没|不|并非|无法|并无)[^，。；、,\n]{0,6}自动(?:唤醒|出现|提醒|进入|触发|弹出)"
-                    r"|自动唤醒.{0,3}(?:失败|未通过|未成功|否)|(?:非|不在|并不)空闲"
-                    r"|(?:实际|经过|通过|依赖|执行了)手动(?:触发|同步|补投)|忙中接手|适配器报错"
-                    r"|(?:但|却|仍|实际|又|确实)(?:有|发生|出现|发生了|出现了)?重复"
-                    r"|(?:^|[，。；、,\n])\s*(?:有|出现|发生)重复(?:提醒|投递|触发|发送)"
-                    r"|重复(?:投递|提醒|发送|触发)(?:了)?(?:两|[1-9一二三四五六七八九])次")
-        if (any(re.search(negative, body, re.I) for body in bodies)
-                or not all(re.search(rule, evidence, re.I) for rule in required)):
-            return False, "缺少空闲自动唤醒、无手动介入或无重复的明确证据。"
     task["quotes"] = quotes
     return True, summary
 

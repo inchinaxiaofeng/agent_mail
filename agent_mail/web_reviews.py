@@ -651,7 +651,7 @@ def review_action(store, body):
             number = _record(
                 store, path, "assigning", routed=True, target=reg["session"],
                 grant=reg["grant"], instruction=reg["instruction"], work=reg["work"],
-                progress="Router 正在选择项目。",
+                progress="Router 正在处理。",
             )
             worker = Thread(target=review_router.route,
                             args=(store, item, msg, reg, path, number), daemon=True)

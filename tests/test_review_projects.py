@@ -89,6 +89,25 @@ class ProjectJobs(unittest.TestCase):
         self.assertEqual(jobs.projects(), [self.project])
         self.assertEqual(self.server.rpc.call_args.kwargs["cursor"], "more")
 
+    def test_lookup_confined_to_one_local_account_and_project(self):
+        row = dict(self.thread, source="vscode", projectId=None, name="Older conversation")
+        def rpc(method, **args):
+            if method == "thread/list":
+                self.assertEqual(args["cwd"], self.project["path"])
+                self.assertTrue(args["currentAccountOnly"])
+                self.assertFalse(args["archived"])
+                return dict(data=[row, dict(row, projectId="foreign"), dict(row, cwd="/"),
+                                  dict(row, archived=True), dict(row, parentThreadId="parent")])
+            return self.rpc(method, **args)
+        self.server.rpc.side_effect = rpc
+        self.server.check.return_value = "prev"
+        with patch.object(jobs, "projects", return_value=[self.project]):
+            target, = jobs.sessions(self.project)
+            self.assertEqual(target["title"], "Older conversation")
+            self.assertEqual(target["last"], "prev")
+        with patch.object(jobs, "projects", return_value=[self.project, dict(self.project, id="other")]):
+            self.assertFalse(list(jobs.sessions(self.project)))
+
     def test_duplicate_project_or_repeated_page_fails(self):
         for rows in ([self.row, self.row], []):
             self.server.rpc.side_effect = None
@@ -284,3 +303,14 @@ class ProjectSmoke(unittest.TestCase):
                         self.assertFalse(outside.exists())
                 self.assertEqual(len(set(sessions)), 2)
                 self.assertEqual(model.calls, 2)
+                target, = jobs.sessions(choices[0], sid=sessions[1])
+                inside.unlink(missing_ok=True)
+                resumed = jobs.run(choices[0], "follow up", lambda: True, sessions.append, target=target)
+                self.assertEqual(resumed["session"], result["session"])
+                self.assertNotEqual(resumed["turn_id"], result["turn_id"])
+                self.assertEqual(resumed["summary"], "ok")
+                self.assertFalse(inside.exists())
+                self.assertFalse(outside.exists())
+                with self.assertRaises(jobs.codex_transport.Busy):
+                    jobs.run(choices[0], "stale", lambda: True, sessions.append, target=target)
+                self.assertEqual(model.calls, 3)
