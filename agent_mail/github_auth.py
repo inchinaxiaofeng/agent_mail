@@ -11,11 +11,12 @@ from . import mailboxes as mb
 from .store import ValidationError
 
 SERVICE = "agent-mail.github"
+_TOKEN = re.compile(r"[A-Za-z0-9_]+")
 
 
 def _checked(value):
     mb.require(
-        isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]+", value),
+        isinstance(value, str) and _TOKEN.fullmatch(value),
         "Invalid GitHub token format",
     )
     return value
@@ -44,17 +45,29 @@ def _keychain(box):
     )
 
 
-def token(box):
+def _environment_token(box):
     value = os.getenv("AMAIL_TOKEN_" + box["alias"].upper().replace("-", "_"))
+    if not value and box.get("github_auth") == "environment":
+        value = os.getenv("GITHUB_TOKEN")
+    return value
+
+
+def token_configured(box):
+    """Scheduling hint only. Never open Keychain under the queue lock or on each tick."""
+    value = _environment_token(box)
+    if value:
+        return bool(_TOKEN.fullmatch(value))
+    return box.get("github_auth") == "keychain" and sys.platform == "darwin"
+
+
+def token(box):
+    value = _environment_token(box)
     if value:
         return _checked(value)
     mode = box.get("github_auth")
     if mode == "keychain":
         return _keychain(box)
-    if mode == "environment":
-        value = os.getenv("GITHUB_TOKEN")
-        return _checked(value) if value else None
-    mb.require(mode is None, "Unknown GitHub authentication mode")
+    mb.require(mode in (None, "environment"), "Unknown GitHub authentication mode")
     return None
 
 

@@ -7,17 +7,21 @@ import time
 
 from . import mailboxes as mb
 from .exchange import Exchange, VisibilityRateLimit, digest
+from .github_auth import token_configured
 from .store import AgentMailError, ValidationError
 from .sync import _sync_lock
 
 WINDOW = 10
+TOKEN_WINDOW = 2
 CLOCK = "outbox-window.json"
 
 
 def start(store):
     # Set before first queue write. A crash leaves the signed intent recoverable.
+    # Only new batches get the shorter window. Retry and existing deadlines stand.
+    window = min(WINDOW, TOKEN_WINDOW) if token_configured(store.mailbox) else WINDOW
     store._atomic_write_json(
-        store.tmp_dir / CLOCK, {"due": time.time() + WINDOW, "failures": 0}
+        store.tmp_dir / CLOCK, {"due": time.time() + window, "failures": 0}
     )
 
 

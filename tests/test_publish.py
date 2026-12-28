@@ -63,6 +63,13 @@ class Batch(unittest.TestCase):
 
     def test_burst(self):
         self.assertEqual(publish.WINDOW, 10)
+        self.check_burst(10)
+
+    def test_token_burst(self):
+        with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"):
+            self.check_burst(2)
+
+    def check_burst(self, window):
         first = time.monotonic()
         with (
             patch("agent_mail.exchange.private") as check,
@@ -70,7 +77,7 @@ class Batch(unittest.TestCase):
         ):
             results = list(pool.map(self.send, ["human", "codex", "helper"] * 2))
         elapsed = time.monotonic() - first
-        self.assertGreaterEqual(elapsed, 10)
+        self.assertGreaterEqual(elapsed, window)
         self.assertEqual(len({r["id"] for r in results}), 6)
         self.assertTrue(
             all(r["delivery"] == "verified" and "queued_blob" not in r for r in results)
@@ -89,6 +96,40 @@ class Batch(unittest.TestCase):
         tip = self.ex.inspect(self.ex.head())
         for r in results:
             self.assertEqual(sum(r["id"] in path for path in tip), 1)
+
+    def test_first_sender_sets_deadline_across_credential_changes(self):
+        with patch("agent_mail.publish.time", wraps=time) as clock:
+            clock.time.return_value = 1000
+            self.interrupt()
+            self.assertEqual(publish.delay(self.tmp, 1000), 10)
+            with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"):
+                clock.time.return_value = 1001
+                self.interrupt("helper")
+                self.assertEqual(publish.delay(self.tmp, 1001), 9)
+                clock.time.return_value = 1010
+                self.assertEqual(mb.sync(self.box)["published"], 2)
+                self.interrupt()
+                self.assertEqual(publish.delay(self.tmp, 1010), 2)
+            clock.time.return_value = 1011
+            self.interrupt("codex")
+            self.assertEqual(publish.delay(self.tmp, 1011), 1)
+
+    def test_token_failures_keep_original_backoff(self):
+        with (
+            patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"),
+            patch("agent_mail.publish.time", wraps=time) as clock,
+            patch.object(Exchange, "run", side_effect=OSError("offline")) as attempt,
+        ):
+            clock.time.return_value = 1000
+            self.interrupt()
+            for now, wait in [(1002, 10), (1012, 20)]:
+                clock.time.return_value = now
+                with self.assertRaises(OSError):
+                    mb.sync(self.box)
+                self.assertEqual(publish.delay(self.tmp, now), wait)
+                clock.time.return_value = now + 5
+                self.assertEqual(mb.sync(self.box)["pending"], 1)
+            self.assertEqual(attempt.call_count, 2)
 
     def test_deadline_restart_and_idle(self):
         self.interrupt()
@@ -111,6 +152,13 @@ class Batch(unittest.TestCase):
         self.assertEqual(self.calls, {"ls-remote": 1})
 
     def test_visibility_cooldown(self):
+        self.check_visibility_cooldown()
+
+    def test_token_visibility_cooldown(self):
+        with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"):
+            self.check_visibility_cooldown()
+
+    def check_visibility_cooldown(self):
         self.interrupt()
         self.due()
         until = time.time() + 300
@@ -225,6 +273,43 @@ class Batch(unittest.TestCase):
         self.assertEqual(delay(self.box, [], now + 20), 160)
         os.utime(last, (now + 170, now + 170))
         self.assertAlmostEqual(delay(self.box, ["work"], now + 180), 170, places=4)
+
+    def test_unchanged_tip_reuses_only_a_verified_profile_for_this_store(self):
+        anchor = self.tmp / "verified.json"
+        state = json.loads(anchor.read_text())
+        self.assertTrue(self.box["auto_profile"])
+        with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"), patch.object(
+            team_client.team, "directory", wraps=team_client.team.directory
+        ) as scan, patch.object(team_client.team, "announce", side_effect=AssertionError):
+            for _ in range(2):
+                self.assertEqual(team_client._refresh_remote("work")["received"], 0)
+            scan.assert_not_called()
+            for index, delta in enumerate(({"keys": {}}, {"verified_store": "other"}), 1):
+                self.store._atomic_write_json(anchor, {**state, **delta})
+                team_client._refresh_remote("work")
+                self.assertEqual(scan.call_count, index)
+
+    def test_token_live_cadence(self):
+        delay = team_client._delay
+        last = self.tmp / "last-sync.json"
+        last.touch()
+        now = last.stat().st_mtime
+        with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"):
+            os.utime(self.ex.anchor, (now - 180, now - 180))
+            self.assertAlmostEqual(delay(self.box, ["work"], now + 1), 19, places=4)
+            self.assertEqual(delay(self.box, ["work"], now + 20), 0)
+            self.assertEqual(delay(self.box, ["other"], now + 20), 160)
+            self.assertEqual(delay(self.box, [], now + 20, idle=60), 40)
+            # A verified transfer is enough, even without an automated Live answer.
+            os.utime(self.ex.anchor, (now, now))
+            self.assertEqual(delay(self.box, ["work"], now + 4), 1)
+            self.assertEqual(delay(self.box, ["work"], now + 5), 0)
+            os.utime(last, (now + 179, now + 179))
+            self.assertAlmostEqual(delay(self.box, ["work"], now + 181), 18, places=4)
+            (self.tmp / "live-reply").touch()
+            os.utime(self.tmp / "live-reply", (now + 179, now + 179))
+            self.assertAlmostEqual(delay(self.box, ["work"], now + 181), 3, places=4)
+        self.assertAlmostEqual(delay(self.box, ["work"], now + 181), 18, places=4)
 
     def test_no_permission_or_stale_receipt(self):
         self.interrupt()

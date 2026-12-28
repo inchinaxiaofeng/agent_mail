@@ -2893,11 +2893,10 @@
     renderComposeQuickRecipients();
     renderComposeToChips();
     openModal("modal-compose");
-    setTimeout(() => {
-      if (ctx.team && !$("mb-recipient").value) $("team-to-filter").focus();
-      else if (external || state.composeTo.length) $("compose-subject").focus();
-      else $("compose-to-input").focus();
-    }, 30);
+    // Focus once on open. A late callback can steal input from the body.
+    if (ctx.team && !$("mb-recipient").value) $("team-to-filter").focus();
+    else if (external || state.composeTo.length) $("compose-subject").focus();
+    else $("compose-to-input").focus();
   }
 
   function renderComposeQuickRecipients() {

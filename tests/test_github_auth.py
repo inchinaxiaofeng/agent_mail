@@ -41,6 +41,7 @@ class Credentials(unittest.TestCase):
 
     def test_explicit_enable_only_for_selected_mailbox(self):
         self.assertIsNone(exchange._token(self.box))
+        self.assertFalse(auth.token_configured(self.box))
         out = io.StringIO()
         with patch(
             "urllib.request.urlopen", side_effect=lambda *a, **kw: metadata()
@@ -50,6 +51,8 @@ class Credentials(unittest.TestCase):
             self.assertTrue(json.loads(out.getvalue())["verified"])
             self.assertNotIn("fixture_pat", out.getvalue() + mb.config().read_text())
             self.assertIsNone(exchange._token(mb.get("other")))
+            self.assertTrue(auth.token_configured(mb.get("ppt")))
+            self.assertFalse(auth.token_configured(mb.get("other")))
             exchange.private(mb.get("ppt"))
             self.assertEqual(request.call_count, 2)
             for call in request.call_args_list:
@@ -58,7 +61,15 @@ class Credentials(unittest.TestCase):
                 self.assertEqual(req.get_header("Authorization"), "Bearer fixture_pat")
                 self.assertNotIn("Authorization", req.headers)
         with patch.dict(os.environ, AMAIL_TOKEN_PPT="scoped"):
+            self.assertTrue(auth.token_configured(self.box))
             self.assertEqual(exchange._token(mb.get("ppt")), "scoped")
+        with patch.dict(os.environ, GITHUB_TOKEN=""):
+            self.assertFalse(auth.token_configured(mb.get("ppt")))
+            self.assertIsNone(exchange._token(mb.get("ppt")))
+        with patch.dict(os.environ, AMAIL_TOKEN_PPT="bad value"):
+            self.assertFalse(auth.token_configured(mb.get("ppt")))
+            with self.assertRaises(ValidationError):
+                exchange._token(mb.get("ppt"))
 
     def test_keychain_background_and_no_argv_token(self):
         ok = subprocess.CompletedProcess([], 0, b"", b"")
@@ -72,6 +83,8 @@ class Credentials(unittest.TestCase):
         ):
             auth.configure("ppt", keychain=True)
             with patch.dict(os.environ, GITHUB_TOKEN=""):
+                self.assertTrue(auth.token_configured(mb.get("ppt")))
+                self.assertEqual(security.call_count, 2)
                 self.assertEqual(exchange._token(mb.get("ppt")), "fixture_pat")
             for call in security.call_args_list:
                 self.assertNotIn(

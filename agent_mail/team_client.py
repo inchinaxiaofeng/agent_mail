@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from . import mailboxes as mb
 from . import publish, team
 from .exchange import Exchange, VisibilityRateLimit
+from .github_auth import token_configured
 from .sync import _sync_lock
 
 
@@ -260,14 +261,19 @@ def _refresh_remote(alias):
         "pending": len(pending),
     }
     cooling = pending and publish.retrying(store.tmp_dir, time.time())
+    known_profile = False
     if verified and (not pending or cooling) and not (store.tmp_dir / "send-intent.json").exists():
         refs = transport.git("ls-remote", transport.url, "refs/heads/main").split()
         mb.require(refs, "Missing main branch")
         if refs[0] != verified["head"]:
             out = mb.sync(box, pull_only=True)
+        elif verified.get("verified_store") == box["store_id"]:
+            # A pinned key requires a verified profile in this append-only history.
+            # Avoid parsing every letter again on an unchanged branch.
+            known_profile = box["me"].split("@")[1] in verified.get("keys", {})
     else:
         out = mb.sync(box, pull_only=bool(box.get("observe")))
-    if box.get("auto_profile") and not box.get("observe"):
+    if box.get("auto_profile") and not box.get("observe") and not known_profile:
         users, _ = team.directory(store._iter_messages())
         if box["me"].split("@")[1] not in users:
             out["introduction"] = team.announce(box)["delivery"]
@@ -302,7 +308,7 @@ def _generation(tmp):
     return [st.st_ino, st.st_mtime_ns]
 
 
-def _local_delay(box, live, now):
+def _local_delay(box, live, now, *, after_poll=False):
     """One local deadline for both verified imports and a busy Desktop session."""
     if box["alias"] not in live or box.get("observe"):
         return None
@@ -314,7 +320,13 @@ def _local_delay(box, live, now):
         previous = json.loads((tmp / "last-route.json").read_text())
         if previous.get("generation") != stamp:
             return 0
-        return max(0, previous["retry_at"] - now) if "retry_at" in previous else None
+        if "retry_at" in previous:
+            return max(0, previous["retry_at"] - now)
+        if after_poll:
+            # Keep periodic retries for existing mail without scanning the
+            # entire inbox or retrying an adapter on every five-second probe.
+            return max(0, previous.get("checked_at", 0) + 20 - now)
+        return None
     except (FileNotFoundError, ValueError, AttributeError, TypeError):
         return 0
 
@@ -340,6 +352,18 @@ def _route_verified(box, store):
     return counts
 
 
+def _live_interval(box, tmp, now, idle):
+    marker = tmp / "live-reply"
+    recent_reply = marker.exists() and now - marker.stat().st_mtime < 180
+    if not token_configured(box):
+        return 20 if recent_reply else idle
+    # Includes manual sends and newly imported mail. Unchanged ls-remote
+    # probes update last-sync.json only, so they cannot keep a mailbox hot.
+    anchor = tmp / "verified.json"
+    recent_sync = anchor.exists() and now - anchor.stat().st_mtime < 180
+    return 5 if recent_reply or recent_sync else 20
+
+
 def _delay(box, live, now, idle=180):
     """Remote polling only. A local delivery does not reset this clock."""
     tmp = mb.location(box["store_id"]) / "tmp"
@@ -350,9 +374,8 @@ def _delay(box, live, now, idle=180):
         attempt = tmp / "last-attempt"
         last = max((tmp / "last-sync.json").stat().st_mtime if (tmp / "last-sync.json").exists() else 0,
                    attempt.stat().st_mtime if write is not None and attempt.exists() else 0)
-        marker = tmp / "live-reply"
-        if box["alias"] in live and marker.exists() and now - marker.stat().st_mtime < 180:
-            idle = 20
+        if box["alias"] in live:
+            idle = _live_interval(box, tmp, now, idle)
         read = max(0, last + idle - now)
         return read if write is None else min(write, read)
     except (OSError, ValueError, KeyError, TypeError):
@@ -537,6 +560,9 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                 if remote and "error" not in remote:
                     if once:
                         continue  # refresh() already routed synchronously.
+                    if (alias in live and token_configured(box)
+                            and _local_delay(box, live, time.time(), after_poll=True) != 0):
+                        continue
                 elif not _local_due(box, live):
                     continue
                 if once:

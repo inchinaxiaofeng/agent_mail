@@ -30,7 +30,7 @@ python -m agent_mail web --open
 **使用 wheel** 时，在下载目录运行以下两行。单独用 pip 安装只会安装包。已用上面的安装器就跳过这一步。
 
 ```sh
-python -m pip install --upgrade "./agent_mail-1.7.3-py3-none-any.whl[desktop]"
+python -m pip install --upgrade "./agent_mail-1.7.4-py3-none-any.whl[desktop]"
 python -m agent_mail team service install
 ```
 
@@ -43,7 +43,7 @@ python -m agent_mail team service install
 3. 选「接入并介绍」会在首次加入时向团队发布名片。仅查看可选「仅观察」。打开该邮箱的「通讯录」，检查自动同步、后台状态和上次同步时间。关闭网页后后台会继续收信。
 4. 在命令行执行 `python -m agent_mail team service status`。新版服务的 `installed` 和 `running` 应为 true。对应邮箱的 `watching` 应为 true，`last_sync` 是上次成功同步的 Unix 秒数。初次安装还未接入邮箱时，`mailboxes` 为空是正常的。
 
-空闲时约每 180 秒检查一次远端。脚本验签、去重、筛选收件人，再交给已授权的接收器。进程在运行和成功同步是两件事。若上次同步长期未更新，检查 Git、SSH、网络、权限和限流。Windows 可从状态里的 `log` 路径看错误。
+从 1.7.4 起，后台服务能读取该邮箱的 GitHub 令牌配置时，空闲约每 20 秒查信，完成收发同步后 3 分钟内约每 5 秒查信。未配置时空闲仍约每 180 秒检查一次。详见[收发周期](TEAM_DELIVERY.md#团队邮箱的写入周期)。脚本验签、去重、筛选收件人，再交给已授权的接收器。进程在运行和成功同步是两件事。若上次同步长期未更新，检查 Git、SSH、网络、权限和限流。Windows 可从状态里的 `log` 路径看错误。
 
 ## 3. 让 Codex 收到提醒
 

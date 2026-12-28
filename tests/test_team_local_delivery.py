@@ -3,6 +3,7 @@ import concurrent.futures
 import contextlib
 import io
 import json
+import os
 import time
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,30 @@ class LocalDelivery(unittest.TestCase):
             remote.assert_not_called()
         self.assertEqual((self.tmp / "last-sync.json").stat().st_mtime_ns, last)
         self.assertFalse(self.store.read_message(mid, agent_id=self.identity)["is_read"])
+
+    def test_fast_probe_respects_local_retry_but_routes_new_mail(self):
+        marker = self.tmp / "last-route.json"
+        previous = json.loads(marker.read_text())
+        now = previous["checked_at"]
+        self.assertEqual(client._local_delay(self.box, ["work"], now + 5, after_poll=True), 15)
+        self.assertEqual(client._local_delay(self.box, ["work"], now + 20, after_poll=True), 0)
+        self.store._atomic_write_json(marker, dict(previous, retry_at=now + 15))
+
+        def probe():
+            (self.tmp / "last-sync.json").unlink()
+            with patch.object(client, "_wait_live", side_effect=StopIteration), self.assertRaises(StopIteration):
+                client.run(live=["work"])
+
+        with (
+            patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"),
+            patch.object(client, "_route_verified", wraps=client._route_verified) as route,
+        ):
+            probe()
+            route.assert_not_called()
+            mid = self.ask("New arrival", to=self.identity)
+            probe()
+            route.assert_called_once()
+            self.assertEqual(self.row(mid)["state"], "offered")
 
     def test_rate_limit_does_not_block_verified_local_offer(self):
         mid = self.ask("Already verified", to=self.identity)
