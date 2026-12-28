@@ -129,8 +129,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox", help="Local mailbox alias (default internal)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    from . import board, comparison, discovery, hub, invitations
+    from . import board, comparison, discovery, hub, invitations, rollup
     board.register(sub)
+    rollup.register(sub)
     comparison.register(sub)
     wait = sub.add_parser("wait", help="查询本会话的问题回投，或设置本机截止时间、取消等待", parents=[common])
     wait.add_argument("question_id")
@@ -936,6 +937,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             raise ValueError("compare uses a GitHub repository, not a mailbox")
         data = compare(args.repo, args.issue, args.base, args.workflow, args.budget, args.candidate)
         print(json.dumps(data,ensure_ascii=False,separators=(",",":")))
+        return 0
+    if args.command == "rollup":
+        from . import rollup
+        if args.mailbox or home or node:
+            raise ValueError("请用 amail rollup ALIAS，不加 --mailbox、--home 或 --node")
+        print(json.dumps(rollup.dispatch(args), ensure_ascii=False, separators=(",", ":")))
         return 0
     if args.command == "board":
         from . import board
