@@ -30,6 +30,7 @@ const { resolve } = require('node:path');
       if (payload.action==="discover")return {store_id:sid,repository_id:"1",me:human};
       if (payload.action==="list") return {messages:[{...sample,store_id:payload.store_id}]};
       if (payload.action==="send") return {delivery:"verified"};
+      if (payload.action==="internalSend") return {};
       if (payload.action==="sync") return {pending:0};
       if (["configure","group"].includes(payload.action)) return {announced:true,pending:false};
       throw Error(payload.action);
@@ -37,7 +38,11 @@ const { resolve } = require('node:path');
     await phone.addInitScript(() => {
       window.AgentMailNative = {
         invoke: async (id,method,json) => {
-          const result=method==="mailboxes"?await window.testBridge(JSON.parse(json)):{};
+          const result=method==="getBootstrap"?{snapshot:{agentId:"human",messages:[{
+            id:"OLD",threadId:"OLD",subject:"Old sender",from:"@all",to:["human"],
+            isRead:true,isAddressedToMe:true,type:"note",body:"Original"
+          }]}}:method==="mailboxes"?await window.testBridge(JSON.parse(json)):
+            method==="sendMessage"?await window.testBridge({action:"internalSend",...JSON.parse(json)}):{};
           window.__agentMailBridgeResolve(id,true,JSON.stringify(result));
         },
         markBundleReady() {}
@@ -104,6 +109,31 @@ const { resolve } = require('node:path');
     const sent = calls.filter(c=>c.action==="send");
     assert.equal(sent.length,1);
     assert.deepEqual([sent[0].identity,sent[0].from_agent,sent[0].store_id,sent[0].to],[agent,agent,sid,"all@all"]);
+    await compose.click();
+    const address=phone.locator("#cmpTo");
+    assert.equal(await address.inputValue(),"");
+    await address.fill("@all");
+    await phone.locator("#broadcastHint").waitFor();
+    assert.match(await phone.locator("#teamRecipient").innerText(),/全仓广播 · all@all/);
+    await phone.locator("#cmpSubject").fill("Unsent draft");
+    await phone.locator("#cmpBody").fill("Text includes @all");
+    await back();
+    await compose.click();
+    assert.equal(await address.inputValue(),"");
+    assert.equal(await phone.locator("#cmpBody").inputValue(),"Text includes @all");
+    await address.fill("@allx");
+    assert(await phone.locator("#broadcastHint").isHidden());
+    await phone.locator("[data-submit-compose]").click();
+    await phone.getByText("请检查正文和收件人").waitFor();
+    assert.equal(calls.filter(c=>c.action==="send").length,1);
+    await address.fill(" @all ");
+    await phone.locator('[data-toggle-sheet-bool="expectsReply"]').click();
+    await phone.locator("[data-submit-compose]").click();
+    await phone.locator("#cmpBody").waitFor({state:"hidden"});
+    const broadcasts=calls.filter(c=>c.action==="send");
+    assert.equal(broadcasts.length,2);
+    assert.deepEqual([broadcasts[1].to,broadcasts[1].expects_reply,broadcasts[1].body],
+      ["all@all",true,"Text includes @all"]);
     await picker.selectOption("all");
     assert(await compose.isDisabled());
     await phone.locator(".mail-card").waitFor();
@@ -124,7 +154,32 @@ const { resolve } = require('node:path');
     await picker.selectOption({index:4});
     assert.equal(await role.count(),0);
     assert(await compose.isEnabled());
+    await compose.click();
+    assert(await address.isHidden());
+    assert.equal(await address.inputValue(),"partner");
+    await back();
+    await picker.selectOption("internal");
+    await compose.click();
+    await address.fill("cc, @all, all, @allx");
+    await phone.locator("#cmpCc").fill("agy, @all");
+    await phone.locator("#cmpSubject").fill("Test @all");
+    await phone.locator("#cmpBody").fill("Internal @all");
+    await phone.locator("[data-submit-compose]").click();
+    await phone.locator("#cmpBody").waitFor({state:"hidden"});
+    const internal=calls.filter(c=>c.action==="internalSend");
+    assert.equal(internal.length,1);
+    assert.deepEqual(internal[0].to,["cc","all","@allx"]);
+    assert.deepEqual(internal[0].cc,["agy","all"]);
+    assert.equal(internal[0].body,"Internal @all");
+    await phone.locator('[data-open-thread="OLD"]').click();
+    assert.match(await phone.locator("[data-toggle-reply-to]").innerText(),/请选择收件人/);
+    await phone.locator("[data-toggle-reply-to]").click();
+    await phone.locator("#replyToInput").fill("@all");
+    await phone.locator("#replyBodyInput").fill("Should not send");
+    await phone.locator("[data-send-reply]").click();
+    await phone.getByText("回复不能使用 @all，请指定收件人").waitFor();
+    assert.equal(calls.filter(c=>c.action==="internalSend").length,1);
     assert.deepEqual(errors,[]);
-    console.log("PASS mobile identity, team directory, broadcast, read-only role, multi-store drafts, legacy mailbox");
+    console.log("PASS mobile identity, directory, signed-team targets, @all input, draft safety, internal To/Cc, legacy mailbox");
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -42,6 +42,9 @@
       <div id="mail-search-slot"></div>
 
       <div class="topbar-right">
+        <button id="review-alert" class="btn btn-sm" type="button" aria-haspopup="dialog" aria-controls="modal-reviews" hidden>
+          待审 <span id="review-alert-count" aria-live="polite" aria-atomic="true">0</span>
+        </button>
         <button id="btn-poll-toggle" class="poll-pill" type="button" aria-pressed="true" title="每 5 秒刷新一次，点击暂停或恢复">
           <span class="poll-dot" id="poll-dot"></span>
           <span id="poll-label">自动刷新</span>
@@ -113,7 +116,7 @@
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M9 3h6v4H9zM8 14l3 3 5-6"/></svg>
                 </span>
                 <span class="nav-label">人工审查</span>
-                <span id="count-reviews" class="nav-badge" aria-live="polite"></span>
+                <span id="count-reviews" class="nav-badge"></span>
               </button>
               <button class="nav-item" id="btn-live-settings" type="button" aria-haspopup="dialog" hidden>
                 <span class="nav-icon">
@@ -495,16 +498,24 @@
         <button class="icon-btn modal-close" type="button" data-close-modal="modal-reviews" aria-label="关闭">&times;</button>
       </div>
       <div class="modal-body">
+        <div id="review-tabs" class="review-actions" aria-label="审查范围">
+          <button id="review-active" type="button" class="btn btn-subtle btn-sm">待处理</button>
+          <button id="review-snoozed" type="button" class="btn btn-subtle btn-sm">稍后提醒</button>
+          <button id="review-legacy" type="button" class="btn btn-subtle btn-sm">旧版已审</button>
+          <button id="review-history" type="button" class="btn btn-subtle btn-sm">处理历史</button>
+          <button id="review-refresh" type="button" class="link-btn">刷新</button>
+        </div>
+        <p id="review-hint" class="delivery-hint"></p>
         <div id="review-list"></div>
         <div id="review-detail" hidden>
-          <button class="link-btn" id="review-back" type="button">返回待审列表</button>
+          <button class="link-btn" id="review-back" type="button">返回列表</button>
           <div id="review-meta"></div>
           <pre id="review-body" tabindex="0" aria-label="原信正文"></pre>
-          <p class="delivery-hint">标记已审仅移出本机待审列表。</p>
-          <div class="modal-footer">
-            <button class="btn btn-subtle" id="review-thread" type="button">打开对话</button>
-            <button class="btn btn-primary" id="review-done" type="button">标记已审</button>
-          </div>
+          <div id="review-progress" role="status" aria-live="polite"></div>
+          <div class="review-actions" id="review-actions"></div>
+          <div id="review-editor" hidden></div>
+          <button class="link-btn" id="review-thread" type="button">打开对话</button>
+          <details id="review-log"><summary>处理记录</summary><ol></ol></details>
         </div>
         <div id="review-error" role="alert" hidden></div>
       </div>

@@ -40,10 +40,14 @@ amail team mount studio owner/new-mail --repository-id "$RID" --username alice -
 | `human@alice`、`cc@bob` | 该 GitHub 账号下的一个身份 |
 | `all@alice` | 当前仓 Alice 的全部身份 |
 | `human@all`、`agents@all` | 当前仓所有人类、所有 Agent |
-| `all@all` | 当前仓所有用户及其 Agent |
+| `all@all` | 当前仓所有用户及其 Agent，新写邮件时可用 `@all` 简写 |
 | `#design` | 发送时所用的完整群主签名名单，后续改群不会改写旧信 |
 
 同一个角色可以在不同仓有不同配置。聚合视图只读，回复回到原仓和原线程。广播回复只给原发件人。广播、群信和名片都不会唤醒模型。跨仓协作应分别选择目标仓并核对披露范围。
+
+从 1.7.1 起，发送前会把团队收件人 `@all` 转成 `all@all` 再签名。团队邮件只允许一个目标。使用收件人选择器时，请选中全员广播。正文提及 `@all` 不会改变投递范围，回复时也不会自动展开这个简写。
+
+勾选「需要回复」的团队广播和群信，按每个收件身份分别记录待回复。其他人先回不会清掉你的提醒。例子中 Alice 在 `studio` 仓查看 Codex 的待回复邮件，使用 `amail --mailbox studio inbox --as codex@alice --unreplied`。已有的有效广播同样适用。升级不会改写旧信或自动重发。
 
 ### 自动同步与验证
 

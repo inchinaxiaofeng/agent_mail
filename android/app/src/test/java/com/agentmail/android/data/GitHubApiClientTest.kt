@@ -329,6 +329,48 @@ class GitHubApiClientTest {
     }
 
     @Test
+    fun internalBroadcastAliasOnlyNormalizesNewRecipientFields() = runTest {
+        server.enqueue(MockResponse().setResponseCode(201).setBody(
+            """{"content":{"path":"messages/example.md","sha":"fixture"},"commit":{"sha":"test"}}""",
+        ))
+        val repo = MailRepository(settingsStore, localCache, apiClient)
+        val sent = repo.sendMessage(
+            to = listOf("cc, @all", "all", "@allison", "human@all"),
+            cc = listOf("@all", "agy", "@all"),
+            subject = "Test @all",
+            body = "Do not rewrite @all",
+            refs = listOf("@all"),
+            touchedFiles = listOf("@all"),
+        )
+        assertEquals(listOf("cc", "all", "@allison", "human@all"), sent.to)
+        assertEquals(listOf("all", "agy"), sent.cc)
+        assertEquals("Test @all", sent.subject)
+        assertEquals("Do not rewrite @all", sent.body.trim())
+        assertEquals(listOf("@all"), sent.refs)
+        assertEquals(listOf("@all"), sent.touchedFiles)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun repliesCannotExpandBroadcastShorthand() = runTest {
+        val parent = MailMessage(id="A".repeat(26), from="cc", to=listOf("human"), subject="Test")
+        val old = parent.copy(id="B".repeat(26), from="@all")
+        localCache.saveSnapshot(SyncSnapshot(messages=listOf(parent,old)))
+        val repo = MailRepository(settingsStore, localCache, apiClient)
+        server.enqueue(MockResponse().setResponseCode(400))
+        suspend fun rejected(id: String, to: List<String>, cc: List<String> = emptyList()) {
+            val error = runCatching {
+                repo.sendMessage(to=to,cc=cc,body="Reply",replyTo=id)
+            }.exceptionOrNull()
+            assertTrue(error is IllegalArgumentException)
+        }
+        rejected(parent.id, listOf("@all"))
+        rejected(parent.id, listOf("cc"), listOf("@all"))
+        rejected(old.id, emptyList())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
     fun sendMessagePutFormatAndReplyInheritance() = runTest {
         val parentId = "01JPARENT00000000000000001"
         val parentDoc = FrontmatterCodec.dumpFrontmatter(

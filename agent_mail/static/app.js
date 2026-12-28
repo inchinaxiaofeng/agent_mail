@@ -1627,15 +1627,19 @@
         const key = [ctx.id, ctx.me, tid].join("/");
         const draft = mail.drafts.get(key);
         const latest = messages[messages.length - 1];
-        const parent = draft?.parent || latest.id;
+        // A different member may already have replied to the original author.
+        // Keep our reply on the broadcast, even in a thread showing their reply.
+        const pending = ctx.team && messages.find(m => m.needs_reply && team.groupTarget(m.to[0]));
+        const target = pending && (pending.id === msgId || !team.canReply(ctx, latest)) ? pending : latest;
+        const parent = draft?.parent || target.id;
         replyContext = Object.freeze({ ...ctx, key, parent, tid });
-        populateReplyDefaultsFromThread(messages);
+        populateReplyDefaultsFromThread(ctx.team ? [target] : messages);
         if (draft) {
           state.reply = { type: draft.type, to: draft.to, cc: draft.cc };
           $("reply-priority").value = draft.priority;
           $("reply-expects").checked = draft.expects;
         }
-        $("reply-body").value = draft?.body ?? latest.suggestion;
+        $("reply-body").value = draft?.body ?? target.suggestion;
       }
       renderThreadDetail({ scrollToBottom, preserveScroll: !switching });
       if (markRead && mail.id === "internal") {
@@ -1654,12 +1658,15 @@
 
     // Smartly choose To: latest sender (if not me), else latest recipients (excluding me)
     let to = [];
-    if (latest.from_agent && latest.from_agent.toLowerCase() !== me) {
+    if (latest.from_agent === "@all") {
+      // A legacy sender name must not become a broadcast recipient.
+      to = [];
+    } else if (latest.from_agent && latest.from_agent.toLowerCase() !== me) {
       to.push(latest.from_agent);
     } else {
-      to = latest.to.filter((r) => r.toLowerCase() !== me);
+      to = latest.to.filter((r) => r.toLowerCase() !== me && r !== "@all");
     }
-    if (!to.length && latest.from_agent) {
+    if (!to.length && latest.from_agent && latest.from_agent !== "@all") {
       to = [latest.from_agent];
     }
 
@@ -1672,7 +1679,7 @@
       for (const r of m.cc) ccCandidates.push(r);
     }
     const cc = dedupeList(ccCandidates).filter(
-      (r) => r.toLowerCase() !== me && !toLower.has(r.toLowerCase()) && r.toLowerCase() !== "all"
+      (r) => r.toLowerCase() !== me && !toLower.has(r.toLowerCase()) && !["all", "@all"].includes(r.toLowerCase())
     );
 
     state.reply.to = dedupeList(to);
@@ -1757,7 +1764,7 @@
     btnRead.classList.toggle("active-state", allRead);
     btnRead.title = allRead ? "对话中的邮件均已读" : "将对话中的所有邮件标为已读";
 
-    const pendingReply = !external && msgs.some(m => m.needs_reply && !m.is_acked);
+    const pendingReply = (!external || ctx.team) && msgs.some(m => m.needs_reply && !m.is_acked);
     const btnAck = $("btn-thread-ack");
     btnAck.textContent = allAcked ? "✓ 已确认" : pendingReply ? "先回复" : "确认";
     btnAck.disabled = allAcked;
@@ -1856,6 +1863,7 @@
 
   function renderThreadMessageCard(m) {
     const summary = replyContext?.team && team.directorySummary(m);
+    const replyFirst = m.needs_reply && (!replyContext?.peers || replyContext.team);
     // Opening the workspace should not fetch images embedded in unread mail.
     const body = summary ? '<div class="team-summary">' + escapeHtml(summary) + '</div>'
       : renderMarkdown(m.body, m.store_id !== "internal" || state.previewing);
@@ -1886,7 +1894,7 @@
               ${
                 m.is_acked
                   ? `<span class="pill pill-acked" title="已确认">&#10003; 已确认</span>`
-                  : `<button type="button" class="btn btn-subtle btn-xs" data-msg-ack="${escapeHtml(m.id)}" title="${m.needs_reply && !replyContext?.peers ? "请先回复这封邮件，再确认" : "确认这封邮件"}">${m.needs_reply && !replyContext?.peers ? "先回复" : "确认"}</button>`
+                  : `<button type="button" class="btn btn-subtle btn-xs" data-msg-ack="${escapeHtml(m.id)}" title="${replyFirst ? "请先回复这封邮件，再确认" : "确认这封邮件"}">${replyFirst ? "先回复" : "确认"}</button>`
               }
             </div>
             <div class="thread-msg-time-row">
@@ -1924,7 +1932,7 @@
     const ctx = replyContext;
     try {
       if (!ctx || msgIds.some(id => !state.threadMessages.some(m => m.id === id))) return;
-      if (patch.ack && !ctx.peers) {
+      if (patch.ack && (!ctx.peers || ctx.team)) {
         const required = state.threadMessages.find(m => msgIds.includes(m.id) && m.needs_reply && !m.is_acked);
         if (required) return guideReply(ctx, required);
       }

@@ -89,7 +89,9 @@ extension PanelApp {
                 try await wait("!I('modal-compose').hidden && I('mb-recipient').value==='partner' && I('compose-cc').offsetHeight===0","I('btn-compose').click()")
                 try await wait("I('modal-compose').hidden && !Q('.mb-pick').disabled","Q('#compose-form [data-close-modal]').click()")
                 try await wait("!I('team-tools').hidden && I('team-identity').value==='human@alice' && innerHeight>288", "Q('.mb-pick').selectedIndex=3;Q('.mb-pick').dispatchEvent(new Event('change'))")
+                try await wait("I('count-unread').textContent==='1' && I('mail-list').innerText.includes('团队公告')")
                 try await wait("I('persona-select').value==='cc@alice'", "I('team-identity').value='cc@alice';I('team-identity').dispatchEvent(new Event('change'))")
+                try await wait("I('count-unread').textContent==='1' && I('mail-list').innerText.includes('团队公告')")
                 try await wait("!I('modal-team').hidden && I('team-new').hidden", "I('team-people').click()")
                 try await wait("I('modal-team').hidden && !Q('.mb-pick').disabled", "Q('#modal-team [data-close-modal]').click()")
                 try await wait("!I('modal-compose').hidden && !I('team-to-filter').hidden && !I('mb-recipient').value", "I('btn-compose').click()")
@@ -117,7 +119,7 @@ extension PanelApp {
                     info["mailReplacesIsland"] = true
                     return Notification(name: note.name, userInfo: info)
                 }
-                precondition(island.status.online && island.status.unread == 4)
+                precondition(island.status.online && island.status.unread == 5)
                 hostChanged(host(true))
                 finishStartup()
                 precondition(!island.presented && island.anchor == rect && grip.isHidden)
@@ -344,9 +346,20 @@ extension PanelApp {
                 hostChanged(replacing(host(true)))
                 precondition(!island.presented && !island.status.expanded)
                 recordCount(nil)
-                precondition(!island.status.online && island.status.unread == 4)
+                precondition(!island.status.online && island.status.unread == 5)
                 await refreshCount()
-                precondition(island.status.online && island.status.unread == 4 && !island.presented)
+                precondition(island.status.online && island.status.unread == 5 && !island.presented)
+                let legacy = try await Self.ownerUnread { path in
+                    if path == "api/mailboxes?unread=1" {
+                        return (200, Data(#"{"boxes":[{"unread":1,"counts_by_identity":{"cc@alice":{"unread":1}}},{"unread":2}]}"#.utf8))
+                    }
+                    precondition(path == "api/overview?agent=human")
+                    return (200, Data(#"{"counts":{"unread":4}}"#.utf8))
+                }
+                precondition(legacy == 7)
+                let failed = try? await Self.ownerUnread { _ in (503, Data()) }
+                precondition(failed == nil)
+                print("OK hidden owner total includes team broadcast once, legacy counts, failed refresh")
                 commandReceived(replacing(command("show")))
                 try await wait("I('compose-body').value==='草稿' && I('reply-body').value==='模拟回复'","I('am-fold').click()")
                 precondition(!island.presented && !island.folded)

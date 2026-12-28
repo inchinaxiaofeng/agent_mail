@@ -228,8 +228,16 @@ class MailRepository(
         require(type in MESSAGE_TYPES) { "Invalid message type '$type'; expected one of $MESSAGE_TYPES" }
         require(priority in PRIORITIES) { "Invalid priority '$priority'; expected one of $PRIORITIES" }
 
-        var resolvedTo = normalizeList(to)
-        val resolvedCc = normalizeList(cc)
+        // Limit the alias to explicit recipient fields. Never expand a parent,
+        // a file path, a plan participant, a reference or an existing message.
+        fun recipients(values: List<String>): List<String> {
+            val names = normalizeList(values)
+            if ("@all" !in names) return names
+            require(replyTo.isNullOrBlank()) { "回复不能使用 @all，请指定收件人" }
+            return names.map { if (it == "@all") "all" else it }.distinct()
+        }
+        var resolvedTo = recipients(to)
+        val resolvedCc = recipients(cc)
         var resolvedReplyTo: String? = null
         var resolvedThreadId = threadId?.trim()?.ifBlank { null }
         var resolvedPlanId = planId?.trim()?.ifBlank { null }
@@ -253,6 +261,7 @@ class MailRepository(
                 }
             }
             if (resolvedTo.isEmpty() && parent.from.isNotBlank()) {
+                require(parent.from.trim() != "@all") { "原发件人地址无效，请指定收件人" }
                 resolvedTo = listOf(parent.from)
             }
         }

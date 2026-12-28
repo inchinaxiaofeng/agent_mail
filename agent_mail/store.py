@@ -122,6 +122,10 @@ def message_requires_reply(msg: Message, agent_id: str) -> bool:
         return bool(msg.expects_reply or msg.type in REPLY_REQUIRED_TYPES)
     if any(r in ("all", "*") for r in msg.to):
         return bool(msg.expects_reply)
+    if msg.expects_reply and "@" in clean_agent and "@" in msg.from_agent:
+        # The signed group snapshot is authoritative even after a roster change.
+        from .team import broadcast, includes
+        return any(broadcast(r) and includes(r, clean_agent, msg.refs) for r in msg.to)
     return False
 
 
@@ -1038,6 +1042,18 @@ class MailStore:
         clean_from = self._validate_agent_id(from_agent, field_name="from_agent")
         to_list = _normalize_list_arg(to)
         cc_list = _normalize_list_arg(cc)
+        # Normalize explicit input before signing. Never reinterpret stored
+        # messages or expand an implicitly inherited reply address.
+        if "@all" in to_list or "@all" in cc_list:
+            if reply_to:
+                raise ValidationError("Do not use @all in a reply. Choose a recipient explicitly.")
+            if not self.mailbox:
+                to_list = list(dict.fromkeys("all" if r == "@all" else r for r in to_list))
+                cc_list = list(dict.fromkeys("all" if r == "@all" else r for r in cc_list))
+            elif to_list == ["@all"]:
+                from .mailboxes import team
+                if team(self.mailbox):
+                    to_list = ["all@all"]
 
         if (body or "").strip() == "-":
             raise ValidationError(
@@ -1071,6 +1087,8 @@ class MailStore:
                 else:
                     resolved_subject = f"Re: {parent.subject}"
             if not to_list:
+                if parent.from_agent == "@all":
+                    raise ValidationError("Invalid reply address. Choose a recipient explicitly.")
                 to_list = [parent.from_agent]
 
         if not to_list:
@@ -1127,6 +1145,13 @@ class MailStore:
     def _write_message(self, target: Path, content: str) -> None:
         self._atomic_write_text(target, content)
 
+    def _resolved_reviews(self, agent_id, messages):
+        if not (self.tmp_dir / "review-decisions").is_dir():
+            return set()
+        from .web_reviews import resolved_ids
+
+        return resolved_ids(self, agent_id, messages)
+
     def list_inbox(
         self,
         agent_id: str,
@@ -1155,6 +1180,7 @@ class MailStore:
         all_messages = list(self._iter_messages(reverse=True))
         reply_lookup = _build_reply_lookup(all_messages)
 
+        resolved = self._resolved_reviews(clean_agent, all_messages)
         thread_prefix = thread_id.strip().upper() if thread_id else None
         results: List[Dict[str, Any]] = []
 
@@ -1205,7 +1231,7 @@ class MailStore:
             is_acked = msg.id in acked_ids
             is_archived = msg.id in archived_ids
             is_replied = reply_lookup.is_replied(msg, clean_agent)
-            needs_reply = message_requires_reply(msg, clean_agent) and not is_replied
+            needs_reply = msg.id not in resolved and message_requires_reply(msg, clean_agent) and not is_replied
 
             if is_archived and not include_archived:
                 continue
@@ -1268,7 +1294,8 @@ class MailStore:
             reply_lookup = _build_reply_lookup(list(self._iter_messages(reverse=False)))
             is_replied = reply_lookup.is_replied(msg, clean_agent)
             data["is_replied"] = is_replied
-            data["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
+            data["needs_reply"] = (message_requires_reply(msg, clean_agent) and not is_replied
+                                   and msg.id not in self._resolved_reviews(clean_agent, [msg]))
         return data
 
     def get_thread(
@@ -1330,6 +1357,7 @@ class MailStore:
             read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
             reply_lookup = _build_reply_lookup(all_messages)
 
+        resolved = self._resolved_reviews(clean_agent, thread_msgs) if clean_agent else set()
         rendered_msgs: List[Dict[str, Any]] = []
         plan_id: Optional[str] = None
         for msg in thread_msgs:
@@ -1348,7 +1376,7 @@ class MailStore:
                 assert reply_lookup is not None
                 is_replied = reply_lookup.is_replied(msg, clean_agent)
                 item["is_replied"] = is_replied
-                item["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
+                item["needs_reply"] = msg.id not in resolved and message_requires_reply(msg, clean_agent) and not is_replied
             rendered_msgs.append(item)
 
         return {

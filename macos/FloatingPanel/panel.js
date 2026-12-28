@@ -8,9 +8,9 @@
   const zoomRestoreIcon = 'M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7';
   const bar = document.createElement('div');
   bar.id = 'am-bar';
-  bar.innerHTML = '<span class="am-logo">'+icon('M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6',19)+'</span>'+
-    '<strong>Agent Mail</strong><span class="am-role">human</span><span id="am-status"></span>'+
-    '<button id="am-compose" title="写信 (C)">'+icon('M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M17 3l4 4M10 14l-1 3 4-1 9-9a1 1 0 0 0 0-1l-4-4a1 1 0 0 0-1 0Z',15)+'写信</button>'+
+  bar.innerHTML = '<span class="am-brand"><span class="am-logo">'+icon('M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6',19)+'</span>'+
+    '<strong>Agent Mail</strong><span id="am-status"></span></span><span class="am-role">human</span>'+
+    '<button id="am-compose" title="写信 (C)">'+icon('M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M17 3l4 4M10 14l-1 3 4-1 9-9a1 1 0 0 0 0-1l-4-4a1 1 0 0 0-1 0Z',15)+'<span>写信</span></button>'+
     '<button id="am-zoom" title="放大">'+icon(zoomExpandIcon,15)+'</button>'+
     '<button id="am-fold" title="折叠">'+icon('M6 15l6-6 6 6')+'</button>'+
     '<button id="am-hide" title="隐藏 (⌘W)">'+icon('M6 6l12 12M18 6L6 18',16)+'</button>';
@@ -45,8 +45,14 @@
   reviews.id = 'am-reviews';
   reviews.title = '人工审查';
   reviews.hidden = true;
-  reviews.onclick = () => $('btn-reviews').click();
-  nav.append(reviews);
+  reviews.setAttribute('aria-haspopup','dialog');
+  reviews.setAttribute('aria-controls','modal-reviews');
+  reviews.setAttribute('aria-live','polite');
+  reviews.onclick = () => {
+    if (root.classList.contains('am-folded')) post({action:'expand'});
+    ($('review-alert') || $('btn-reviews')).click();
+  };
+  $('am-compose').before(reviews);
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
   toolbar.append($('filter-unread-btn'),$('btn-refresh-mail'));
@@ -66,6 +72,7 @@
     update();
   };
   window.amHasDraft=()=>window.amRoomDraft?.() || window.amBoxDraft || (!$('modal-team').hidden && !$('team-editor').hidden) || !!$('reply-body').value || !$('modal-compose').hidden ||
+    !!q('#review-editor:not([hidden]) textarea#review-input')?.value ||
     ['compose-subject','compose-body','compose-to-input','compose-cc'].some(id=>!!$(id).value);
   $('am-zoom').onclick=()=>post({action:'zoom'});
   $('am-fold').onclick=()=>post({action:'fold'});
@@ -138,8 +145,13 @@
     const attention=Number($('count-attention').textContent)||0;
     if ($('btn-reviews')) {
       const count = Number($('count-reviews').textContent) || 0;
-      reviews.hidden = $('btn-reviews').hidden || !count;
-      reviews.textContent = '待审 ' + count;
+      const badge = $('review-alert') || $('btn-reviews');
+      reviews.hidden = badge.hidden;
+      const label = $('btn-reviews').hidden ? '待审' : '待审 ' + (count > 99 ? '99+' : count);
+      if (reviews.textContent !== label) reviews.textContent = label;
+      reviews.title = badge.title || '所有邮箱 · 待审 ' + count + ' 封 · 查看审查记录';
+      reviews.setAttribute('aria-haspopup', badge.getAttribute('aria-haspopup') || 'dialog');
+      reviews.classList.toggle('has-items', count > 0);
       reviews.disabled = modal;
     }
     const active=Object.keys(buttons).find(k=>buttons[k][1].classList.contains('active'));

@@ -76,10 +76,10 @@ async function exercise(browser, float, narrow = false) {
     }
     if (p.action === "review-preview")
       return route.fulfill({ json: { body: "<img src=x> 原信内容" } });
-    if (p.action === "review-done") {
+    if (p.action === "review-ignore") {
       if (p.store_id === "internal") internal_reviews = [];
       else target.reviews = [];
-      return route.fulfill({ json: { ok: true } });
+      return route.fulfill({ json: { state: "ignored" } });
     }
     if (p.store_id === review.store_id && p.identity === receiver && ["list", "thread"].includes(p.action)) {
       return route.fulfill({ json: { messages: [{
@@ -87,10 +87,19 @@ async function exercise(browser, float, narrow = false) {
       }] } });
     }
     if (p.store_id === "de-store" && p.identity === agent && ["list", "thread"].includes(p.action)) {
-      return route.fulfill({ json: { messages: [{
+      const messages = [{
         id: "review", thread_id: "review", store_id: p.store_id, from: contact, to: [agent],
         subject: "评审请求", body: "请核对", type: "question", created_at: new Date().toISOString(),
-      }] } });
+      }, {
+        id: "broadcast", thread_id: "broadcast", store_id: p.store_id, from: contact, to: ["all@all"],
+        subject: "全仓问题", body: "请回复", type: "question", expects_reply: true, needs_reply: true,
+        created_at: new Date(Date.now() - 10000).toISOString(),
+      }, {
+        id: "another", thread_id: "broadcast", store_id: p.store_id, from: human, to: [contact],
+        subject: "Re: 全仓问题", body: "其他成员的回复", type: "note", reply_to: "broadcast",
+        created_at: new Date(Date.now() - 5000).toISOString(),
+      }];
+      return route.fulfill({ json: { messages: messages.filter(m => p.action === "list" || m.thread_id === p.thread_id) } });
     }
     if (p.action === "list" && p.view === "archived" && p.store_id === "ppt-store")
       return route.fulfill({ json: { messages: [], quarantined: [{
@@ -131,13 +140,16 @@ async function exercise(browser, float, narrow = false) {
   if (narrow) await $("#btn-sidebar-toggle").click();
   await $(float ? "#am-reviews" : "#btn-reviews").click();
   await $('.review-item[data-id="' + internal.id + '"] .review-open').click();
-  await page.waitForFunction(() => !document.querySelector("#review-done").disabled);
+  await page.waitForFunction(() => document.querySelector("#review-ignore") !== null);
   assert.deepEqual(last("review-preview"), {
     action: "review-preview", store_id: "internal", identity: "human", receiver: "codex",
     id: internal.id, version: internal.version,
   });
   if (float) assert(await $("#review-thread").isHidden());
-  await $("#review-done").click();
+  await $("#review-ignore").click();
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-input").fill("已线下处理");
+  await $("#review-submit").click();
   await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "1");
   await close();
   await picker.selectOption("de-store");
@@ -265,10 +277,13 @@ async function exercise(browser, float, narrow = false) {
   await $("#team-to-filter").fill("review");
   assert.equal(await $("#mb-recipient option").count(), 2);
   await recipient.selectOption(contact);
-  await $("#team-to-filter").fill("all@all");
+  await $("#team-to-filter").fill("@all");
   assert.equal(await recipient.inputValue(), "");
+  assert.deepEqual(await recipient.locator("option").evaluateAll(opts => opts.map(o => o.value)),
+    ["", "all@all", "agents@all", "human@all"]);
   await recipient.selectOption("all@all");
   assert.match(await $("#mb-compose-note").textContent(), /全仓广播/);
+  assert.match(await $("#mb-compose-note").textContent(), /不唤醒 Agent/);
   await $("#compose-subject").fill("news");
   await $("#compose-body").fill("test");
   await snap("compose");
@@ -279,6 +294,19 @@ async function exercise(browser, float, narrow = false) {
   assert.equal(last("send").to, "all@all");
   assert.equal(last("send").store_id, "de-store");
   assert.equal(posts.filter(p => p.action === "send").length, 1);
+  if (float && await $("#btn-thread-back").isVisible()) await $("#btn-thread-back").click();
+  await $("#mail-list [data-msg-id=another]").click();
+  await $("#reply-form").waitFor();
+  assert.match(await $("#mb-reply-note").innerText(), /cc@alice → cc@bob/);
+  assert.equal(await $("#btn-thread-ack").textContent(), "先回复");
+  await $('[data-msg-ack="broadcast"]').click();
+  assert(!posts.some(p => p.action === "mark" && p.flag === "ack"));
+  await $("#reply-body").fill("已收到");
+  await $("#btn-reply-send").click();
+  await page.waitForFunction(() => !document.querySelector("#reply-body").value);
+  assert.equal(last("send").reply_to, "broadcast");
+  assert.equal(last("send").to, contact);
+  if (float) await $("#btn-thread-back").click();
   await act.selectOption(human);
   await compose();
   assert.equal(await $("#compose-body").inputValue(), "unpublished");
@@ -298,9 +326,12 @@ async function exercise(browser, float, narrow = false) {
   if (float) await $("#btn-thread-back").click();
   await act.selectOption(human);
   await preview();
-  await $("#review-done").click();
+  await $("#review-ignore").click();
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-input").fill("已线下处理");
+  await $("#review-submit").click();
   await page.waitForFunction(() => document.querySelector("#count-reviews").textContent === "0");
-  assert.deepEqual(last("review-done"), { ...last("review-preview"), action: "review-done" });
+  assert.deepEqual(last("review-ignore"), { ...last("review-preview"), action: "review-ignore", note:"已线下处理" });
   assert(!posts.slice(start).some(p => ["mark", "send"].includes(p.action)));
   await close();
   await $("#team-people").click();
