@@ -949,7 +949,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "hub":
         from . import hub
         if args.mailbox or home or node:
-            raise ValueError("hub uses a GitHub repository, not a mailbox")
+            raise ValueError("请用 amail hub ALIAS 或 amail hub OWNER/REPO，不加 --mailbox、--home 或 --node")
         print(json.dumps(hub.dispatch(args), ensure_ascii=False, indent=2 if pretty else None,
                          separators=None if pretty else (",", ":")))
         return 0

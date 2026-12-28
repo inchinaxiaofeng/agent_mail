@@ -1,4 +1,4 @@
-"""Explicit, repository-scoped GitHub views. No mailbox, listener or model access."""
+"""Explicit, repository-scoped GitHub views. No mail content, listener or model access."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +30,10 @@ def repository(repo):
     return repo
 
 
+class PermissionDenied(ValidationError):
+    """GitHub denied a read. Never infer a missing grant from a timeout or 404."""
+
+
 def request(path, token, payload=None, *, writing=False):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "agent-mail-hub"}
     if payload is not None:
@@ -51,6 +55,8 @@ def request(path, token, payload=None, *, writing=False):
             if exc.code in (429, 403) and (exc.headers.get("X-RateLimit-Remaining") == "0"
                                           or exc.headers.get("Retry-After")):
                 raise ValidationError("GitHub 限流，稍后再查看。") from None
+            if not writing and exc.code == 403:
+                raise PermissionDenied("GitHub 拒绝读取，请核对账号、仓库授权和组织策略。") from None
             if writing and exc.code >= 500:
                 raise ValidationError(UNCERTAIN) from None
             raise ValidationError(f"GitHub HTTP {exc.code}，请检查仓库、权限和目标是否已存在。") from None
@@ -68,12 +74,24 @@ class GitHub:
         if publish:
             require(self.token, "先单独指定 AMAIL_HUB_REPO 和 AMAIL_HUB_WRITE_TOKEN")
 
+    def verify(self, login):
+        user = request("user", self.token)
+        require(isinstance(user, dict) and isinstance(user.get("login"), str)
+                and user["login"].casefold() == login.casefold(), "GitHub 登录名不匹配")
+        return request("repos/" + self.repo, self.token)
+
     def rest(self, path, data=None):
         return request("repos/" + self.repo + path, self.token, data, writing=data is not None)
 
     def graphql(self, query, variables, *, writing=False):
         require(self.token, "讨论读取需要 AMAIL_HUB_REPO 与 AMAIL_HUB_TOKEN，也可直接打开 GitHub。")
         result = request("graphql", self.token, dict(query=query, variables=variables), writing=writing)
+        if not writing and isinstance(result, dict) and isinstance(result.get("errors"), list):
+            types = [e.get("type") for e in result["errors"] if isinstance(e, dict)]
+            if "RATE_LIMITED" in types:
+                raise ValidationError("GitHub 限流，稍后再查看。")
+            if "FORBIDDEN" in types:
+                raise PermissionDenied("GitHub 拒绝读取 Discussion，请检查当前凭据的 Discussions 读取权限和组织授权。")
         require(isinstance(result, dict) and not result.get("errors") and result.get("data"),
                 UNCERTAIN if writing else "请核对仓库是否启用 Discussions 及访问权限。")
         return result["data"]
@@ -175,14 +193,15 @@ def read_page(api, kind, number, page, cursor):
     return out
 
 
-def browse(repo, kind="issues", number=0, page=1, cursor="", focus="", blocked=""):
+def browse(repo, kind="issues", number=0, page=1, cursor="", focus="", blocked="", *, api=None):
     """Only score the requested page. No focus, symptom or local watch goes to GitHub."""
     require(all(isinstance(x, str) and len(x) <= 160 for x in (focus, blocked)),
             "仅接受简短的检索词")
     require(not blocked or len(blocked.strip()) >= 8,
             "请提供至少 8 个字符的具体错误特征")
     require(not (number and (focus or blocked)), "详情和筛选请分开使用")
-    api = GitHub(repo)
+    api = api or GitHub(repo)
+    require(api.repo == repo)
     try:
         result = read_page(api, kind, number, page, cursor)
     except (TypeError, KeyError, AttributeError, IndexError):
@@ -211,8 +230,8 @@ def browse(repo, kind="issues", number=0, page=1, cursor="", focus="", blocked="
 
 def register(sub):
     p = sub.add_parser("hub", help="GitHub 协作 · 按需浏览，写操作默认只预览", allow_abbrev=False)
-    p.add_argument("repo", metavar="OWNER/REPO")
-    p.add_argument("kind", choices=KINDS)
+    p.add_argument("repo", metavar="OWNER/REPO|ALIAS", help="完整仓库名，或显式使用已挂载团队邮箱的授权")
+    p.add_argument("kind", choices=(*KINDS, "access"), help="access 只检查团队邮箱的读取能力")
     p.add_argument("number", type=int, nargs="?", default=0)
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--page", type=int, default=1)
@@ -265,9 +284,7 @@ def _plan(args):
 def _publish(api, plan, login):
     """One create, additive self-assignment or comment. Never edit, force, delete or retry."""
     require(plan["kind"] in KINDS, "无效的协作区类型")
-    user = request("user", api.token)
-    require(user["login"].casefold() == login.casefold(), "GitHub 登录名不匹配")
-    info = api.rest("")
+    info = api.verify(login)
     require(info["full_name"].casefold() == api.repo.casefold() and not info["archived"],
             "仓库已迁移或归档")
     kind, action, n = plan["kind"], plan["action"], plan["number"]
@@ -320,10 +337,21 @@ def _publish(api, plan, login):
 
 
 def dispatch(args):
+    box = None
+    if "/" not in args.repo:
+        from .hub_access import TeamHub, access, resolve
+        box = resolve(args.repo, args.kind, args.publish_as)
+        args = argparse.Namespace(**{**vars(args), "repo": box["repository"]})
+    if args.kind == "access":
+        require(box and not any((args.number, args.action, args.publish_as, args.title, args.body_file,
+                                  args.accept, args.category, args.focus, args.blocked, args.cursor,
+                                  args.page != 1)),
+                "只读检查用法：amail hub ALIAS access")
+        return access(box)
     if not args.action:
         require(not any((args.title, args.body_file, args.accept, args.category, args.publish_as)), "写操作需要指定 --action")
         result = browse(args.repo, args.kind, args.number, args.page, args.cursor,
-                        args.focus, args.blocked)
+                        args.focus, args.blocked, api=TeamHub(box) if box else None)
         if args.focus or args.blocked:
             # Discovery never needs the complete issue description or acceptance checklist.
             result.pop("url", None)
@@ -336,7 +364,8 @@ def dispatch(args):
         return plan
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", args.publish_as), "无效的登录名")
     try:
-        result = _publish(GitHub(args.repo, publish=True), plan, args.publish_as)
+        api = TeamHub(box, publish=True) if box else GitHub(args.repo, publish=True)
+        result = _publish(api, plan, args.publish_as)
     except (TypeError, KeyError, AttributeError, IndexError):
         raise ValidationError(UNCERTAIN) from None
     return dict(published=not result.get("existing"), login=args.publish_as, **result)

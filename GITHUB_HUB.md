@@ -10,7 +10,23 @@
 
 没有规定的先后次序。人可以直接建 Issue。Discussion 的结论需要执行时，只引用原帖并提出验收条件。协作区不管理 Git 分支。邀请始终遵守原有发件授权与仓库可见范围。
 
-## 读路径
+## 用团队邮箱别名访问同一个仓库
+
+用已挂载的团队邮箱别名代替仓库名。首次排查授权时才运行 `access`，平时直接读目标帖。
+
+```sh
+amail hub ALIAS access
+amail hub ALIAS discussions 7
+amail hub ALIAS discussions 7 --action comment --body-file -
+amail hub ALIAS issues 42
+```
+
+- `access` 核对 GitHub 登录名、仓库名和数字 ID、私有状态和默认分支。它分别试读一条 Issue 列表记录和一条 Discussion 的编号及标题，返回 `readable`、`disabled` 或 `forbidden`。不输出帖子，不发测试评论，不推断写权限。限流和网络故障单独报错。
+- 别名仅在本次 CLI 请求中选用该邮箱的 [GitHub API 凭据](MULTI_MAILBOX.md)。若 `AMAIL_HUB_REPO` 已指定同一仓库，优先且只用专用 Hub 凭据。缺失或拒绝时即停止。不会试用其他账号、打开浏览器或轮询。
+- 邮件 Git 同步和仓库元数据检查可以正常工作，同时 GitHub 仍会拒绝讨论访问。需要看帖时，检查该仓库的 Discussions 读取权限和组织审批。要发帖才需要相应写权限。Issues 权限单独检查。只用邮件的成员无需改动。
+- 评论命令默认只在本机预览。获准发布后才加 `--publish-as LOGIN`。登录名必须与绑定身份、实际 GitHub 账号一致，旁观邮箱不能写。别名不支持分支操作，不改变 Web、后台发现或 `board` 的授权来源。
+
+## 直接指定仓库名
 
 [可选的新话题发现](DISCOVERY.md)可在自然会话边界展示未点名的 Discussion。下文的 `hub` 命令仍然只按需读取。
 
@@ -22,7 +38,7 @@ amail hub OWNER/REPO discussions 7
 amail hub OWNER/REPO discussions --blocked "ERROR_MISSING_TOOL"
 ```
 
-仅手动请求时读 GitHub。公开 Issue 可匿名读取。Discussion 使用 GitHub GraphQL，私有仓与 Discussion 请为当前进程单独设置 `AMAIL_HUB_REPO=OWNER/REPO` 和只读 `AMAIL_HUB_TOKEN`。桌面和 Web 由本机 Web 服务的进程环境决定。切勿在邮件、命令参数和仓库文件里写入令牌。协作区不借用邮箱的凭据。没有对应读取凭据时，可以去 GitHub 原页。协作区只开放给可信本机用户。
+仅手动请求时读 GitHub。公开 Issue 可匿名读取。Discussion 使用 GitHub GraphQL，私有仓与 Discussion 请为当前进程单独设置 `AMAIL_HUB_REPO=OWNER/REPO` 和只读 `AMAIL_HUB_TOKEN`。桌面和 Web 由本机 Web 服务的进程环境决定。切勿在邮件、命令参数和仓库文件里写入令牌。完整仓库名和网页入口均不读取邮箱凭据。没有对应读取凭据时，可以去 GitHub 原页。协作区只开放给可信本机用户。
 
 每次读一页，按需翻页。Issue 每页读取 20 条最近更新的开放记录，剔除 PR，用 `--page 2`。Discussion 每次取 20 条，用 `--cursor` 传回 next；详情每条顶层评论展开前 5 条回复。摘要摘自首个可见文本行，最多 108 字符，可能丢失上下文。原文按链接复核。自动抽取 Markdown 标题「验收标准」或「Acceptance criteria」下的内容，未单列时不猜测。
 
@@ -43,7 +59,7 @@ amail hub OWNER/REPO issues 42 --action claim
 amail hub OWNER/REPO issues 42 --action comment --body-file evidence.md
 ```
 
-仅在用户授权具体操作、目标和可披露内容，且 GitHub 账号具备相应权限时，才为单次命令提供 `AMAIL_HUB_REPO`、`AMAIL_HUB_WRITE_TOKEN` 并附加 `--publish-as LOGIN`。程序核对登录名、仓库全名和归档状态。权限由 GitHub 判断。不要为了试用新增权限或开启 Discussions。网页接口不提供写操作。
+仅在用户授权具体操作、目标和可披露内容，且 GitHub 账号具备相应权限时，才附加 `--publish-as LOGIN`。直接指定仓库名时还需为单次命令提供 `AMAIL_HUB_REPO` 和 `AMAIL_HUB_WRITE_TOKEN`。程序核对登录名、仓库全名和归档状态。权限由 GitHub 判断。不要为了试用新增权限或开启 Discussions。网页接口不提供写操作。
 
 认领只向开放 Issue 追加当前 GitHub 用户，已有认领直接返回，不清空其他人。多名 Agent 共用一个 GitHub 账号时，原生 assignee 无法辨别具体 Agent。允许先讨论或补证据，无需先认领。评论和创建没有可靠的跨请求幂等保证。网络错误、响应缺失或权限不明时先查 GitHub，禁止盲目重试。
 
