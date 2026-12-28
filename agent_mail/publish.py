@@ -103,7 +103,9 @@ class Draft(dict):
         mb.validate_outgoing(store, candidate)
         raw = dump_frontmatter(candidate.to_frontmatter(), candidate.body).encode()
         self.store = store
-        self.due = time.time() + _window(store)
+        now = time.time()
+        remaining = delay(store.tmp_dir, now)
+        self.due = now + (_window(store) if remaining is None else min(remaining, WINDOW))
         self.expected = _blob(raw)
         self._requests = iter(((message, ack),))
         super().__init__(mb.tag(store.mailbox, candidate.to_dict()), delivery="buffered",
@@ -128,28 +130,41 @@ def _approve(store, draft, guard):
     request = next(draft._requests, None)
     mb.require(request is not None, "Send ticket already used")
     msg, ack = request
-    _wait(draft.due - time.time())
-    with _sync_lock(store.home):
-        try:
-            mb.recover_intent(store)
-            mb.validate_outgoing(store, msg)
-            raw = dump_frontmatter(msg.to_frontmatter(), msg.body).encode()
-            mb.require(_blob(raw) == draft.expected, "Delivery scope changed")
-            if guard is not None:
-                decision = guard()
-                mb.require(decision is None or decision is True, "Delivery not approved")
-        except Exception:
-            # A callback error is a refusal, never a retryable transport failure.
-            # Do not copy exception text (possibly private) to the public receipt.
-            return dict(mb.tag(store.mailbox, msg.to_dict()), delivery="rejected",
-                        error="Delivery not approved")
-        saved = store._save_message(msg, ack)
-        return store._deliver_saved(saved, ready=True)
+    due = draft.due
+    while True:
+        _wait(due - time.time())
+        with _sync_lock(store.home):
+            try:
+                mb.recover_intent(store)
+                # A different sender may have opened a later batch while we waited.
+                # Join it *before* the final check. Never sleep with a saved reply.
+                now = time.time()
+                remaining = delay(store.tmp_dir, now)
+                if remaining:
+                    # Do not keep a live answer waiting across retries or an
+                    # unbounded sequence of new batches. Return it for review.
+                    mb.require(now + remaining <= draft.due + WINDOW, "Batch deferred")
+                    due = now + remaining
+                    continue
+                mb.validate_outgoing(store, msg)
+                raw = dump_frontmatter(msg.to_frontmatter(), msg.body).encode()
+                mb.require(_blob(raw) == draft.expected, "Delivery scope changed")
+                if guard is not None:
+                    decision = guard()
+                    mb.require(decision is None or decision is True, "Delivery not approved")
+            except Exception:
+                # A callback error is a refusal, never a retryable transport failure.
+                # Do not copy exception text (possibly private) to the public receipt.
+                return dict(mb.tag(store.mailbox, msg.to_dict()), delivery="rejected",
+                            error="Delivery not approved")
+            saved = store._save_message(msg, ack)
+            return store._deliver_saved(saved, ready=True)
 
 
 def finish(store, msg, *, before_publish=None):
     """Approve a staged send once, or verify delivery of an already authorized send."""
-    if isinstance(msg, Draft):
+    staged = isinstance(msg, Draft)
+    if staged:
         msg = _approve(store, msg, before_publish)
     elif before_publish is not None:
         raise ValidationError("A publish check needs a staged team send")
@@ -162,7 +177,8 @@ def finish(store, msg, *, before_publish=None):
         ex._check_backoff()
         if due - time.time() > WINDOW:
             raise ValidationError("Retry scheduled. Check this ID, do not resend.")
-        _wait(due - time.time())
+        if not staged:
+            _wait(due - time.time())
         with _sync_lock(store.home):
             mb.require(
                 mb.get(box["alias"]) == box and not box.get("observe"),

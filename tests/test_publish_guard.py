@@ -120,6 +120,33 @@ class GuardedSend(unittest.TestCase):
         self.assertEqual(mb.sync(self.box)["published"], 0)
         self.assertOnlySent()
 
+    def test_later_batch_checks_approval_after_last_wait(self):
+        # A waits in memory. B arrives just before A's deadline, so B's
+        # collection window ends later. Authorization lapses in the gap.
+        allowed = True
+        other = []
+        waits = []
+
+        def overlap(seconds):
+            nonlocal allowed
+            waits.append(seconds)
+            if not other:
+                self.advance(seconds - 1)
+                self.batch.interrupt("helper")
+                other.extend(self.batch.queue())
+                self.advance(1)
+            else:
+                allowed = False
+                self.advance(seconds)
+
+        with patch.object(publish, "_wait", side_effect=overlap):
+            result = self.send(lambda: allowed)
+        self.assertEqual(result["delivery"], "rejected")
+        self.assertEqual(waits, [10, 9])
+        self.assertEqual(len(other), 1)
+        self.assertEqual(mb.sync(self.box)["published"], 1)
+        self.assertOnlySent(*other)
+
     def test_read_only_during_wait_cannot_publish_after_restoring_access(self):
         def revoke(seconds):
             self.advance(seconds)
