@@ -48,6 +48,7 @@ class Rollup(unittest.TestCase):
             "github_auth": "keychain",
         }
         self.mount()
+        self.real_request = hub.request
         for ctx in (
             patch.dict(os.environ, {}, clear=True),
             patch.object(mailboxes, "config", return_value=self.config),
@@ -438,3 +439,113 @@ sys.exit(cli.main(sys.argv[3:]))
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_remote_only_r1_updates_to_r2_and_late_r1_is_stale(self):
+        r1_body = "\n".join(
+            [
+                "<!-- amail-rollup:v1 D6 C101 -->",
+                f"**sync** · r1 · [首次确认]({self.rows[0]['url']})",
+                "",
+                "    checked",
+                "",
+                f"- r1 · `v1` · [原结论]({self.rows[0]['url']}) · [证据]({PROOF}{'1' * 40})",
+            ]
+        )
+        self.target.append(
+            dict(comment(202, 0), body=r1_body, url=ROOT + "/discussions/6#discussioncomment-202")
+        )
+        self.rows.append(comment(102, 101, text="revised"))
+        self.assertFalse((self.config.parent / "rollup").exists())
+        res2 = self.submit(1)
+        self.assertEqual(res2["state"], "verified")
+        self.assertEqual(res2["action"], "update")
+        res1 = self.submit(0)
+        self.assertEqual(res1["state"], "stale")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.target), 1)
+        self.assertEqual(self.target[0]["id"], "C202")
+        self.assertIn("revised", self.target[0]["body"])
+        self.assertNotIn("checked", self.target[0]["body"])
+
+    def test_explicit_write_rejections_do_not_leave_pending_receipt(self):
+        folder = self.config.parent / "rollup" / "51" / "6"
+        receipt_path = folder / (rollup._digest(self.rows[0]["url"].casefold()) + ".json")
+        # Exercise real hub.request for HTTP 403/422 path when writing=True.
+        for code in (403, 422):
+            with patch.object(
+                hub,
+                "request",
+                side_effect=lambda path, token, data=None, *, writing=False, c=code: (
+                    self.github(path, token, data, writing=False)
+                    if not writing
+                    else self._http_error_request(path, token, data, code=c)
+                ),
+            ):
+                with self.assertRaisesRegex(ValidationError, f"GitHub HTTP {code}"):
+                    self.submit()
+            self.assertFalse(receipt_path.exists())
+            self.assertFalse(self.target)
+        with patch.object(
+            hub,
+            "request",
+            side_effect=lambda path, token, data=None, *, writing=False: (
+                self.github(path, token, data, writing=False)
+                if not writing
+                else {
+                    "data": {"addDiscussionComment": None},
+                    "errors": [{"type": "FORBIDDEN", "message": "denied"}],
+                }
+            ),
+        ):
+            with self.assertRaises(hub.PermissionDenied):
+                self.submit()
+            self.assertFalse(receipt_path.exists())
+            self.assertFalse(self.target)
+        # Retry succeeds without being blocked by PENDING.
+        self.assertEqual(self.submit()["state"], "verified")
+        self.assertTrue(receipt_path.exists())
+        prior_receipt = receipt_path.read_bytes()
+        # Update failure with 403 restores prior verified receipt and allows retry.
+        self.rows.append(comment(102, 101, text="revised"))
+        with patch.object(
+            hub,
+            "request",
+            side_effect=lambda path, token, data=None, *, writing=False: (
+                self.github(path, token, data, writing=False)
+                if not writing
+                else self._http_error_request(path, token, data, code=403)
+            ),
+        ):
+            with self.assertRaisesRegex(ValidationError, "GitHub HTTP 403"):
+                self.submit(1)
+        self.assertEqual(receipt_path.read_bytes(), prior_receipt)
+        res2 = self.submit(1)
+        self.assertEqual(res2["state"], "verified")
+        self.assertEqual(res2["action"], "update")
+
+    def _http_error_request(self, path, token, data, *, code):
+        import urllib.error
+
+        with patch("urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = urllib.error.HTTPError(
+                "https://api.github.com/" + path, code, "rejected", {}, None
+            )
+            return self.real_request(path, token, data, writing=True)
+
+    def test_pending_error_includes_receipt_path_and_record_cleans_tempfiles(self):
+        folder = self.config.parent / "rollup" / "51" / "6"
+        receipt_path = folder / (rollup._digest(self.rows[0]["url"].casefold()) + ".json")
+        self.before = True
+        with self.assertRaisesRegex(ValidationError, "未确认"):
+            self.submit()
+        self.before = False
+        with self.assertRaises(ValidationError) as caught:
+            self.submit()
+        self.assertIn("未重发", str(caught.exception))
+        self.assertIn(str(receipt_path), str(caught.exception))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "receipt.json"
+            with patch("agent_mail.rollup.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    rollup._record(target, "body", None)
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])

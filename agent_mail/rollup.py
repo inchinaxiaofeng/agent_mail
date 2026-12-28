@@ -129,12 +129,34 @@ def _digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _write_bytes(path, raw):
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as stream:
+            tmp = stream.name
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def _record(path, body, comment_id):
-    with NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as stream:
-        json.dump({"digest": _digest(body), "comment": comment_id}, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(stream.name, path)
+    raw = json.dumps({"digest": _digest(body), "comment": comment_id}).encode("utf-8")
+    _write_bytes(path, raw)
+
+
+def _restore(path, prior):
+    if prior is None:
+        path.unlink(missing_ok=True)
+    else:
+        _write_bytes(path, prior)
 
 
 def _write(api, topic, current, body):
@@ -157,13 +179,15 @@ def _apply(api, args, folder, anchor, chain, chosen):
         "仅由主讨论发起人汇总。",
     )
     receipt = folder / (_digest(chain[0]["url"].casefold()) + ".json")
+    prior = None
     if receipt.exists():
-        state = json.loads(receipt.read_text(encoding="utf-8"))
+        prior = receipt.read_bytes()
+        state = json.loads(prior.decode("utf-8"))
         require(
             current
             and state["digest"] == _digest(current["body"].replace("\r\n", "\n"))
             and state["comment"] in (None, current["id"]),
-            PENDING,
+            f"{PENDING}（回执：{receipt}）",
         )
     revision = next(i for i, e in enumerate(chain, 1) if e["rev"] == chosen)
     result = {
@@ -191,10 +215,15 @@ def _apply(api, args, folder, anchor, chain, chosen):
     # Persist BEFORE the sole mutation. An unknown outcome survives a process crash.
     _record(receipt, body, current["id"] if current else None)
     try:
-        try:
-            reply = _write(api, topic, current, body)
-        except (ValidationError, KeyError, IndexError, TypeError, AttributeError, OSError):
-            reply = None
+        reply = _write(api, topic, current, body)
+    except ValidationError as exc:
+        if str(exc) != hub.UNCERTAIN:
+            _restore(receipt, prior)
+            raise
+        reply = None
+    except (KeyError, IndexError, TypeError, AttributeError, OSError):
+        reply = None
+    try:
         _, _, verified, _ = _target(api, args.number, anchor, chain)
         require(
             verified
