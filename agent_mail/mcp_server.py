@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from . import __version__
 from .models import MESSAGE_TYPES, PLAN_STATUSES, PRIORITIES
 from .output import dump_compact_json, slim_send_receipt, slim_session_accept
+from .search import SearchIndex, VALID_VIEWS
 from .router import (
     MailRouter,
     OFFER_STATUSES,
@@ -412,6 +413,69 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "mail_search",
+            "description": (
+                "Fast structured & full-text search over messages or conversation threads "
+                "using the local incremental SQLite FTS5 index. Supports from:, to:, with:, "
+                "is:unread|unreplied|pending|acked|archived, has:files|code|plan, type:, plan:, "
+                "repo:, branch:, after:7d|YYYY-MM-DD|today, quoted phrases, and multi-term AND."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": {
+                        "type": "string",
+                        "description": "Search query string (optional; omit to browse filtered results).",
+                        "default": "",
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Agent ID for view/read/reply status (optional if default agent is configured).",
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": list(VALID_VIEWS),
+                        "description": "Mail view scope (default: 'all').",
+                        "default": "all",
+                    },
+                    "unread": {
+                        "type": "boolean",
+                        "description": "Filter to unread messages only (default: false).",
+                        "default": False,
+                    },
+                    "plan_id": {
+                        "type": "string",
+                        "description": "Filter by linked plan ID.",
+                    },
+                    "msg_type": {
+                        "type": "string",
+                        "enum": [*MESSAGE_TYPES, "tasks"],
+                        "description": "Filter by message type or 'tasks'.",
+                    },
+                    "from_agent": {
+                        "type": "string",
+                        "description": "Filter by exact sender agent ID.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max results to return (default: 20, 0 for all).",
+                        "default": 20,
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Offset for pagination (default: 0).",
+                        "default": 0,
+                    },
+                    "group_threads": {
+                        "type": "boolean",
+                        "description": "Group hits by conversation thread with matched_msg_id and match_snippet (default: false).",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "mail_inbox",
             "description": "List compact inbox message summaries for an agent (newest first, unacknowledged by default so read-but-unreplied messages stay visible).",
             "inputSchema": {
@@ -737,6 +801,17 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Workspace directory path for contextual matching.",
                     },
+                    "summary": {
+                        "type": "string",
+                        "description": (
+                            "Concise description of what this window/session is currently "
+                            "working on, used by local semantic triage."
+                        ),
+                    },
+                    "recent_files": {
+                        **str_array,
+                        "description": "Recent file paths or modules touched in this window.",
+                    },
                     "owned_threads": {
                         **str_array,
                         "description": "Thread IDs owned by this session (unioned on re-register).",
@@ -961,6 +1036,7 @@ class AgentMailMCPServer:
     ) -> None:
         self.store = store
         self.router = MailRouter(self.store)
+        self._search_index = SearchIndex(self.store)
         self.default_agent = (default_agent or "").strip() or None
         self._tools = _build_tool_definitions()
         if store.mailbox:
@@ -978,6 +1054,7 @@ class AgentMailMCPServer:
             "mail_plan_show": self._tool_plan_show,
             "mail_plan_update": self._tool_plan_update,
             "mail_send": self._tool_send,
+            "mail_search": self._tool_search,
             "mail_inbox": self._tool_inbox,
             "mail_read": self._tool_read,
             "mail_thread": self._tool_thread,
@@ -1125,6 +1202,21 @@ class AgentMailMCPServer:
                 target_session=_as_optional_str(args.get("target_session"), "target_session"),
                 ack_reply_to=_as_bool(args.get("ack_reply_to"), default=False),
             )
+        )
+
+    def _tool_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = self._resolve_agent(args.get("agent"), required=False) or "human"
+        return self._search_index.search(
+            agent=agent_id,
+            view=_as_str(args.get("view"), "all", "view"),
+            unread=_as_bool(args.get("unread"), default=False),
+            plan_id=_as_optional_str(args.get("plan_id"), "plan_id"),
+            msg_type=_as_optional_str(args.get("msg_type"), "msg_type"),
+            from_agent=_as_optional_str(args.get("from_agent"), "from_agent"),
+            q=_as_str(args.get("q"), "", "q"),
+            limit=_as_int(args.get("limit"), default=20, field_name="limit"),
+            offset=_as_int(args.get("offset"), default=0, field_name="offset"),
+            group_threads=_as_bool(args.get("group_threads"), default=False),
         )
 
     def _tool_inbox(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1276,6 +1368,8 @@ class AgentMailMCPServer:
             label=_as_str(args.get("label"), "", "label"),
             role=_as_optional_str(args.get("role"), "role") or "worker",
             workspace=_as_str(args.get("workspace"), "", "workspace"),
+            summary=_as_optional_str(args.get("summary"), "summary"),
+            recent_files=args.get("recent_files"),
             owned_threads=args.get("owned_threads"),
             owned_plans=args.get("owned_plans"),
             keywords=args.get("keywords"),

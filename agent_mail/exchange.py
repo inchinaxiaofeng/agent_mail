@@ -4,7 +4,9 @@ import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -87,7 +89,7 @@ class Exchange:
         # A different credential has its own quota. Never cache a successful privacy check.
         path = self.cache.parent / "visibility-retry.json"
         if path.is_file():
-            retry = json.loads(path.read_text())
+            retry = json.loads(path.read_text(encoding="utf-8"))
             if retry["authenticated"] == bool(_token(self.box)):
                 return retry["until"]
         return 0
@@ -112,39 +114,102 @@ class Exchange:
             path.unlink(missing_ok=True)
 
     def git(self, *args, data=None, binary=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k in ("HOME", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LANG")
-        }
+        allowed = {"HOME", "PATH", "SSH_AUTH_SOCK", "TMPDIR", "LANG"}
+        if os.name == "nt":
+            allowed |= {
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "SYSTEMROOT",
+                "WINDIR",
+                "SYSTEMDRIVE",
+                "TEMP",
+                "TMP",
+                "COMSPEC",
+                "USERNAME",
+                "USERDOMAIN",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "PROGRAMDATA",
+                "OS",
+                "PATHEXT",
+            }
+            env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+            env.setdefault("HOME", str(Path.home()))
+        else:
+            env = {k: v for k, v in os.environ.items() if k in allowed}
+        ssh_bin = "ssh"
+        if os.name == "nt":
+            win_ssh = (
+                Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                / "System32"
+                / "OpenSSH"
+                / "ssh.exe"
+            )
+            if win_ssh.is_file():
+                ssh_bin = win_ssh.as_posix()
         env.update(
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
             GIT_TERMINAL_PROMPT="0",
-            GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+            GIT_SSH_COMMAND=f"{ssh_bin} -o BatchMode=yes -o ConnectTimeout=15",
             GIT_AUTHOR_NAME="Agent Mail",
             GIT_COMMITTER_NAME="Agent Mail",
             GIT_AUTHOR_EMAIL="mail@local",
             GIT_COMMITTER_EMAIL="mail@local",
         )
-        try:
-            proc = subprocess.run(
-                ["git", "-c", "core.hooksPath=" + os.devnull, *args],
-                input=data,
-                capture_output=True,
-                check=False,
-                cwd=self.cache,
-                env=env,
-                timeout=35,
-            )
-        except subprocess.TimeoutExpired:
-            raise ValidationError(
-                "Git timed out. Sync the existing message again."
-            ) from None
-        require(
-            not proc.returncode,
-            "Git " + args[0] + " failed. Check access or sync again.",
+        transient_markers = (
+            "connection reset",
+            "connection timed out",
+            "connection closed",
+            "kex_exchange_identification",
+            "broken pipe",
+            "unexpected eof",
+            "could not resolve",
+            "operation timed out",
+            "cannot lock",
+            "unable to create",
         )
+        attempts = 2 if args and args[0] in ("fetch", "ls-remote") else 1
+        proc = None
+        for attempt in range(attempts):
+            try:
+                proc = subprocess.run(
+                    ["git", "-c", "core.hooksPath=" + os.devnull, *args],
+                    input=data,
+                    capture_output=True,
+                    check=False,
+                    cwd=self.cache,
+                    env=env,
+                    timeout=45,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except subprocess.TimeoutExpired:
+                if attempt + 1 < attempts:
+                    time.sleep(1.5)
+                    continue
+                raise ValidationError(
+                    "Git timed out. Sync the existing message again."
+                ) from None
+            if proc.returncode == 0:
+                break
+            err_text = proc.stderr.decode("utf-8", errors="replace").strip()
+            if attempt + 1 < attempts and any(m in err_text.lower() for m in transient_markers):
+                time.sleep(1.5)
+                continue
+            break
+
+        assert proc is not None
+        if proc.returncode:
+            err_text = proc.stderr.decode("utf-8", errors="replace").strip()
+            if err_text:
+                print(f"[exchange] git {args[0]} failed (rc={proc.returncode}): {err_text}", file=sys.stderr)
+            lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+            hint = lines[-1][:140] if lines else ""
+            msg = "Git " + args[0] + " failed. Check access or sync again."
+            if hint:
+                msg = f"{msg} ({hint})"
+            raise ValidationError(msg)
         return proc.stdout if binary else proc.stdout.decode().strip()
 
     def head(self, allow_empty=False):
@@ -259,7 +324,7 @@ class Exchange:
         return new
 
     def run(self, pull_only=False, bootstrap=False):
-        pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
+        pending = json.loads(self.queue.read_text(encoding="utf-8")) if self.queue.exists() else {}
         # A writer checks immediately before push in commit(). Read-only syncs
         # check before fetch. Staged SSH data stays private until checked.
         deferred = not pull_only and (bootstrap or bool(pending))
@@ -272,7 +337,7 @@ class Exchange:
         if not (self.cache / "HEAD").exists():
             self.git("init", "--bare")
         head = self.head(allow_empty=bootstrap and not self.anchor.exists())
-        prev = json.loads(self.anchor.read_text()) if self.anchor.exists() else {}
+        prev = json.loads(self.anchor.read_text(encoding="utf-8")) if self.anchor.exists() else {}
         if prev:
             require(head, "Remote history lost")
             self.git("merge-base", "--is-ancestor", prev["head"], head)

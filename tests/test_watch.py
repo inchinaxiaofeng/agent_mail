@@ -218,8 +218,7 @@ class TestWatchAdapters(unittest.TestCase):
                 "exec",
                 "-C",
                 self.workspace,
-                "-s",
-                "workspace-write",
+                "--skip-git-repo-check",
                 "--approve-for-me",
                 "--json",
                 "-m",
@@ -248,6 +247,7 @@ class TestWatchAdapters(unittest.TestCase):
                 "exec",
                 "resume",
                 "thread-codex-99",
+                "--skip-git-repo-check",
                 "--json",
                 "-m",
                 "o4-mini",
@@ -762,7 +762,10 @@ class TestWatchEndToEnd(unittest.TestCase):
         idx_cc = claude_calls[1]["argv"].index("--resume")
         self.assertEqual(claude_calls[1]["argv"][idx_cc + 1], "claude-sess-001")
 
-        self.assertEqual(codex_calls[1]["argv"][:4], ["exec", "resume", "codex-thread-002", "--json"])
+        self.assertEqual(
+            codex_calls[1]["argv"][:5],
+            ["exec", "resume", "codex-thread-002", "--skip-git-repo-check", "--json"],
+        )
 
         self.assertIn("--resume", agy_calls[1]["argv"])
         idx_agy = agy_calls[1]["argv"].index("--resume")

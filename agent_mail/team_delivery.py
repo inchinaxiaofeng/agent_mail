@@ -39,6 +39,8 @@ ADAPTERS = (
     "http",
 )
 LIVE_ADAPTERS = {"codex-live": "codex@", "agy-live": "agy@"}
+LIVE_MODEL_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}")
+LIVE_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
@@ -46,10 +48,22 @@ SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 def _database():
     path = mb.config().parent / "receivers.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    if hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    else:
+        try:
+            lst = os.lstat(path)
+        except FileNotFoundError:
+            lst = None
+        mb.require(
+            lst is None or (not path.is_symlink() and not getattr(lst, "st_reparse_tag", 0)),
+            "Unsafe receiver database",
+        )
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         st = os.fstat(fd)
-        mb.require(st.st_uid == os.getuid() and st.st_mode & 0o077 == 0, "Unsafe receiver database")
+        if hasattr(os, "getuid"):
+            mb.require(st.st_uid == os.getuid() and st.st_mode & 0o077 == 0, "Unsafe receiver database")
     finally:
         os.close(fd)
     db = sqlite3.connect(path, timeout=10)
@@ -143,9 +157,56 @@ def _live_window(snapshot, identity):
     return dict(since=since, initial_ids=initial)
 
 
+def _available_live_models(adapter, current_model):
+    default_efforts = ["low", "medium", "high", "xhigh"]
+    models = []
+    seen = set()
+    if adapter == "codex-live":
+        cache = Path.home() / ".codex" / "models_cache.json"
+        if cache.is_file():
+            try:
+                raw = json.loads(cache.read_text(encoding="utf-8", errors="replace"))
+                for entry in raw.get("models") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    slug = entry.get("slug")
+                    if not isinstance(slug, str) or not LIVE_MODEL_RE.fullmatch(slug):
+                        continue
+                    if slug == "codex-auto-review" and slug != current_model:
+                        continue
+                    levels = [
+                        lv.get("effort")
+                        for lv in (entry.get("supported_reasoning_levels") or [])
+                        if isinstance(lv, dict) and lv.get("effort") in LIVE_EFFORTS
+                    ]
+                    if slug not in seen:
+                        seen.add(slug)
+                        models.append({"id": slug, "efforts": levels or list(default_efforts)})
+            except (OSError, ValueError, TypeError):
+                pass
+        cfg_toml = Path.home() / ".codex" / "config.toml"
+        if cfg_toml.is_file():
+            try:
+                m = re.search(
+                    r'(?m)^\s*model\s*=\s*["\']([^"\']+)["\']',
+                    cfg_toml.read_text(encoding="utf-8", errors="replace"),
+                )
+                if m and LIVE_MODEL_RE.fullmatch(m.group(1)) and m.group(1) not in seen:
+                    seen.add(m.group(1))
+                    models.insert(0, {"id": m.group(1), "efforts": list(default_efforts)})
+            except OSError:
+                pass
+    if current_model and current_model not in seen:
+        models.insert(0, {"id": current_model, "efforts": list(default_efforts)})
+    return models
+
+
 def _live_receiver(row, cfg, active):
     identity = row["identity"]
     available = sorted(active - {identity})
+    effort = cfg.get("live_reasoning_effort") or "low"
+    if effort not in LIVE_EFFORTS:
+        effort = "low"
     # Include the verified directory in the edit token, especially for wildcard grants.
     version = hashlib.sha256(json.dumps(
         [row["store"], identity, row["session"], row["expires"], cfg, available],
@@ -153,7 +214,10 @@ def _live_receiver(row, cfg, active):
     ).encode()).hexdigest()
     return dict(
         identity=identity, session=row["session"], adapter=cfg["adapter"],
-        model=cfg["live_model"], enabled=cfg.get("live_enabled", True) is True,
+        model=cfg["live_model"], reasoning_effort=effort,
+        available_models=_available_live_models(cfg["adapter"], cfg["live_model"]),
+        available_efforts=list(LIVE_EFFORTS),
+        enabled=cfg.get("live_enabled", True) is True,
         expired=bool(row["expires"] and row["expires"] <= time.time()),
         peers=cfg.get("live_peer", ["*"]), available=available, version=version,
     )
@@ -205,10 +269,40 @@ def update_live_receiver(store, body):
         if enabled or peers != current["peers"]:
             mb.require(peers == ["*"] or set(peers) <= set(current["available"]),
                        "仅允许本仓通讯录中有效的单人地址")
-        if enabled == current["enabled"] and peers == current["peers"]:
+        model = body.get("model")
+        if model is None:
+            model = current["model"]
+        else:
+            mb.require(
+                isinstance(model, str) and LIVE_MODEL_RE.fullmatch(model.strip()),
+                "请输入有效的模型名称（字母、数字、点、横线或下划线）",
+            )
+            model = model.strip()
+        effort = body.get("reasoning_effort")
+        if effort is None:
+            effort = current["reasoning_effort"]
+        else:
+            mb.require(
+                isinstance(effort, str) and effort in LIVE_EFFORTS,
+                "请选择有效的推理强度档位",
+            )
+        if (
+            enabled == current["enabled"]
+            and peers == current["peers"]
+            and model == current["model"]
+            and effort == current["reasoning_effort"]
+        ):
             return current
-        # A changed grant can never authorize an old question or a previous model result.
-        cfg.update(live_enabled=enabled, live_peer=peers, **_live_window(snapshot, identity))
+        updates = dict(
+            live_enabled=enabled,
+            live_peer=peers,
+            live_model=model,
+            live_reasoning_effort=effort,
+        )
+        if enabled != current["enabled"] or peers != current["peers"]:
+            # A changed grant can never authorize an old question or a previous model result.
+            updates.update(_live_window(snapshot, identity))
+        cfg.update(updates)
         db.execute(
             "UPDATE receivers SET config=? WHERE store=? AND identity=? AND session=?",
             (json.dumps(cfg), *scope, session),
@@ -462,6 +556,7 @@ def _dispatch(box, cfg, event):
             stderr=subprocess.DEVNULL,
             check=True,
             timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return "queued"
     if adapter in ("webhook", "http", "mcp"):
@@ -511,7 +606,7 @@ class VerifiedInbox(ExternalStore):
             return
         stamp = anchor.stat()
         self.generation = (stamp.st_ino, stamp.st_mtime_ns)
-        verified = json.loads(anchor.read_text())
+        verified = json.loads(anchor.read_text(encoding="utf-8"))
         # Older anchors have no store stamp. Never accept a different store's snapshot.
         mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
                    "Verified mailbox binding mismatch")

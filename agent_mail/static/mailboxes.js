@@ -49,7 +49,7 @@ function createMailboxes(api, onSelect, onMount) {
     },
     async refresh() {
       const ticket = ++epoch;
-      const data = await api("/api/mailboxes");
+      const data = await api("/api/mailboxes?auto_read_replied=true");
       if (ticket !== epoch) return;
       const previous = boxes.find(b => b.store_id === mb.id);
       const previousMe = previous && mb.context(mb.id).me;
@@ -92,7 +92,7 @@ function createMailboxes(api, onSelect, onMount) {
       return result;
     },
     request(id, action, args = {}) {
-      if (id === "internal" || (id === "all" && action !== "list"))
+      if (id === "internal" || (id === "all" && !["list", "chat-contacts"].includes(action)))
         throw Error("请选择目标邮箱");
       const ctx = id === "all" || ["mount", "discover"].includes(action) ? null : mb.context(id);
       if (ctx?.observe && ["send", "register-agent", "group"].includes(action)) throw Error("本机只读");

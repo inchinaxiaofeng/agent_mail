@@ -339,6 +339,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also mark the replied-to message as read and acknowledged after sending",
     )
 
+    # search
+    p_search = sub.add_parser(
+        "search",
+        parents=[common],
+        help="Search messages/threads using incremental FTS5 index and structured operators",
+    )
+    p_search.add_argument(
+        "query",
+        nargs="?",
+        default="",
+        help="Search query (supports with:, from:, to:, is:, has:, type:, plan:, repo:, branch:, after:, before:, quoted phrases, multi-term AND)",
+    )
+    p_search.add_argument("--as", "--agent", dest="agent_id", default=None, help="Agent ID (default: AGENT_MAIL_AGENT or human)")
+    p_search.add_argument("--view", default="all", choices=("all", "inbox", "attention", "sent", "archived"), help="Mail view scope (default: all)")
+    p_search.add_argument("--unread", action="store_true", help="Filter to unread messages only")
+    p_search.add_argument("--plan", dest="plan_id", default=None, help="Filter by plan ID")
+    p_search.add_argument("--type", dest="msg_type", default=None, choices=(*MESSAGE_TYPES, "tasks"), help="Filter by message type or 'tasks'")
+    p_search.add_argument("--from", dest="from_agent", default=None, help="Filter by sender")
+    p_search.add_argument("--limit", type=int, default=30, help="Max results to return (default: 30, 0 = all)")
+    p_search.add_argument("--offset", type=int, default=0, help="Result offset for pagination (default: 0)")
+    p_search.add_argument("--group-threads", "--threads", dest="group_threads", action="store_true", help="Group matching messages by conversation thread")
+
     # inbox
     p_inbox = sub.add_parser("inbox", parents=[common], help="List inbox messages for an agent")
     p_inbox.add_argument("--as", "--agent", dest="agent_id", required=True, help="Agent ID")
@@ -621,6 +643,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sess_reg.add_argument("--replies-only", action="store_true", help="Only wake for answers to this Desktop session's questions")
     p_sess_reg.add_argument("--workspace", default="", help="Workspace directory path")
     p_sess_reg.add_argument(
+        "--summary",
+        default=None,
+        help="Concise summary of what this window/session is currently working on",
+    )
+    p_sess_reg.add_argument(
+        "--recent-file",
+        "--recent-files",
+        dest="recent_files",
+        action="append",
+        default=[],
+        help="Recent files or modules touched in this window (repeatable or comma-separated)",
+    )
+    p_sess_reg.add_argument(
         "--thread",
         "--threads",
         dest="owned_threads",
@@ -676,6 +711,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include stale/expired sessions",
     )
 
+    p_sess_disc = session_sub.add_parser(
+        "discover",
+        parents=[common],
+        help="Auto-discover local Antigravity, Claude Code, and Codex windows",
+    )
+    p_sess_disc.add_argument("--as", "--agent", dest="agent", default=None, help="Filter by agent ID")
+    p_sess_disc.add_argument(
+        "--max-age-hours",
+        dest="max_age_hours",
+        type=float,
+        default=24.0,
+        help="Only include windows active within this many hours (default: 24)",
+    )
+    p_sess_disc.add_argument(
+        "--ttl",
+        dest="ttl_seconds",
+        type=float,
+        default=300.0,
+        help="TTL in seconds when --apply is set (default: 300)",
+    )
+    p_sess_disc.add_argument(
+        "--apply",
+        action="store_true",
+        help="Sync discovered windows into the local session router",
+    )
+
     p_sess_hb = session_sub.add_parser(
         "heartbeat", parents=[common], help="Refresh a session heartbeat"
     )
@@ -687,6 +748,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_sess_hb.add_argument(
         "--ttl", dest="ttl_seconds", type=float, default=None, help="Optional updated TTL seconds"
+    )
+    p_sess_hb.add_argument(
+        "--summary",
+        default=None,
+        help="Optional updated summary of this window's current context",
+    )
+    p_sess_hb.add_argument(
+        "--recent-file",
+        "--recent-files",
+        dest="recent_files",
+        action="append",
+        default=None,
+        help="Optional recent files to add to this window's context",
     )
 
     p_sess_unreg = session_sub.add_parser(
@@ -852,6 +926,48 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Evaluate routing without persisting offer/route"
     )
 
+    p_router_triage = router_sub.add_parser(
+        "triage",
+        parents=[common],
+        help="Semantically match a message to a live local worker session by window summary",
+    )
+    p_router_triage.add_argument("msg_id", help="Message ID or unique prefix")
+    p_router_triage.add_argument("--as", "--agent", dest="agent", required=True, help="Target agent ID")
+    p_router_triage.add_argument(
+        "--provider",
+        default=None,
+        choices=("auto", "codex", "claude", "command"),
+        help="Triage model backend (default: watch config or auto)",
+    )
+    p_router_triage.add_argument(
+        "--model", default=None, help="Optional model name override for semantic triage"
+    )
+    p_router_triage.add_argument(
+        "--min-confidence",
+        dest="min_confidence",
+        default=None,
+        choices=("low", "medium", "high"),
+        help="Minimum confidence required to match (default: watch config or medium)",
+    )
+    p_router_triage.add_argument(
+        "--timeout", dest="timeout_seconds", type=int, default=60, help="Model timeout seconds"
+    )
+    p_router_triage.add_argument(
+        "--no-cache", action="store_true", help="Bypass triage cache and re-evaluate live"
+    )
+    p_router_triage.add_argument(
+        "--apply",
+        action="store_true",
+        help="Persist a pending offer to the matched session when confidence meets threshold",
+    )
+    p_router_triage.add_argument(
+        "--offer-ttl",
+        dest="offer_ttl_seconds",
+        type=float,
+        default=60.0,
+        help="Offer TTL in seconds when --apply is set (default: 60)",
+    )
+
     return parser
 
 
@@ -967,10 +1083,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if alias is not None:
         mb.require(not home, "--mailbox cannot be combined with --home")
     if alias == "all":
-        mb.require(cmd == "inbox", "Aggregate is read-only")
+        mb.require(cmd in ("inbox", "search"), "Aggregate is read-only")
     elif alias is not None and alias != "internal":
         box = mb.get(alias)
-        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack","check"),
+        mb.require(cmd in ("inbox","search","read","thread","send","reply","sync","mark-read","ack","check"),
                    "Operation unavailable in external mailbox")
         if cmd == "sync":
             mb.require(args.remote=="origin" and args.branch in (None,"main") and not args.commit_message,
@@ -1251,6 +1367,85 @@ def _dispatch(args: argparse.Namespace) -> int:
             if msg.get("ack_error"):
                 print(f"{msg['ack_error']}: {msg['next']}", file=sys.stderr)
         return 3 if msg.get("ack_error") else 0
+
+    if cmd == "search":
+        from .search import SearchIndex
+
+        agent_id = (
+            args.agent_id
+            or os.environ.get("AGENT_MAIL_AGENT", "").strip()
+            or "human"
+        )
+        search_opts = dict(
+            view=args.view,
+            unread=args.unread,
+            plan_id=args.plan_id,
+            msg_type=args.msg_type,
+            from_agent=args.from_agent,
+            q=args.query,
+            group_threads=args.group_threads,
+        )
+        if alias == "all":
+            rows = []
+            if "@" not in agent_id:
+                res_int = SearchIndex(store).search(agent=agent_id, limit=0, offset=0, **search_opts)
+                rows.extend(dict(m, mailbox="internal") for m in res_int["messages"])
+            for other in mb.entries().values():
+                if not other["enabled"]:
+                    continue
+                identity = other["me"] if mb.team(other) and agent_id == "human" else agent_id
+                if identity in mb.senders(other):
+                    res_other = SearchIndex(mb.open_box(other)).search(
+                        agent=identity, limit=0, offset=0, **search_opts
+                    )
+                    rows.extend(mb.tag(other, m) for m in res_other["messages"])
+            rows.sort(key=lambda x: (x.get("created_at", ""), x.get("id", "")), reverse=True)
+            total = len(rows)
+            sliced = rows[args.offset : args.offset + args.limit] if args.limit > 0 else rows[args.offset:]
+            result = {
+                "messages": sliced,
+                "total": total,
+                "offset": args.offset,
+                "limit": args.limit,
+                "has_more": bool(args.limit > 0 and (args.offset + len(sliced)) < total),
+                "group_threads": bool(args.group_threads),
+                "agent": agent_id,
+                "view": args.view,
+            }
+        else:
+            result = SearchIndex(store).search(
+                agent=agent_id,
+                limit=args.limit,
+                offset=args.offset,
+                **search_opts,
+            )
+            if store.mailbox:
+                result["messages"] = [mb.tag(store.mailbox, m) for m in result["messages"]]
+        if as_json:
+            _emit_json(result)
+        else:
+            items = result["messages"]
+            if not items:
+                print(f"No matches for {args.query!r} (view={args.view}, agent={agent_id}).")
+            else:
+                unit = "threads" if args.group_threads else "messages"
+                print(
+                    f"Matched {len(items)} of {result['total']} {unit} "
+                    f"(offset={result['offset']}, has_more={result['has_more']}):"
+                )
+                for item in items:
+                    mb_prefix = f"[{item['mailbox']}] " if "mailbox" in item else ""
+                    unread_mark = "*" if not item.get("is_read", True) else " "
+                    pend_tag = " [pending]" if item.get("pending") else ""
+                    reply_tag = " [NEEDS_REPLY]" if item.get("needs_reply") else ""
+                    print(
+                        f"{unread_mark} {mb_prefix}{_short_id(item['id'])} [{item['type']}] "
+                        f"{item['from']} -> {','.join(item.get('to', []))}{pend_tag}{reply_tag} | {item['subject']}"
+                    )
+                    snippet = item.get("match_snippet") or item.get("body_preview") or ""
+                    if snippet:
+                        print(f"     {snippet}")
+        return 0
 
     if cmd == "inbox":
         options = dict(
@@ -1601,6 +1796,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 label=args.label,
                 role=args.role,
                 workspace=args.workspace,
+                summary=args.summary,
+                recent_files=args.recent_files if args.recent_files else None,
                 owned_threads=args.owned_threads if args.owned_threads else None,
                 owned_plans=args.owned_plans if args.owned_plans else None,
                 keywords=args.keywords if args.keywords else None,
@@ -1641,6 +1838,49 @@ def _dispatch(args: argparse.Namespace) -> int:
                             f"{ws_tag} threads={len(s.get('owned_threads') or [])} "
                             f"plans={len(s.get('owned_plans') or [])}"
                         )
+                        if s.get("summary"):
+                            print(f"  summary: {s['summary']}")
+                        if s.get("recent_files"):
+                            print(f"  files:   {', '.join(s['recent_files'])}")
+            return 0
+
+        if subcmd == "discover":
+            from .discovery import discover_local_sessions, sync_discovered_sessions
+
+            agents_filter = [args.agent] if args.agent else None
+            if args.apply:
+                res = sync_discovered_sessions(
+                    router,
+                    max_age_hours=args.max_age_hours,
+                    ttl_seconds=args.ttl_seconds,
+                    agents=agents_filter,
+                )
+                if as_json:
+                    _emit_json(res)
+                else:
+                    regs = res.get("registered") or []
+                    rems = res.get("removed") or []
+                    print(f"Synced {len(regs)} discovered window(s) (removed {len(rems)} stale auto session(s)):")
+                    for s in regs:
+                        print(f"  - {s['session_id']} [{s['agent']}/{s['state']}] resume={s['resume_id'][:12]} ws={s['workspace'] or '-'}")
+                        if s.get("summary"):
+                            print(f"    summary: {s['summary']}")
+            else:
+                items = discover_local_sessions(
+                    max_age_hours=args.max_age_hours,
+                    agents=agents_filter,
+                )
+                if as_json:
+                    _emit_json(items)
+                else:
+                    if not items:
+                        print("No local windows discovered.")
+                    else:
+                        print(f"Discovered {len(items)} local window(s):")
+                        for s in items:
+                            print(f"  - {s['session_id']} [{s['agent']}/{s['state']}] resume={s['resume_id'][:12]} ws={s['workspace'] or '-'}")
+                            if s.get("summary"):
+                                print(f"    summary: {s['summary']}")
             return 0
 
         if subcmd == "heartbeat":
@@ -1648,6 +1888,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 session_id=args.session_id,
                 state=args.state,
                 ttl_seconds=args.ttl_seconds,
+                summary=args.summary,
+                recent_files=args.recent_files,
             )
             if as_json:
                 _emit_json(rec)
@@ -1801,9 +2043,10 @@ def _dispatch(args: argparse.Namespace) -> int:
                 if st["live_sessions"]:
                     print("  live sessions:")
                     for s in st["live_sessions"]:
+                        summary_tag = f" | {s['summary'][:80]}" if s.get("summary") else ""
                         print(
                             f"    - {s['session_id']} agent={s['agent']} role={s['role']} "
-                            f"state={s['state']} wake={s['wake_mode']}"
+                            f"state={s['state']} wake={s['wake_mode']}{summary_tag}"
                         )
                 if st["pending_offers"]:
                     print("  pending offers:")
@@ -1836,6 +2079,65 @@ def _dispatch(args: argparse.Namespace) -> int:
                     )
                 else:
                     print(f"Route {msg['id']} for {args.agent}: action={action} level={level}")
+            return 0
+
+        if subcmd == "triage":
+            from .triage import triage_message
+            from .watch import load_watch_config
+
+            watch_cfg = load_watch_config(home=store.home)
+            triage_cfg = watch_cfg.get("semantic_triage") or {}
+            provider = args.provider or str(triage_cfg.get("provider") or "auto")
+            model = args.model if args.model is not None else str(triage_cfg.get("model") or "")
+            min_conf = args.min_confidence or str(triage_cfg.get("min_confidence") or "medium")
+            msg = store.read_message(args.msg_id, agent_id=args.agent)
+            res = triage_message(
+                router,
+                msg,
+                args.agent,
+                provider=provider,
+                model=model,
+                binary=str(triage_cfg.get("binary") or ""),
+                command_template=triage_cfg.get("command_template") or None,
+                min_confidence=min_conf,
+                timeout_seconds=args.timeout_seconds,
+                use_cache=not args.no_cache,
+                dry_run=not args.apply,
+            )
+            offer_decision: Optional[Dict[str, Any]] = None
+            if args.apply and res.get("matched") and res.get("session_id"):
+                offer_decision = router.offer_to_session(
+                    msg=msg,
+                    agent=args.agent,
+                    target_session=str(res["session_id"]),
+                    route_level="L4_semantic_triage",
+                    route_reason=(
+                        f"semantic triage ({res.get('confidence', 'medium')}): "
+                        f"{res.get('reason', '')}"
+                    ).strip(),
+                    offer_ttl_seconds=args.offer_ttl_seconds,
+                    dry_run=False,
+                )
+            payload = {"triage": res, "offer": offer_decision} if args.apply else res
+            if as_json:
+                _emit_json(payload)
+            else:
+                if res.get("matched"):
+                    cache_tag = " [cached]" if res.get("cached") else ""
+                    print(
+                        f"Triage {msg['id']} ({args.agent}) -> {res['session_id']} "
+                        f"[confidence={res['confidence']}]{cache_tag}: {res.get('reason', '')}"
+                    )
+                    if offer_decision and offer_decision.get("action") == "offered":
+                        offer = offer_decision["offer"]
+                        print(
+                            f"  created offer {offer['offer_id']} -> session={offer['target_session']}"
+                        )
+                else:
+                    print(
+                        f"Triage {msg['id']} ({args.agent}) -> NO MATCH "
+                        f"[confidence={res.get('confidence', 'low')}]: {res.get('reason', '')}"
+                    )
             return 0
 
     return 1

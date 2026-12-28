@@ -29,6 +29,7 @@ class Credentials(unittest.TestCase):
         env = patch.dict(
             os.environ,
             HOME=os.path.realpath(tmp.name),
+            USERPROFILE=os.path.realpath(tmp.name),
             GITHUB_TOKEN="fixture_pat",
             AMAIL_TOKEN_PPT="",
             AMAIL_TOKEN_OTHER="",
@@ -117,3 +118,27 @@ class Credentials(unittest.TestCase):
             ):
                 exchange.private(dict(self.box, github_auth="keychain"))
             lookup.assert_not_called()
+
+    def test_windows_credential_manager_mode(self):
+        stored = {}
+
+        def fake_write(repo, val):
+            stored[repo] = val
+
+        def fake_read(repo):
+            if repo not in stored:
+                raise ValidationError("missing")
+            return stored[repo]
+
+        with (
+            patch.object(auth.sys, "platform", "win32"),
+            patch.object(auth, "_wincred_write", side_effect=fake_write),
+            patch.object(auth, "_wincred_read", side_effect=fake_read),
+            patch("urllib.request.urlopen", return_value=metadata()),
+        ):
+            res = auth.configure("ppt", keychain=True)
+            self.assertEqual(res["source"], "windows-credential-manager")
+            with patch.dict(os.environ, GITHUB_TOKEN=""):
+                self.assertEqual(exchange._token(mb.get("ppt")), "fixture_pat")
+            self.assertNotIn("fixture_pat", mb.config().read_text())
+            self.assertIsNone(exchange._token(self.other))

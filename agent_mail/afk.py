@@ -1,9 +1,13 @@
 """Local availability preference. Never interpret received mail as a command."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -31,19 +35,24 @@ def switch(home: Path, command: str) -> dict:
         raise ValueError("Expected /afk:on or /afk:off")
     folder = home / "tmp"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / "afk.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (folder / "afk.lock").open("a+b") as lock:
+        if os.name == "nt":
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         current = status(home)
         if current["enabled"] == COMMANDS[command]:
             return current
         updated = {"enabled": COMMANDS[command], "changed_at": utc_now_iso()}
-        with NamedTemporaryFile(dir=folder, mode="w", delete=False) as temp:
-            name = Path(temp.name)
-            try:
+        temp = NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False)
+        name = Path(temp.name)
+        try:
+            with temp:
                 json.dump(updated, temp)
                 temp.flush()
                 os.fsync(temp.fileno())
-                os.replace(name, folder / "afk.json")
-            finally:
-                name.unlink(missing_ok=True)
+            os.replace(name, folder / "afk.json")
+        finally:
+            name.unlink(missing_ok=True)
         return updated

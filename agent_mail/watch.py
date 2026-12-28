@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 import urllib.error
 import urllib.request
 
@@ -57,9 +57,22 @@ DEFAULT_STALE_GRACE_SECONDS = 60
 DEFAULT_MAX_CONCURRENT_AGENTS = 3
 DEFAULT_ROUTING_MODE = "router"
 DEFAULT_UNMATCHED_POLICY = "wait"
-DESKTOP_AGENTAPI = Path.home() / ".gemini/antigravity/bin/agentapi"
+DESKTOP_AGENTAPI = (
+    Path.home()
+    / ".gemini/antigravity/bin"
+    / ("agentapi.bat" if os.name == "nt" else "agentapi")
+)
 DEFAULT_OFFER_TTL_SECONDS = 60.0
 ROUTING_MODES: Tuple[str, ...] = ("router", "direct")
+DEFAULT_SEMANTIC_TRIAGE: Dict[str, Any] = {
+    "enabled": False,
+    "provider": "auto",
+    "model": "",
+    "binary": "",
+    "min_confidence": "medium",
+    "timeout_seconds": 60,
+    "command_template": [],
+}
 
 SUPPORTED_ADAPTERS: Tuple[str, ...] = ("claude", "codex", "agy", "agy-desktop", "command")
 AGY_DESKTOP_CREATE_PATH = "/product.v1.ConversationService/CreateConversation"
@@ -153,6 +166,18 @@ def _scrub_secret(text: str, secret: str) -> str:
     if not text or not secret:
         return text
     return text.replace(secret, "<redacted>")
+
+
+def _resolve_agentapi_cmd() -> Optional[List[str]]:
+    """Resolve Antigravity agentapi command (handles Windows non-ASCII .bat paths cleanly)."""
+    exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
+    if exe:
+        p = Path(exe)
+        if p.is_file():
+            return [str(p), "agentapi"]
+    if _is_executable(DESKTOP_AGENTAPI):
+        return [str(DESKTOP_AGENTAPI)]
+    return None
 
 
 def _build_agy_desktop_url(ls_address: str) -> str:
@@ -324,6 +349,9 @@ def default_watch_config(
         "routing_mode": str(routing_mode or DEFAULT_ROUTING_MODE),
         "unmatched_policy": str(unmatched_policy or DEFAULT_UNMATCHED_POLICY),
         "offer_ttl_seconds": float(offer_ttl_seconds),
+        "auto_discover_sessions": False,
+        "auto_discover_max_age_hours": 24.0,
+        "semantic_triage": copy.deepcopy(DEFAULT_SEMANTIC_TRIAGE),
         "default_workspace": clean_workspace,
         "plan_workspaces": {},
         "plan_sessions": {},
@@ -351,6 +379,8 @@ def _merge_config_with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
         "routing_mode",
         "unmatched_policy",
         "offer_ttl_seconds",
+        "auto_discover_sessions",
+        "auto_discover_max_age_hours",
         "default_workspace",
     ):
         if key in raw and raw[key] is not None:
@@ -450,6 +480,29 @@ def _merge_config_with_defaults(raw: Dict[str, Any]) -> Dict[str, Any]:
                 raise ValidationError("Agent enabled must be a boolean")
             agents_out[str(agent_id)] = entry
         merged["agents"] = agents_out
+
+    if "semantic_triage" in raw and raw["semantic_triage"] is not None:
+        raw_triage = raw["semantic_triage"]
+        if not isinstance(raw_triage, dict):
+            raise ValidationError("Watch config 'semantic_triage' must be a JSON object")
+        triage_cfg = copy.deepcopy(DEFAULT_SEMANTIC_TRIAGE)
+        triage_cfg.update(raw_triage)
+        if not isinstance(triage_cfg.get("enabled"), bool):
+            raise ValidationError("semantic_triage.enabled must be a boolean")
+        triage_cfg["provider"] = str(triage_cfg.get("provider") or "auto").strip().lower()
+        triage_cfg["model"] = str(triage_cfg.get("model") or "").strip()
+        triage_cfg["binary"] = str(triage_cfg.get("binary") or "").strip()
+        triage_cfg["min_confidence"] = str(
+            triage_cfg.get("min_confidence") or "medium"
+        ).strip().lower()
+        if triage_cfg["min_confidence"] not in ("low", "medium", "high"):
+            raise ValidationError(
+                f"Invalid semantic_triage.min_confidence: {triage_cfg['min_confidence']!r}"
+            )
+        triage_cfg["timeout_seconds"] = int(triage_cfg.get("timeout_seconds") or 60)
+        if not isinstance(triage_cfg.get("command_template"), list):
+            triage_cfg["command_template"] = []
+        merged["semantic_triage"] = triage_cfg
 
     return merged
 
@@ -562,7 +615,15 @@ def detect_agent_binary(
         found = shutil.which("codex")
         if found:
             return found
-        for fallback in (Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex")):
+        fallbacks: Tuple[Path, ...] = (
+            (
+                Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe",
+                Path.home() / ".codex" / ".sandbox-bin" / "codex.exe",
+            )
+            if os.name == "nt"
+            else (Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex"))
+        )
+        for fallback in fallbacks:
             if _is_executable(fallback):
                 return str(fallback)
         return None
@@ -809,6 +870,47 @@ def extract_session_id(adapter: str, stdout: str) -> Optional[str]:
     return latest
 
 
+CODEX_QUEUE_MAX_CHARS = 24000
+
+
+def _is_codex_active_writer_error(stdout: str, stderr: str) -> bool:
+    combined = f"{stderr or ''}\n{stdout or ''}".casefold()
+    return "already has an active writer" in combined
+
+
+def build_codex_queue_command(
+    binary: str,
+    session_id: str,
+    prompt: str,
+    *,
+    workspace: str = "",
+    msg_id: str = "",
+    store_home: Optional[Path] = None,
+    extra_args: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Build `codex queue --thread <sid> --resume --message <text>` for an open Desktop thread."""
+    text = prompt
+    if os.name == "nt" and len(text) > CODEX_QUEUE_MAX_CHARS:
+        home_hint = f" (AGENT_MAIL_HOME={store_home})" if store_home else ""
+        read_hint = (
+            f"\n\n[Prompt truncated for Windows command-line limit. "
+            f"Run `amail read {msg_id} --as codex` or `mail_read(msg_id=\"{msg_id}\", agent=\"codex\")`"
+            f"{home_hint} for the full message.]"
+            if msg_id
+            else "\n\n[Prompt truncated for Windows command-line limit.]"
+        )
+        text = text[: CODEX_QUEUE_MAX_CHARS - len(read_hint)].rstrip() + read_hint
+
+    cmd = [binary, "queue"]
+    if workspace and workspace.strip():
+        cmd.extend(["-C", workspace.strip()])
+    cmd.extend(["--thread", session_id, "--resume"])
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args if str(a) != "")
+    cmd.extend(["--message", text])
+    return cmd
+
+
 def build_adapter_command(
     adapter: str,
     binary: Optional[str],
@@ -872,19 +974,26 @@ def build_adapter_command(
         if not binary:
             raise ValidationError(f"No codex binary found for agent {agent_id!r}")
         sandbox = str(agent_cfg.get("sandbox") or "workspace-write").strip()
-        if session_id:
-            cmd = [binary, "exec", "resume", session_id, "--json"]
-        else:
-            cmd = [
+        if session_id and bool(agent_cfg.get("use_queue", False)):
+            cmd = build_codex_queue_command(
                 binary,
-                "exec",
-                "-C",
-                workspace,
-                "-s",
-                sandbox,
-                "--approve-for-me",
-                "--json",
-            ]
+                session_id,
+                prompt,
+                workspace=workspace,
+                msg_id=str(msg.get("id") or ""),
+                store_home=store_home,
+                extra_args=extra_args,
+            )
+            return cmd, env
+        if session_id:
+            cmd = [binary, "exec", "resume", session_id, "--skip-git-repo-check", "--json"]
+        else:
+            cmd = [binary, "exec", "-C", workspace, "--skip-git-repo-check"]
+            if sandbox == "workspace-write":
+                cmd.append("--approve-for-me")
+            else:
+                cmd.extend(["-s", sandbox])
+            cmd.append("--json")
         if model:
             cmd.extend(["-m", model])
         cmd.extend(extra_args)
@@ -1088,6 +1197,13 @@ def doctor_report(
             "offer_ttl_seconds": float(
                 config.get("offer_ttl_seconds", DEFAULT_OFFER_TTL_SECONDS)
             ),
+            "auto_discover_sessions": bool(config.get("auto_discover_sessions", False)),
+            "auto_discover_max_age_hours": float(
+                config.get("auto_discover_max_age_hours", 24.0)
+            ),
+            "semantic_triage": copy.deepcopy(
+                config.get("semantic_triage") or DEFAULT_SEMANTIC_TRIAGE
+            ),
         },
         "agents": agents_report,
     }
@@ -1119,9 +1235,11 @@ class MailWatcher:
         max_auto_hops: Optional[int] = None,
         poll_interval: Optional[float] = None,
         quiet: bool = False,
+        triage_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> None:
         self.store = MailStore(home=home, node=node)
         self.router = MailRouter(self.store)
+        self.triage_evaluator = triage_evaluator
         self.config_path = (
             Path(config_path).expanduser().resolve()
             if config_path is not None and str(config_path).strip()
@@ -1155,6 +1273,7 @@ class MailWatcher:
         self._active_keys: Set[str] = set()
         self._stderr_broken: bool = False
         self._stop_event = threading.Event()
+        self._logged_waiting: Set[Tuple[str, str]] = set()
 
     # ------------------------------------------------------------------
     # State management
@@ -1866,12 +1985,64 @@ class MailWatcher:
 
         return status, http_status, exit_code, conversation_id, response_body, stderr_text, error_msg
 
+    def _dispatch_agy_send_message(
+        self,
+        agentapi_cmd: Sequence[str],
+        conversation_id: str,
+        title: str,
+        prompt: str,
+        timeout_seconds: int,
+    ) -> Tuple[str, Optional[int], Optional[int], Optional[str], str, str, Optional[str]]:
+        """Inject a message into an existing Antigravity conversation via agentapi send-message."""
+        cmd = [*agentapi_cmd, "send-message"]
+        if title:
+            cmd.extend(["--title", title])
+        cmd.extend([str(conversation_id), prompt])
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(5, int(timeout_seconds)),
+                check=False,
+            )
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            if proc.returncode == 0:
+                return "succeeded", None, 0, conversation_id, stdout, stderr, None
+            err_detail = ""
+            for blob in (stdout, stderr):
+                text = blob.strip()
+                if text.startswith("{"):
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict) and parsed.get("error"):
+                            err_detail = str(parsed["error"])
+                            break
+                    except ValueError:
+                        pass
+            if not err_detail:
+                lines = (stderr or stdout).strip().splitlines()
+                err_detail = lines[-1] if lines else f"exit code {proc.returncode}"
+            err = f"agentapi send-message exited with {proc.returncode}: {err_detail[:240]}"
+            return "failed", None, proc.returncode, conversation_id, stdout, stderr, err
+        except subprocess.TimeoutExpired:
+            err = f"agentapi send-message timed out after {timeout_seconds}s"
+            return "timeout", None, None, conversation_id, "", err, err
+        except OSError as exc:
+            err = f"agentapi send-message failed: {exc}"
+            return "failed", None, None, conversation_id, "", err, err
+
     def _execute_candidate(
         self,
         candidate: _DispatchCandidate,
         dry_run: bool = False,
         dry_run_hop_offsets: Optional[Dict[str, int]] = None,
         override_session_id: Optional[str] = None,
+        override_workspace: Optional[str] = None,
         cold_start_router_note: bool = False,
     ) -> Dict[str, Any]:
         agent_id = candidate.agent_id
@@ -1885,7 +2056,11 @@ class MailWatcher:
         escalate_to = str(self.config.get("escalate_to") or DEFAULT_ESCALATE_TO).strip()
         adapter = str(agent_cfg.get("adapter") or infer_adapter_for_agent(agent_id))
 
-        workspace = self._resolve_workspace(agent_cfg, msg)
+        workspace = (
+            override_workspace.strip()
+            if override_workspace and override_workspace.strip() and Path(override_workspace.strip()).is_dir()
+            else self._resolve_workspace(agent_cfg, msg)
+        )
         prompt = build_trigger_prompt(
             msg=msg,
             agent_id=agent_id,
@@ -1945,13 +2120,22 @@ class MailWatcher:
             if desktop_env["model"]:
                 desktop_payload["model"] = desktop_env["model"]
 
-            desktop_preview = _build_agy_desktop_preview(
-                url=desktop_env["url"],
-                title=title,
-                tags=tags,
-                project_id=desktop_env["project_id"],
-                model=desktop_env["model"],
-            )
+            agentapi_cmd = _resolve_agentapi_cmd() if override_session_id else None
+            if override_session_id and agentapi_cmd:
+                desktop_preview = [
+                    "agentapi",
+                    "send-message",
+                    f"title={title}",
+                    f"conversationId={override_session_id}",
+                ]
+            else:
+                desktop_preview = _build_agy_desktop_preview(
+                    url=desktop_env["url"],
+                    title=title,
+                    tags=tags,
+                    project_id=desktop_env["project_id"],
+                    model=desktop_env["model"],
+                )
         else:
             configured_bin = str(agent_cfg.get("binary") or "").strip() or None
             template = agent_cfg.get("command_template") if adapter == "command" else None
@@ -2169,6 +2353,7 @@ class MailWatcher:
                 status = "succeeded"
                 error_msg: Optional[str] = None
                 final_session: Optional[str] = resolved_session
+                delivery_mode: Optional[str] = None
 
                 if adapter == "agy-desktop" and desktop_env is not None:
                     http_timeout = (
@@ -2176,20 +2361,38 @@ class MailWatcher:
                         if timeout_seconds > 0
                         else AGY_DESKTOP_MAX_HTTP_TIMEOUT
                     )
-                    (
-                        status,
-                        http_status,
-                        exit_code,
-                        conversation_id,
-                        response_body,
-                        stderr_text,
-                        error_msg,
-                    ) = self._dispatch_agy_desktop(
-                        url=desktop_env["url"],
-                        csrf_token=desktop_env["csrf_token"],
-                        payload=desktop_payload,
-                        timeout_seconds=http_timeout,
-                    )
+                    agentapi_cmd = _resolve_agentapi_cmd() if override_session_id else None
+                    if override_session_id and agentapi_cmd:
+                        (
+                            status,
+                            http_status,
+                            exit_code,
+                            conversation_id,
+                            response_body,
+                            stderr_text,
+                            error_msg,
+                        ) = self._dispatch_agy_send_message(
+                            agentapi_cmd=agentapi_cmd,
+                            conversation_id=override_session_id,
+                            title=str(desktop_payload.get("title") or ""),
+                            prompt=prompt,
+                            timeout_seconds=http_timeout,
+                        )
+                    else:
+                        (
+                            status,
+                            http_status,
+                            exit_code,
+                            conversation_id,
+                            response_body,
+                            stderr_text,
+                            error_msg,
+                        ) = self._dispatch_agy_desktop(
+                            url=desktop_env["url"],
+                            csrf_token=desktop_env["csrf_token"],
+                            payload=desktop_payload,
+                            timeout_seconds=http_timeout,
+                        )
                     finished_at = utc_now_iso()
                     final_session = conversation_id or resolved_session
                     try:
@@ -2214,20 +2417,85 @@ class MailWatcher:
                     stdout = ""
                     stderr = ""
                     cwd = workspace if Path(workspace).is_dir() else os.getcwd()
+                    used_cmd = cmd
+                    if adapter == "codex" and len(cmd) > 1 and cmd[1] == "queue":
+                        delivery_mode = "codex_queue"
 
                     try:
                         proc = subprocess.run(
                             cmd,
                             cwd=cwd,
                             env=env,
+                            stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
+                            encoding="utf-8",
+                            errors="replace",
                             timeout=timeout_seconds if timeout_seconds > 0 else None,
                         )
                         stdout = proc.stdout or ""
                         stderr = proc.stderr or ""
                         exit_code = proc.returncode
-                        if exit_code != 0:
+                        if (
+                            adapter == "codex"
+                            and exit_code != 0
+                            and resolved_session
+                            and binary
+                            and delivery_mode != "codex_queue"
+                            and _is_codex_active_writer_error(stdout, stderr)
+                        ):
+                            self._log(
+                                f"[watch] codex_queue_fallback msg={msg_id[:12]} "
+                                f"session={resolved_session} reason=active_writer"
+                            )
+                            queue_cmd = build_codex_queue_command(
+                                binary,
+                                resolved_session,
+                                prompt,
+                                workspace=workspace,
+                                msg_id=msg_id,
+                                store_home=self.store.home,
+                            )
+                            queue_timeout = (
+                                min(timeout_seconds, 60) if timeout_seconds > 0 else 60
+                            )
+                            qproc = subprocess.run(
+                                queue_cmd,
+                                cwd=cwd,
+                                env=env,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=queue_timeout,
+                            )
+                            q_out = qproc.stdout or ""
+                            q_err = qproc.stderr or ""
+                            stdout = (
+                                f"{stdout}\n--- codex queue fallback stdout ---\n{q_out}"
+                                if stdout
+                                else q_out
+                            )
+                            stderr = (
+                                f"{stderr}\n--- codex queue fallback stderr ---\n{q_err}"
+                                if stderr
+                                else q_err
+                            )
+                            used_cmd = queue_cmd
+                            exit_code = qproc.returncode
+                            if exit_code == 0:
+                                status = "succeeded"
+                                error_msg = None
+                                delivery_mode = "codex_queue"
+                            else:
+                                status = "failed"
+                                q_detail = (q_err or q_out).strip().splitlines()
+                                q_tail = q_detail[-1] if q_detail else f"exit code {exit_code}"
+                                error_msg = (
+                                    f"codex queue fallback exited with code {exit_code}: {q_tail[:240]}"
+                                )
+                        elif exit_code != 0:
                             status = "failed"
                             detail = (stderr or stdout).strip().splitlines()
                             tail = detail[-1] if detail else f"exit code {exit_code}"
@@ -2252,6 +2520,11 @@ class MailWatcher:
                     finished_at = utc_now_iso()
                     extracted_sid = extract_session_id(adapter, stdout)
                     final_session = extracted_sid or resolved_session
+                    if used_cmd is not cmd:
+                        running_record["command"] = [
+                            f"<prompt:{len(prompt)} chars>" if part == prompt else part
+                            for part in used_cmd
+                        ]
 
                     try:
                         self._write_dispatch_log(
@@ -2259,7 +2532,7 @@ class MailWatcher:
                             agent_id=agent_id,
                             msg=msg,
                             workspace=workspace,
-                            command=cmd,
+                            command=used_cmd,
                             prompt=prompt,
                             stdout=stdout,
                             stderr=stderr,
@@ -2287,6 +2560,8 @@ class MailWatcher:
                     "log_file": str(log_path),
                     "error": error_msg,
                 }
+                if delivery_mode:
+                    final_record["delivery_mode"] = delivery_mode
                 if adapter == "agy-desktop":
                     final_record["http_status"] = http_status
 
@@ -2400,16 +2675,90 @@ class MailWatcher:
             candidate.agent_cfg.get("unmatched_policy") or self.config.get("unmatched_policy")
             or DEFAULT_UNMATCHED_POLICY
         )
-        decision = self.router.route_message(
-            msg=msg,
-            agent=agent_id,
-            offer_ttl_seconds=offer_ttl,
-            unmatched_policy=unmatched_policy,
-            dry_run=dry_run,
-        )
+        triage_cfg = self.config.get("semantic_triage") or {}
+        triage_res: Optional[Dict[str, Any]] = None
+        decision: Optional[Dict[str, Any]] = None
+
+        if bool(triage_cfg.get("enabled")) and not self.store.mailbox:
+            preview = self.router.route_message(
+                msg=msg,
+                agent=agent_id,
+                offer_ttl_seconds=offer_ttl,
+                unmatched_policy=unmatched_policy,
+                dry_run=True,
+            )
+            preview_action = str(preview.get("action") or "")
+            preview_level = str(preview.get("route_level") or "")
+            should_triage = (
+                (preview_action in ("wait", "spawn") and preview_level != "L1_explicit")
+                or (preview_action == "offered" and preview_level == "L4_router_session")
+            )
+            if should_triage:
+                from .triage import triage_message
+
+                try:
+                    triage_res = triage_message(
+                        self.router,
+                        msg,
+                        agent_id,
+                        provider=str(triage_cfg.get("provider") or "auto"),
+                        model=str(triage_cfg.get("model") or ""),
+                        binary=str(triage_cfg.get("binary") or ""),
+                        command_template=triage_cfg.get("command_template") or None,
+                        min_confidence=str(triage_cfg.get("min_confidence") or "medium"),
+                        timeout_seconds=int(triage_cfg.get("timeout_seconds") or 60),
+                        use_cache=True,
+                        dry_run=dry_run,
+                        evaluator=self.triage_evaluator,
+                    )
+                except (AgentMailError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                    triage_res = {
+                        "msg_id": msg_id,
+                        "agent": agent_id,
+                        "matched": False,
+                        "session_id": "",
+                        "confidence": "low",
+                        "reason": f"triage error: {exc}",
+                        "error": str(exc),
+                        "cached": False,
+                    }
+                    self._log(
+                        f"[watch] semantic_triage_error msg={msg_id[:12]} agent={agent_id} err={exc}"
+                    )
+
+                if triage_res.get("matched") and triage_res.get("session_id"):
+                    try:
+                        decision = self.router.offer_to_session(
+                            msg=msg,
+                            agent=agent_id,
+                            target_session=str(triage_res["session_id"]),
+                            route_level="L4_semantic_triage",
+                            route_reason=(
+                                f"semantic triage ({triage_res.get('confidence', 'medium')}): "
+                                f"{triage_res.get('reason', '')}"
+                            ).strip(),
+                            offer_ttl_seconds=offer_ttl,
+                            dry_run=dry_run,
+                        )
+                    except AgentMailError as exc:
+                        self._log(
+                            f"[watch] semantic_triage_offer_failed msg={msg_id[:12]} "
+                            f"agent={agent_id} target={triage_res.get('session_id')} err={exc}"
+                        )
+                        decision = None
+
+        if decision is None:
+            decision = self.router.route_message(
+                msg=msg,
+                agent=agent_id,
+                offer_ttl_seconds=offer_ttl,
+                unmatched_policy=unmatched_policy,
+                dry_run=dry_run,
+            )
         action = str(decision.get("action") or "")
 
         if action == "offered":
+            self._logged_waiting.discard((msg_id, agent_id))
             offer = decision.get("offer") or {}
             session = decision.get("session") or {}
             wake_mode = str(decision.get("wake_mode") or session.get("wake_mode") or "wait")
@@ -2425,10 +2774,13 @@ class MailWatcher:
                     dry_run=dry_run,
                     dry_run_hop_offsets=dry_run_hop_offsets,
                     override_session_id=resume_id,
+                    override_workspace=str(session.get("workspace") or "").strip() or None,
                 )
                 if not dry_run and res.get("status") not in (
                     "skipped",
                     "skipped_already_dispatched",
+                    "failed",
+                    "timeout",
                     "escalated",
                     "would_escalate",
                     "dry_run",
@@ -2532,11 +2884,14 @@ class MailWatcher:
             }
 
         # action == "wait" (L5 unmatched_policy="wait")
-        self._log(
-            f"[watch] waiting_for_session msg={msg_id[:12]} agent={agent_id} "
-            f"thread={thread_id[:12]}"
-        )
-        return {
+        wait_key = (msg_id, agent_id)
+        if wait_key not in self._logged_waiting:
+            self._logged_waiting.add(wait_key)
+            self._log(
+                f"[watch] waiting_for_session msg={msg_id[:12]} agent={agent_id} "
+                f"thread={thread_id[:12]}"
+            )
+        wait_res: Dict[str, Any] = {
             "msg_id": msg_id,
             "thread_id": thread_id,
             "plan_id": plan_id,
@@ -2544,6 +2899,9 @@ class MailWatcher:
             "status": "waiting_for_session",
             "route_level": str(decision.get("route_level") or "L5_wait"),
         }
+        if triage_res is not None:
+            wait_res["triage"] = triage_res
+        return wait_res
 
     # ------------------------------------------------------------------
     # Public API
@@ -2586,6 +2944,19 @@ class MailWatcher:
         if routing_mode == "router" and not dry_run:
             if self.router.router_dir.exists():
                 self.router.expire_stale_offers()
+            if bool(self.config.get("auto_discover_sessions", False)) and not self.store.mailbox:
+                from .discovery import sync_discovered_sessions
+
+                try:
+                    poll_secs = float(self.config.get("poll_interval", DEFAULT_POLL_INTERVAL))
+                    sync_discovered_sessions(
+                        self.router,
+                        max_age_hours=float(self.config.get("auto_discover_max_age_hours", 24.0)),
+                        ttl_seconds=max(poll_secs * 6.0, 120.0),
+                        agents=[aid for aid, _ in self._enabled_agents()],
+                    )
+                except Exception as exc:
+                    self._log(f"[watch] auto_discover warning: {exc}")
 
         with self._watch_shared_guard(enabled=not dry_run):
             if not dry_run:

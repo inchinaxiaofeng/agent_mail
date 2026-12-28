@@ -9,6 +9,7 @@
   const isWeb = document.documentElement.classList.contains("web");
   const KNOWN_AGENTS = ["human", "agy", "cc", "codex"];
   const POLL_INTERVAL_MS = 5000;
+  const PAGE_SIZE = 30;
 
   const TYPE_LABELS = {
     blocker: "阻塞", question: "提问", "review.request": "请求评审", "review.result": "评审结果",
@@ -45,6 +46,8 @@
     overview: null,
     messages: [],
     messageTotal: 0,
+    messageHasMore: false,
+    loadingMore: false,
     selectedThreadId: null,
     selectedMsgId: null,
     previewing: false,
@@ -73,6 +76,19 @@
     pollingPaused: false,
     isPolling: false,
     syncing: false,
+    chat: {
+      mode: "direct", // "direct" | "groups"
+      scope: "me", // "me" | "all"
+      contacts: [],
+      filterQ: "",
+      filterUnread: false,
+      selectedStoreId: "",
+      selectedPersonKey: "",
+      detail: null,
+      topicMode: "continue",
+      loadingOlder: false,
+      sending: false,
+    },
   };
 
   let pollTimer = null;
@@ -93,7 +109,7 @@
     persona: () => state.persona, formatExactTime,
   });
   const externalKinds = new Set(["note", "status", "question", "decision", "handoff"]);
-  let listTicket = 0, detailTicket = 0, overviewTicket = 0;
+  let listTicket = 0, detailTicket = 0, overviewTicket = 0, chatListTicket = 0, chatDetailTicket = 0;
   let replyContext = null, composeContext = null;
   const syncNotes = new Map();
   const desktop = window.matchMedia("(min-width: 901px)");
@@ -169,9 +185,19 @@
     $("mail-search-input").value = "";
     state.messages = [];
     state.messageTotal = 0;
+    state.messageHasMore = false;
+    state.chat.selectedStoreId = "";
+    state.chat.selectedPersonKey = "";
+    state.chat.detail = null;
+    state.chat.contacts = [];
     renderPersonaSelect();
     renderMailList();
-    navigate("mail:" + state.mailView);
+    syncQuickChipStates();
+    if (state.section === "chat" || state.section === "groups") {
+      navigate(state.section);
+    } else {
+      navigate("mail:" + state.mailView);
+    }
     loadOverview().catch(err => showToast(err.message, "error"));
     if (external && !identity && !window.amFixture) syncMailbox(true);
   }
@@ -278,6 +304,60 @@
     const info = getAgentStyle(name);
     const initial = String.fromCodePoint(name.codePointAt(0)).toUpperCase();
     return `<span class="agent-badge ${info.className} ${extraClass}" ${info.styleAttr} data-initial="${escapeHtml(initial)}">${escapeHtml(name)}</span>`;
+  }
+
+  function renderFilterableAgentBadge(agentId, extraClass = "") {
+    const name = String(agentId || "unknown");
+    const info = getAgentStyle(name);
+    const initial = String.fromCodePoint(name.codePointAt(0)).toUpperCase();
+    return `<span class="agent-badge filterable-badge ${info.className} ${extraClass}" ${info.styleAttr} data-initial="${escapeHtml(initial)}" data-filter-with="${escapeHtml(name)}" title="点击按 with:${escapeHtml(name)} 筛选">${escapeHtml(name)}</span>`;
+  }
+
+  function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function highlightText(text, terms) {
+    const raw = String(text == null ? "" : text);
+    const cleanTerms = (terms || []).map(t => String(t || "").trim()).filter(Boolean);
+    if (!raw || !cleanTerms.length) return escapeHtml(raw);
+    const pattern = new RegExp(`(${cleanTerms.map(escapeRegExp).join("|")})`, "gi");
+    const parts = raw.split(pattern);
+    let out = "";
+    for (let i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      if (i % 2 === 1) out += `<mark class="search-hit">${escapeHtml(parts[i])}</mark>`;
+      else out += escapeHtml(parts[i]);
+    }
+    return out;
+  }
+
+  function queryTokensList(raw) {
+    return String(raw || "").trim().split(/\s+/).filter(Boolean);
+  }
+
+  function syncQuickChipStates() {
+    const tokens = new Set(queryTokensList(state.filters.q).map(t => t.toLowerCase()));
+    $$("#search-quick-chips [data-search-token]").forEach((btn) => {
+      const tok = (btn.dataset.searchToken || "").toLowerCase();
+      btn.setAttribute("aria-pressed", tokens.has(tok) ? "true" : "false");
+    });
+  }
+
+  function toggleSearchToken(token) {
+    const clean = String(token || "").trim();
+    if (!clean) return;
+    const low = clean.toLowerCase();
+    const parts = queryTokensList(state.filters.q);
+    const idx = parts.findIndex(p => p.toLowerCase() === low);
+    if (idx >= 0) parts.splice(idx, 1);
+    else parts.push(clean);
+    state.filters.q = parts.join(" ");
+    $("mail-search-input").value = state.filters.q;
+    $("btn-search-clear").hidden = !state.filters.q;
+    syncQuickChipStates();
+    clearTimeout(searchDebounce);
+    loadMessages();
   }
 
   function getMsgTypeClass(msgType) {
@@ -399,6 +479,11 @@
       is_acked: Boolean(m.is_acked),
       is_archived: Boolean(m.is_archived),
       reply_count: Number(m.reply_count || 0),
+      participants: Array.isArray(m.participants) ? m.participants : null,
+      matched_msg_id: m.matched_msg_id || "",
+      matched_from: m.matched_from || "",
+      match_snippet: m.match_snippet != null ? String(m.match_snippet) : "",
+      match_terms: Array.isArray(m.match_terms) ? m.match_terms : [],
     };
   }
 
@@ -1009,17 +1094,29 @@
   // --------------------------------------------------------------------------
   // API Client
   // --------------------------------------------------------------------------
+  const etagCache = new Map();
+
   async function apiRequest(path, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
     const opts = {
-      method: options.method || "GET",
+      method,
       headers: { Accept: "application/json", ...(options.headers || {}) },
     };
+    const useEtag = method === "GET" && !options.skipEtag && !window.amFixture;
+    const cached = useEtag ? etagCache.get(path) : null;
+    if (cached && cached.etag) {
+      opts.headers["If-None-Match"] = cached.etag;
+    }
     if (options.body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
     }
 
     const res = await fetch(path, opts);
+    if (res.status === 304 && cached) {
+      return cached.data;
+    }
+
     let data = null;
     const contentType = res.headers.get("content-type") || "";
     if (contentType.includes("application/json")) {
@@ -1038,6 +1135,17 @@
       err.status = res.status;
       err.data = data;
       throw err;
+    }
+
+    if (useEtag) {
+      const etag = res.headers.get("etag");
+      if (etag) {
+        if (etagCache.size >= 64) {
+          const oldestKey = etagCache.keys().next().value;
+          if (oldestKey !== undefined) etagCache.delete(oldestKey);
+        }
+        etagCache.set(path, { etag, data });
+      }
     }
     return data;
   }
@@ -1143,11 +1251,14 @@
     team.refresh();
     delivery.refresh();
     const agent = mail.id === "internal" ? state.persona : "human";
-    const data = await apiRequest(`/api/overview${qs({ agent })}`);
+    const data = await apiRequest(`/api/overview${qs({ agent, auto_read_replied: "true" })}`);
     if (ticket !== overviewTicket) return;
     state.overview = data;
     renderOverview();
     renderComposeAfk();
+    if (state.section !== "chat") {
+      setBadge("count-chat-unread", mail.counts(data.counts || {}).unread || 0, false);
+    }
   }
 
   function renderOverview() {
@@ -1283,7 +1394,7 @@
   // Navigation & View Switching
   // --------------------------------------------------------------------------
   function navigate(target) {
-    if (mail.id !== "internal" && !target.startsWith("mail:")) return;
+    if (mail.id !== "internal" && !target.startsWith("mail:") && target !== "chat" && target !== "groups") return;
     closeMobileSidebar();
     if (target.startsWith("mail:")) {
       const view = target.slice(5);
@@ -1296,6 +1407,32 @@
       showStageView("mail");
       $("mail-view-title").textContent = VIEW_TITLES[view] || "邮件";
       loadMessages();
+    } else if (target === "chat" || target === "groups") {
+      const nextMode = target === "groups" ? "groups" : "direct";
+      const modeChanged = state.chat.mode !== nextMode;
+      state.section = target;
+      state.chat.mode = nextMode;
+      if (modeChanged) {
+        state.chat.selectedStoreId = "";
+        state.chat.selectedPersonKey = "";
+        state.chat.detail = null;
+        state.chat.contacts = [];
+        state.chat.filterQ = "";
+        $("chat-search-input").value = "";
+        renderChatDetail();
+      }
+      $("chat-pane-title").textContent = nextMode === "groups" ? "群聊 @all" : "聊天";
+      $("btn-new-group-chat").hidden = nextMode !== "groups" || mail.id === "all" || mail.observed();
+      $("chat-group-hint").textContent = nextMode === "groups"
+        ? "@all 广播与多人临时群聊"
+        : "以联系人为本，汇总对方发给我的消息";
+      $("chat-search-input").placeholder = nextMode === "groups"
+        ? "搜索 @all 群聊主题或成员"
+        : "搜索联系人、Agent 或话题";
+      $("view-chat").classList.remove("mobile-detail-open");
+      updateNavHighlight();
+      showStageView(target);
+      loadChatContacts();
     } else if (target === "plans") {
       state.section = "plans";
       updateNavHighlight();
@@ -1312,6 +1449,7 @@
   function showStageView(section) {
     $("mail-search-slot").hidden = section !== "mail";
     $("view-mail").hidden = section !== "mail";
+    $("view-chat").hidden = section !== "chat" && section !== "groups";
     $("view-plans").hidden = section !== "plans";
     $("view-peers").hidden = section !== "peers";
   }
@@ -1385,11 +1523,21 @@
     return rows.sort((a, b) => chronological(b, a));
   }
 
-  async function loadMessages() {
+  async function loadMessages({ append = false, keepCount = false } = {}) {
+    if (append && (state.loadingMore || !state.messageHasMore)) return;
+    const threaded = state.mailView === "all";
+    const offset = append ? state.messages.filter(m => !m.isolated).length : 0;
+    const limit = append
+      ? PAGE_SIZE
+      : (keepCount ? Math.max(PAGE_SIZE, state.messages.filter(m => !m.isolated).length) : PAGE_SIZE);
+
     const params = {
       agent: state.persona,
       view: state.mailView,
-      limit: state.mailView === "all" ? 0 : 100,
+      limit,
+      offset,
+      group_threads: threaded ? "true" : "false",
+      auto_read_replied: "true",
     };
     if (state.filters.unread) params.unread = "true";
     if (state.filters.plan_id) params.plan_id = state.filters.plan_id;
@@ -1397,45 +1545,73 @@
     if (state.filters.q.trim()) params.q = state.filters.q.trim();
 
     const ticket = ++listTicket, id = mail.id;
-    const tasks = params.type === "tasks";
-    if (tasks) delete params.type;
-    const threaded = params.view === "all";
-    const list = p => id === "internal" ? apiRequest(`/api/messages${qs(p)}`) :
-      mail.request(id, "list", { view: p.view, q: p.q, type: p.type, unread: !!p.unread });
-    // Only full-text search needs a second request: previews omit most of the body.
-    const [data, search] = await Promise.all([
-      list(threaded ? { agent: params.agent, view: params.view, limit: 0 } : params),
-      threaded && params.q ? list(params) : null,
-    ]);
-    if (ticket !== listTicket || id !== mail.id) return;
-    state.messages = (data.messages || []).map(normMessage);
-    const isTask = m => ["handoff", "status", "decision"].includes(m.msg_type);
-    if (threaded) {
-      const hits = search && new Set(search.messages.map(m => `${m.store_id || "internal"}/${m.id}`));
-      state.messages = conversationRows(state.messages, m =>
-        (!hits || hits.has(`${m.store_id}/${m.id}`)) && (!params.unread || !m.is_read) &&
-        (!params.plan_id || m.plan_id === params.plan_id) && (!params.type || m.msg_type === params.type) &&
-        (!tasks || isTask(m)));
-    }
-    if (params.view === "archived" && !params.unread && !tasks) {
-      for (const entry of data.quarantined || []) {
-        state.messages.push({ ...entry, id: "isolated-" + entry.token, isolated: true });
+    if (append) {
+      state.loadingMore = true;
+      const moreBtn = $("btn-load-more");
+      if (moreBtn) {
+        moreBtn.disabled = true;
+        moreBtn.textContent = "加载中…";
       }
     }
-    if (!$("quarantine-detail").hidden && !state.messages.some(m =>
-        m.isolated && m.id === state.selectedMsgId && m.store_id === mail.source)) resetDetail();
-    if (tasks && !threaded) {
-      const seen = new Set();
-      state.messages = state.messages.filter(m => {
-        const key = m.store_id + "/" + m.thread_id;
-        if (seen.has(key) || !isTask(m)) return false;
-        seen.add(key);
-        return true;
-      });
+
+    try {
+      const data = id === "internal"
+        ? await apiRequest(`/api/messages${qs(params)}`)
+        : await mail.request(id, "list", {
+            view: params.view,
+            q: params.q || "",
+            type: params.type || undefined,
+            unread: !!params.unread,
+            group_threads: threaded,
+            auto_read_replied: true,
+            limit,
+            offset,
+          });
+      if (ticket !== listTicket || id !== mail.id) return;
+
+      let incoming = (data.messages || []).map(normMessage);
+      // Fallback for static fixtures that do not perform backend thread grouping.
+      if (threaded && data.group_threads !== true) {
+        const tasks = params.type === "tasks";
+        const isTask = m => ["handoff", "status", "decision"].includes(m.msg_type);
+        incoming = conversationRows(incoming, m =>
+          (!params.unread || !m.is_read) &&
+          (!params.plan_id || m.plan_id === params.plan_id) &&
+          (!params.type || tasks || m.msg_type === params.type) &&
+          (!tasks || isTask(m)));
+      }
+
+      if (append) {
+        const existing = new Set(state.messages.map(m => `${m.store_id}/${m.id}`));
+        const isolated = state.messages.filter(m => m.isolated);
+        const regular = state.messages.filter(m => !m.isolated);
+        for (const item of incoming) {
+          const key = `${item.store_id}/${item.id}`;
+          if (!existing.has(key)) {
+            existing.add(key);
+            regular.push(item);
+          }
+        }
+        state.messages = [...regular, ...isolated];
+      } else {
+        state.messages = incoming;
+        if (params.view === "archived" && !params.unread && params.type !== "tasks") {
+          for (const entry of data.quarantined || []) {
+            state.messages.push({ ...entry, id: "isolated-" + entry.token, isolated: true });
+          }
+        }
+      }
+
+      if (!$("quarantine-detail").hidden && !state.messages.some(m =>
+          m.isolated && m.id === state.selectedMsgId && m.store_id === mail.source)) resetDetail();
+
+      state.messageTotal = Number(data.total ?? state.messages.length);
+      state.messageHasMore = Boolean(data.has_more);
+      renderMailList();
+      updateFilterIndicators();
+    } finally {
+      state.loadingMore = false;
     }
-    state.messageTotal = threaded || tasks ? state.messages.length : (data.total ?? state.messages.length);
-    renderMailList();
-    updateFilterIndicators();
   }
 
   function hasMailFilters() {
@@ -1444,14 +1620,21 @@
 
   function updateFilterIndicators() {
     $("btn-clear-filters").hidden = !hasMailFilters();
+    const markAllBtn = $("btn-mark-all-read");
+    if (markAllBtn) {
+      const hasUnread = state.messages.some(m => !m.isolated && !m.is_read);
+      markAllBtn.hidden = !hasUnread;
+    }
     $("btn-search-clear").hidden = !state.filters.q;
     $("filter-unread-btn").setAttribute("aria-pressed", state.filters.unread ? "true" : "false");
     $("filter-type").value = state.filters.type;
     $("filter-plan").value = state.filters.plan_id;
-    const visible = state.messages.length;
+    syncQuickChipStates();
+    const visible = state.messages.filter(m => !m.isolated).length;
     const threaded = state.mailView === "all";
-    $("mail-result-count").textContent = threaded ? `${visible} 个对话`
-      : state.messageTotal > visible ? `${visible} / ${state.messageTotal} 封` : `${visible} 封`;
+    $("mail-result-count").textContent = threaded
+      ? (state.messageTotal > visible ? `${visible} / ${state.messageTotal} 个对话` : `${state.messageTotal} 个对话`)
+      : (state.messageTotal > visible ? `${visible} / ${state.messageTotal} 封` : `${visible} 封`);
     $("mail-list").setAttribute("aria-label", threaded ? "对话列表" : "邮件列表");
     renderSidebarActivePlans();
   }
@@ -1486,7 +1669,8 @@
     }
 
     const prevScroll = container.scrollTop;
-    container.innerHTML = state.messages
+    const activeSearch = Boolean(state.filters.q.trim());
+    const cardsHtml = state.messages
       .map((m) => {
         const isSelected = mail.source === m.store_id && (state.mailView === "all"
           ? state.selectedThreadId === m.thread_id : state.selectedMsgId === m.id);
@@ -1507,14 +1691,23 @@
           ? `<span class="msg-reply-count" title="本对话有 ${m.reply_count} 封邮件">${m.reply_count}</span>` : "";
         const people = m.participants ? `
           <div class="msg-participants thread-people" title="${escapeHtml(m.participants.join(", "))}">
-            ${m.participants.slice(0, 2).map(p => renderAgentBadge(p, "agent-sm")).join("")}
+            ${m.participants.slice(0, 2).map(p => renderFilterableAgentBadge(p, "agent-sm")).join("")}
             ${m.participants.length > 2 ? `<span class="thread-more">+${m.participants.length - 2}</span>` : ""}
           </div>` : `
           <div class="msg-participants">
-            ${renderAgentBadge(m.from_agent, "agent-sm")}
+            ${renderFilterableAgentBadge(m.from_agent, "agent-sm")}
             <span class="msg-arrow">&rarr;</span>
             <span class="msg-recipients-text" title="${escapeHtml(recips)}">${escapeHtml(recips)}</span>
           </div>`;
+        const subjectHtml = activeSearch && m.match_terms.length
+          ? highlightText(m.subject, m.match_terms)
+          : escapeHtml(m.subject);
+        const previewSource = activeSearch && m.match_snippet ? m.match_snippet : (m.body_preview || "");
+        const previewAuthor = activeSearch && m.matched_from ? m.matched_from : m.from_agent;
+        const previewTextHtml = activeSearch && m.match_terms.length
+          ? highlightText(previewSource, m.match_terms)
+          : escapeHtml(previewSource);
+        const showJumpPill = activeSearch && m.matched_msg_id && m.reply_count > 1;
 
         return `
           <div class="msg-card ${m.is_read ? "" : "unread"} ${isSelected ? "selected" : ""} ${priClass}"
@@ -1522,20 +1715,22 @@
                aria-selected="${isSelected ? "true" : "false"}"
                data-store-id="${escapeHtml(m.store_id)}"
                data-msg-id="${escapeHtml(m.id)}"
-               data-thread-id="${escapeHtml(m.thread_id)}">
+               data-thread-id="${escapeHtml(m.thread_id)}"
+               data-matched-msg-id="${escapeHtml(m.matched_msg_id || "")}">
             ${m.is_read ? "" : `<span class="msg-card-unread-dot" title="未读" aria-label="未读"></span>`}
             <div class="msg-card-top">
               ${people}
               <span class="msg-time" title="${escapeHtml(formatExactTime(m.timestamp))}">${escapeHtml(relativeTime(m.timestamp))}</span>
             </div>
             <div class="msg-subject-row">
-              <span class="msg-subject">${escapeHtml(m.subject)}</span>
+              <span class="msg-subject">${subjectHtml}</span>
               ${replyBadge}
             </div>
-            <div class="msg-preview">${m.participants && m.reply_count > 1 ? `<strong>${escapeHtml(m.from_agent)}: </strong>` : ""}${escapeHtml(m.body_preview || "")}</div>
+            <div class="msg-preview">${m.participants && m.reply_count > 1 ? `<strong>${escapeHtml(previewAuthor)}: </strong>` : ""}${previewTextHtml}</div>
             <div class="msg-tags">
               ${mail.id === "all" ? `<span class="pill mb-source">${escapeHtml(mail.name(m.store_id))}</span>` : ""}
               ${m.pending ? '<span class="pill pill-expects">待同步</span>' : ""}
+              ${showJumpPill ? '<span class="pill pill-search-jump" title="点开后自动定位到命中消息">定位命中 &#8599;</span>' : ""}
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
               ${m.needs_reply ? `<span class="pill pill-expects">待回复</span>` : m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : ""}
@@ -1546,12 +1741,20 @@
           </div>`;
       })
       .join("");
+    const visibleRegular = state.messages.filter(m => !m.isolated).length;
+    const moreHtml = state.messageHasMore
+      ? `<div class="load-more-row"><button type="button" class="btn btn-subtle btn-xs" id="btn-load-more">加载更多（${visibleRegular} / ${state.messageTotal}）</button></div>`
+      : "";
+    container.innerHTML = cardsHtml + moreHtml;
+    const moreBtn = $("btn-load-more");
+    if (moreBtn) moreBtn.addEventListener("click", () => loadMessages({ append: true }));
     container.scrollTop = prevScroll;
   }
 
   function clearMailFilters() {
     state.filters = { q: "", type: "", plan_id: "", unread: false };
     $("mail-search-input").value = "";
+    syncQuickChipStates();
     loadMessages();
   }
 
@@ -1561,10 +1764,19 @@
   async function fetchThread(ctx, tid, msgId, markRead) {
     const ordered = messages => state.mailView === "all" ? messages.sort(chronological) : messages;
     if (ctx.peers) {
-      const data = await mail.request(ctx.id, "thread", { thread_id: tid, identity: ctx.me });
+      const data = await mail.request(ctx.id, "thread", {
+        thread_id: tid,
+        identity: ctx.me,
+        mark_read: Boolean(markRead),
+        auto_read_replied: true,
+      });
       return ordered(data.messages.map(m => normMessage({ ...m, store_id: ctx.id })));
     }
-    const query = qs({ agent: ctx.me, mark_read: markRead ? "true" : "false" });
+    const query = qs({
+      agent: ctx.me,
+      mark_read: markRead ? "true" : "false",
+      auto_read_replied: "true",
+    });
     try {
       const data = await apiRequest(`/api/threads/${encodeURIComponent(tid)}${query}`);
       return ordered(data.messages.map(normMessage));
@@ -1598,7 +1810,7 @@
     }
   }
 
-  async function openThread(threadId, msgId, { markRead = true, preview = false, scrollToBottom = false, source = mail.source } = {}) {
+  async function openThread(threadId, msgId, { markRead = true, preview = false, scrollToBottom = false, source = mail.source, focusMsgId = "" } = {}) {
     const tid = threadId || msgId;
     if (!tid || (mail.id !== "all" && source !== mail.id) || (mail.sending.size && replyContext)) return;
     if (msgId?.startsWith("isolated-")) {
@@ -1620,7 +1832,7 @@
     $("view-mail").classList.add("mobile-detail-open");
     renderMailList();
     try {
-      const messages = await fetchThread(ctx, tid, msgId, markRead && mail.id === "internal");
+      const messages = await fetchThread(ctx, tid, msgId, markRead);
       if (ticket !== detailTicket) return;
       state.threadMessages = messages;
       if (!replyContext && messages.length) {
@@ -1637,10 +1849,10 @@
         }
         $("reply-body").value = draft?.body ?? latest.suggestion;
       }
-      renderThreadDetail({ scrollToBottom, preserveScroll: !switching });
-      if (markRead && mail.id === "internal") {
+      renderThreadDetail({ scrollToBottom, preserveScroll: !switching && !focusMsgId, focusMsgId });
+      if (markRead) {
         loadOverview().catch(() => {});
-        loadMessages().catch(() => {});
+        loadMessages({ keepCount: true }).catch(() => {});
       }
     } catch (err) {
       if (ticket === detailTicket) showToast(`加载对话失败 · ${err.message}`, "error");
@@ -1691,7 +1903,7 @@
     $("reply-expects").checked = false;
   }
 
-  function renderThreadDetail({ scrollToBottom = false, preserveScroll = false } = {}) {
+  function renderThreadDetail({ scrollToBottom = false, preserveScroll = false, focusMsgId = "" } = {}) {
     const msgs = state.threadMessages;
     if (!msgs.length) {
       $("thread-empty-state").hidden = false;
@@ -1752,10 +1964,12 @@
     const allArchived = msgs.every((m) => m.is_archived);
 
     const btnRead = $("btn-thread-read");
-    btnRead.textContent = allRead ? "✓ 已读" : "标为已读";
-    btnRead.disabled = allRead;
+    const hasIncoming = msgs.some(m => m.from_agent !== ctx.me || m.to.includes(ctx.me));
+    btnRead.textContent = allRead ? "标回未读" : "标为已读";
+    btnRead.disabled = allRead && !hasIncoming;
+    btnRead.dataset.readAction = allRead ? "unread" : "read";
     btnRead.classList.toggle("active-state", allRead);
-    btnRead.title = allRead ? "对话中的邮件均已读" : "将对话中的所有邮件标为已读";
+    btnRead.title = allRead ? "将对话中的对方来信标回未读" : "将对话中的所有邮件标为已读";
 
     const pendingReply = !external && msgs.some(m => m.needs_reply && !m.is_acked);
     const btnAck = $("btn-thread-ack");
@@ -1789,7 +2003,24 @@
     renderReplyChips();
     syncReplyTypeButtons();
 
-    if (scrollToBottom) {
+    if (focusMsgId) {
+      const focusTarget = () => {
+        const card = $$("#thread-messages [data-card-msg-id]").find(el => el.dataset.cardMsgId === focusMsgId);
+        if (!card) return false;
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        card.classList.remove("search-target-flash");
+        void card.offsetWidth;
+        card.classList.add("search-target-flash");
+        setTimeout(() => card.classList.remove("search-target-flash"), 2600);
+        return true;
+      };
+      if (!focusTarget()) listEl.scrollTop = 0;
+      if (mermaidPromise && typeof mermaidPromise.then === "function") {
+        mermaidPromise.then(() => {
+          if (listEl.isConnected) focusTarget();
+        });
+      }
+    } else if (scrollToBottom) {
       listEl.scrollTop = listEl.scrollHeight;
       if (mermaidPromise && typeof mermaidPromise.then === "function") {
         mermaidPromise.then(() => {
@@ -1866,6 +2097,11 @@
       ? `<span class="addr-label" style="margin-left:6px">抄送</span> ${m.cc.map((r) => renderAgentBadge(r, "agent-sm")).join(" ")}`
       : "";
 
+    const canToggleRead = !m.is_read || m.from_agent !== replyContext?.me || m.to.includes(replyContext?.me);
+    const readToggleBtn = canToggleRead
+      ? `<button type="button" class="btn btn-subtle btn-xs" data-msg-read-toggle="${escapeHtml(m.id)}" data-target-read="${m.is_read ? "false" : "true"}" title="${m.is_read ? "将这封邮件标回未读" : "将这封邮件标为已读"}">${m.is_read ? "标回未读" : "标为已读"}</button>`
+      : "";
+
     return `
       <article class="thread-msg-card ${m.is_read ? "" : "unread"}" data-card-msg-id="${escapeHtml(m.id)}">
         <div class="thread-msg-head">
@@ -1883,6 +2119,7 @@
               ${renderTypePill(m.msg_type)}
               ${renderPriorityPill(m.priority)}
               ${m.needs_reply ? `<span class="pill pill-expects">待回复</span>` : m.is_replied && !m.is_acked ? `<span class="pill">已回复 · 待确认</span>` : ""}
+              ${readToggleBtn}
               ${
                 m.is_acked
                   ? `<span class="pill pill-acked" title="已确认">&#10003; 已确认</span>`
@@ -1929,8 +2166,8 @@
         if (required) return guideReply(ctx, required);
       }
       if (ctx.peers) {
-        const flag = patch.archive ? "archive" : patch.ack ? "ack" : "read";
-        for (const id of msgIds) await mail.request(ctx.id, "mark", { id, flag, identity: ctx.me });
+        const flag = patch.archive ? "archive" : patch.ack ? "ack" : (patch.read === false ? "unread" : "read");
+        await mail.request(ctx.id, "mark", { ids: msgIds, flag, identity: ctx.me });
       } else await apiRequest("/api/messages/state", {
         method: "POST",
         body: { agent: ctx.me, msg_ids: msgIds, ...patch },
@@ -2079,6 +2316,7 @@
           reply_to: latest.id || null,
           priority: $("reply-priority").value || "normal",
           expects_reply: $("reply-expects").checked,
+          mark_read_reply_to: true,
           repo: latest.repo || first.repo || "",
           branch: latest.branch || first.branch || "",
           commit: "",
@@ -2102,6 +2340,536 @@
       btn.disabled = false;
       btn.textContent = "发送回复";
     }
+  }
+
+  async function markVisibleListAllRead() {
+    const unreadItems = state.messages.filter(m => !m.isolated && !m.is_read);
+    if (!unreadItems.length) return;
+    const btn = $("btn-mark-all-read");
+    if (btn) btn.disabled = true;
+    try {
+      const byStore = new Map();
+      for (const m of unreadItems) {
+        const sid = m.store_id || "internal";
+        if (!byStore.has(sid)) byStore.set(sid, []);
+        byStore.get(sid).push(m);
+      }
+      for (const [sid, items] of byStore.entries()) {
+        const ctx = mail.context(sid, state.persona);
+        if (state.mailView === "all") {
+          const tids = dedupeList(items.map(x => x.thread_id || x.id));
+          for (const tid of tids) {
+            await fetchThread(ctx, tid, tid, true);
+          }
+        } else {
+          const ids = dedupeList(items.map(x => x.id));
+          if (ctx.peers) {
+            await mail.request(ctx.id, "mark", { ids, flag: "read", identity: ctx.me });
+          } else {
+            await apiRequest("/api/messages/state", {
+              method: "POST",
+              body: { agent: ctx.me, msg_ids: ids, read: true },
+            });
+          }
+        }
+      }
+      showToast("已将当前列表未读邮件标为已读", "success", 2200);
+      await Promise.all([loadOverview(), loadMessages({ keepCount: true })]);
+      if (state.selectedThreadId) {
+        await openThread(state.selectedThreadId, state.selectedMsgId, { markRead: false });
+      }
+    } catch (err) {
+      showToast(`标为已读失败 · ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Person-Grouped Chat & @all Group Chat View
+  // --------------------------------------------------------------------------
+  async function loadChatContacts({ silent = false } = {}) {
+    const ticket = ++chatListTicket, id = mail.id, mode = state.chat.mode;
+    try {
+      const data = id === "internal"
+        ? await apiRequest(`/api/chat/contacts${qs({ agent: state.persona, mode, auto_read_replied: "true" })}`)
+        : await mail.request(id, "chat-contacts", { mode, auto_read_replied: true });
+      if (ticket !== chatListTicket || id !== mail.id || mode !== state.chat.mode) return;
+      state.chat.contacts = Array.isArray(data.contacts) ? data.contacts : [];
+      const totalUnread = state.chat.contacts
+        .filter(c => c.kind !== "broadcast_channel")
+        .reduce((sum, c) => sum + Number(c.unread_count || 0), 0);
+      if (mode === "groups") {
+        const bcastUnread = state.chat.contacts.find(c => c.kind === "broadcast_channel")?.unread_count || 0;
+        setBadge("count-group-unread", Math.max(totalUnread, bcastUnread), false);
+      } else {
+        setBadge("count-chat-unread", totalUnread, false);
+      }
+      renderChatContacts();
+      if (!state.chat.selectedPersonKey && desktop.matches && state.chat.contacts.length && (state.section === "chat" || state.section === "groups")) {
+        const first = state.chat.contacts[0];
+        openChatContact(first.store_id || "internal", first.person_key, { markRead: false, scrollToBottom: true });
+      }
+    } catch (err) {
+      if (!silent) showToast(`加载聊天列表失败 · ${err.message}`, "error");
+    }
+  }
+
+  function filteredChatContacts() {
+    const q = state.chat.filterQ.trim().toLowerCase();
+    return state.chat.contacts.filter((c) => {
+      if (state.chat.filterUnread && !(c.unread_count > 0)) return false;
+      if (!q) return true;
+      const hay = [
+        c.display_name,
+        c.person_key,
+        ...(c.agents || []),
+        ...(c.broadcast_tags || []),
+        ...(c.topics || []),
+        c.last_preview || "",
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function renderChatContacts() {
+    const container = $("chat-contact-list");
+    if (!container) return;
+    const rows = filteredChatContacts();
+    const isGroups = state.chat.mode === "groups";
+    $("chat-contact-count").textContent = isGroups ? `${rows.length} 个群聊` : `${rows.length} 位联系人`;
+    $("chat-filter-unread").setAttribute("aria-pressed", String(state.chat.filterUnread));
+
+    if (!rows.length) {
+      container.innerHTML = `<div class="list-empty-state"><p>${state.chat.contacts.length ? "没有匹配的联系人" : (isGroups ? "暂无 @all 或多人临时群聊" : "暂无联系人")}</p></div>`;
+      return;
+    }
+
+    container.innerHTML = rows.map((c) => {
+      const sid = c.store_id || "internal";
+      const selected = state.chat.selectedStoreId === sid && state.chat.selectedPersonKey === c.person_key;
+      const unread = Number(c.unread_count || 0);
+      const kind = c.kind || "direct";
+      const initial = kind === "broadcast_channel"
+        ? "@"
+        : kind === "group_thread"
+          ? "#"
+          : String.fromCodePoint((c.display_name || "?").codePointAt(0)).toUpperCase();
+      const info = kind === "broadcast_channel" || kind === "group_thread"
+        ? { className: "agent-agy", styleAttr: "" }
+        : getAgentStyle(c.display_name || c.person_key);
+      const agentsCount = (c.agents || []).length;
+      const kindBadge = kind === "broadcast_channel"
+        ? `<span class="pill pill-type-handoff">全员广播</span>`
+        : kind === "group_thread"
+          ? ((c.broadcast_tags && c.broadcast_tags.length)
+              ? c.broadcast_tags.slice(0, 2).map(t => `<span class="pill pill-type-plan">${escapeHtml(t)}</span>`).join("")
+              : `<span class="pill pill-type-plan">${c.participant_count || agentsCount} 人群</span>`)
+          : (c.message_count === 0 && c.other_count > 0
+              ? `<span class="pill pill-type-neutral">含 ${c.other_count} 条他人动态</span>`
+              : "");
+      const preview = c.last_preview
+        ? `${c.last_sender ? `<strong>${escapeHtml(c.last_sender.split("@")[0])}: </strong>` : ""}${escapeHtml(c.last_preview)}`
+        : (kind === "broadcast_channel" ? "点击发起 @all 全员消息" : "还没有往来消息，点此发起对话");
+      return `
+        <div class="msg-card chat-contact-card ${unread > 0 ? "unread" : ""} ${selected ? "selected" : ""} ${c.pinned ? "chat-contact-pinned" : ""}"
+             role="option" tabindex="0" aria-selected="${selected ? "true" : "false"}"
+             data-chat-store="${escapeHtml(sid)}" data-chat-person="${escapeHtml(c.person_key)}">
+          ${unread > 0 ? `<span class="msg-card-unread-dot" title="${unread} 条未读"></span>` : ""}
+          <div class="msg-card-top">
+            <div class="chat-contact-title">
+              <span class="chat-avatar ${info.className}" ${info.styleAttr}>${escapeHtml(initial)}</span>
+              <span class="chat-contact-name">${escapeHtml(c.display_name)}</span>
+              ${kind === "direct" && agentsCount > 1 ? `<span class="chat-subagent-count" title="${escapeHtml((c.agents || []).join(", "))}">${agentsCount} Agent</span>` : ""}
+            </div>
+            <div class="chat-contact-right">
+              ${c.last_message_at ? `<span class="msg-time">${escapeHtml(relativeTime(c.last_message_at))}</span>` : ""}
+              ${unread > 0 ? `<span class="chat-unread-badge">${unread}</span>` : ""}
+            </div>
+          </div>
+          <div class="msg-preview">${preview}</div>
+          <div class="msg-tags">
+            ${mail.id === "all" ? `<span class="pill mb-source">${escapeHtml(mail.name(sid))}</span>` : ""}
+            ${kindBadge}
+            ${kind !== "group_thread" ? (c.topics || []).slice(0, 2).map(t => `<span class="pill pill-type-neutral">#${escapeHtml(t)}</span>`).join("") : ""}
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  async function openChatContact(storeId, personKey, { markRead = true, scrollToBottom = true } = {}) {
+    const sid = storeId || "internal";
+    if (!personKey) return;
+    const switching = state.chat.selectedStoreId !== sid || state.chat.selectedPersonKey !== personKey;
+    state.chat.selectedStoreId = sid;
+    state.chat.selectedPersonKey = personKey;
+    if (switching) {
+      state.chat.topicMode = personKey === "group:all" ? "new" : "continue";
+      state.chat.scope = "me";
+      $("chat-subject-input").value = "";
+      $("chat-body").value = "";
+    }
+    $("view-chat").classList.add("mobile-detail-open");
+    renderChatContacts();
+    const ticket = ++chatDetailTicket;
+    try {
+      const ctx = mail.context(sid, state.persona);
+      const data = sid === "internal"
+        ? await apiRequest(`/api/chat/messages${qs({
+            agent: ctx.me,
+            person: personKey,
+            limit: 40,
+            mark_read: markRead ? "true" : "false",
+            auto_read_replied: "true",
+            scope: state.chat.scope,
+          })}`)
+        : await mail.request(sid, "chat-messages", {
+            identity: ctx.me,
+            person: personKey,
+            limit: 40,
+            mark_read: Boolean(markRead),
+            auto_read_replied: true,
+            scope: state.chat.scope,
+          });
+      if (ticket !== chatDetailTicket) return;
+      state.chat.detail = data;
+      renderChatDetail({ scrollToBottom });
+      if (markRead) {
+        loadChatContacts({ silent: true }).catch(() => {});
+        loadOverview().catch(() => {});
+      }
+    } catch (err) {
+      if (ticket === chatDetailTicket) showToast(`加载聊天记录失败 · ${err.message}`, "error");
+    }
+  }
+
+  async function loadOlderChatMessages() {
+    const detail = state.chat.detail;
+    if (!detail || !detail.has_more_older || !detail.oldest_id || state.chat.loadingOlder) return;
+    state.chat.loadingOlder = true;
+    const sid = state.chat.selectedStoreId || "internal";
+    const ctx = mail.context(sid, state.persona);
+    const listEl = $("chat-messages");
+    const prevHeight = listEl ? listEl.scrollHeight : 0;
+    try {
+      const older = sid === "internal"
+        ? await apiRequest(`/api/chat/messages${qs({
+            agent: ctx.me,
+            person: state.chat.selectedPersonKey,
+            limit: 40,
+            before_id: detail.oldest_id,
+            mark_read: "false",
+            auto_read_replied: "true",
+            scope: state.chat.scope,
+          })}`)
+        : await mail.request(sid, "chat-messages", {
+            identity: ctx.me,
+            person: state.chat.selectedPersonKey,
+            limit: 40,
+            before_id: detail.oldest_id,
+            mark_read: false,
+            auto_read_replied: true,
+            scope: state.chat.scope,
+          });
+      const existing = new Set(detail.messages.map(m => m.id));
+      const prepend = (older.messages || []).filter(m => !existing.has(m.id));
+      detail.messages = [...prepend, ...detail.messages];
+      detail.has_more_older = Boolean(older.has_more_older);
+      detail.oldest_id = older.oldest_id || detail.oldest_id;
+      renderChatDetail({ scrollToBottom: false });
+      if (listEl) listEl.scrollTop = listEl.scrollHeight - prevHeight;
+    } catch (err) {
+      showToast(`加载历史消息失败 · ${err.message}`, "error");
+    } finally {
+      state.chat.loadingOlder = false;
+    }
+  }
+
+  function renderChatDetail({ scrollToBottom = false } = {}) {
+    const detail = state.chat.detail;
+    if (!detail) {
+      $("chat-empty-state").hidden = false;
+      $("chat-active-shell").hidden = true;
+      return;
+    }
+    $("chat-empty-state").hidden = true;
+    $("chat-active-shell").hidden = false;
+
+    const sid = detail.store_id || state.chat.selectedStoreId || "internal";
+    const ctx = mail.context(sid, state.persona);
+    const kind = detail.kind || "direct";
+    const agents = detail.agents || [];
+    $("chat-peer-name").textContent = detail.display_name || detail.person_key;
+    $("chat-msg-count").textContent = `${detail.total || detail.messages.length} 条消息`;
+
+    const chips = [];
+    if (sid !== "internal") chips.push(`<span class="pill mb-source">${escapeHtml(mail.name(sid))}</span>`);
+    if (kind === "pair") chips.push(`<span class="pill pill-type-neutral">成员间对话</span>`);
+    for (const bt of detail.broadcast_tags || []) {
+      chips.push(`<span class="pill pill-type-plan">${escapeHtml(bt)}</span>`);
+    }
+    for (const a of (detail.participants || agents)) {
+      chips.push(`<span class="chat-subagent-chip" data-pick-target="${escapeHtml(a)}" title="点此切换发信目标为 ${escapeHtml(a)}">${escapeHtml(a)}</span>`);
+    }
+    $("chat-peer-agents").innerHTML = chips.join("");
+
+    const sel = $("chat-target-select");
+    const prevTarget = sel.value;
+    const validTargets = ctx.peers ? agents.filter(a => ctx.peers.includes(a)) : agents;
+    const targetChoices = validTargets.length ? validTargets : (agents.length ? agents : [detail.default_target || detail.person_key]);
+    sel.innerHTML = targetChoices.map(a => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join("");
+    sel.value = targetChoices.includes(prevTarget) ? prevTarget : (detail.default_target && targetChoices.includes(detail.default_target) ? detail.default_target : targetChoices[0]);
+
+    const readOnly = sid !== "internal" && mail.observed(sid);
+    $("btn-chat-send").disabled = readOnly || state.chat.sending;
+    $("chat-body").disabled = readOnly;
+    $("chat-send-note").hidden = !readOnly;
+    if (readOnly) {
+      $("chat-send-note").textContent = "该邮箱为本机只读，可浏览与标记已读，不可发信。";
+    }
+
+    const scopeBtn = $("btn-chat-scope");
+    if (scopeBtn) {
+      const otherCount = Number(detail.other_count || 0);
+      const showScope = kind === "direct" && otherCount > 0;
+      scopeBtn.hidden = !showScope;
+      if (showScope) {
+        const isAll = state.chat.scope === "all";
+        scopeBtn.setAttribute("aria-pressed", String(isAll));
+        scopeBtn.textContent = isAll ? `含他人往来 (+${otherCount})` : `看TA全部动态 (+${otherCount})`;
+        scopeBtn.title = isAll ? "点此切回仅看与我往来的消息" : "点此展开该联系人与其他成员的来往邮件";
+      }
+    }
+
+    const hasAnyMsg = (detail.messages || []).length > 0;
+    const isNewTopic = state.chat.topicMode === "new" || !hasAnyMsg || kind === "broadcast_channel";
+    $("chat-topic-mode").setAttribute("aria-pressed", String(isNewTopic));
+    $("chat-topic-mode").textContent = isNewTopic ? "新话题" : "延续话题";
+    $("chat-subject-input").hidden = !isNewTopic;
+    $("chat-as-hint").innerHTML = `从 ${renderAgentBadge(ctx.me, "agent-sm")} 发送`;
+
+    const hasUnreadPeer = (detail.messages || []).some(m => m.side === "peer" && !m.is_other_peer && !m.is_read);
+    const hasPeer = (detail.messages || []).some(m => m.side === "peer" && !m.is_other_peer);
+    $("btn-chat-mark-read").disabled = !hasUnreadPeer;
+    $("btn-chat-mark-unread").disabled = !hasPeer;
+
+    const listEl = $("chat-messages");
+    const olderHtml = detail.has_more_older
+      ? `<div class="chat-load-older-wrap"><button type="button" class="btn btn-subtle btn-xs" id="btn-chat-load-older">加载更早消息</button></div>`
+      : "";
+    if (!detail.messages.length) {
+      const otherHint = kind === "direct" && detail.other_count > 0
+        ? `<button type="button" class="btn btn-subtle btn-xs" id="btn-chat-show-other">查看 TA 与其他人的 ${detail.other_count} 条往来</button>`
+        : "";
+      listEl.innerHTML = `<div class="list-empty-state"><p>和 ${escapeHtml(detail.display_name)} 还没有直接往来消息，直接在下方发第一条吧。</p>${otherHint}</div>`;
+      const showOtherBtn = $("btn-chat-show-other");
+      if (showOtherBtn) {
+        showOtherBtn.addEventListener("click", () => {
+          state.chat.scope = "all";
+          openChatContact(sid, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: true });
+        });
+      }
+      return;
+    }
+
+    let lastTopic = "";
+    const bubblesHtml = detail.messages.map((m) => {
+      const isMe = m.side === "me";
+      const topic = m.topic || m.subject || "（无主题）";
+      const topicDivider = topic !== lastTopic
+        ? `<div class="chat-topic-divider"><button type="button" class="chat-topic-btn" data-open-thread-store="${escapeHtml(sid)}" data-open-thread-id="${escapeHtml(m.thread_id || m.id)}" data-open-msg-id="${escapeHtml(m.id)}" title="在邮件视图中打开完整线程"># ${escapeHtml(topic)} &#8599;</button></div>`
+        : "";
+      lastTopic = topic;
+
+      const bodyHtml = renderMarkdown(m.body || "", sid !== "internal");
+      const toList = Array.isArray(m.to) ? m.to.join(", ") : "";
+      const bcastJump = kind === "direct" && m.is_broadcast
+        ? `<button type="button" class="pill pill-plan-link" data-jump-group-thread="${escapeHtml(m.thread_id || m.id)}" data-jump-group-store="${escapeHtml(sid)}" title="在「群聊 @all」页面查看此广播群聊">@all 群聊 &#8599;</button>`
+        : "";
+      const otherTag = m.is_other_peer ? `<span class="pill pill-type-neutral">与他人往来</span>` : "";
+      const readPill = m.is_other_peer
+        ? `<span class="chat-status-note">旁观记录</span>`
+        : isMe
+          ? `<span class="chat-status-note">${m.pending ? "待同步" : "已发送"}</span>`
+          : `<button type="button" class="chat-read-toggle ${m.is_read ? "is-read" : "is-unread"}"
+               data-chat-toggle-read="${escapeHtml(m.id)}" data-chat-target-read="${m.is_read ? "false" : "true"}"
+               title="${m.is_read ? "点击标回未读" : "点击标为已读"}">${
+                 m.is_read
+                   ? (m.replied_by_agent ? "&#10003; Agent已回复·已读" : m.is_replied ? "&#10003; 已回复·已读" : "&#10003; 已读")
+                   : "&#9679; 未读 · 标已读"
+               }</button>`;
+      const coords = renderCodeCoordinates({
+        store_id: sid,
+        repo: m.repo || "",
+        branch: m.branch || "",
+        commit: m.commit || "",
+        touched_files: Array.isArray(m.touched_files) ? m.touched_files : [],
+        refs: Array.isArray(m.refs) ? m.refs : [],
+      });
+      return `
+        ${topicDivider}
+        <div class="chat-bubble-row ${isMe ? "chat-bubble-me" : "chat-bubble-peer"}">
+          <div class="chat-bubble ${!m.is_other_peer && !m.is_read ? "unread" : ""}">
+            <div class="chat-bubble-head">
+              ${renderAgentBadge(m.from || m.from_agent, "agent-sm")}
+              ${toList ? `<span class="chat-arrow">&rarr; ${escapeHtml(toList)}</span>` : ""}
+              ${renderTypePill(m.type || m.msg_type || "note")}
+              ${bcastJump}
+              ${otherTag}
+            </div>
+            <div class="chat-bubble-body markdown-body">${bodyHtml}</div>
+            ${coords}
+            <div class="chat-bubble-foot">
+              <span title="${escapeHtml(formatExactTime(m.created_at))}">${escapeHtml(relativeTime(m.created_at))}</span>
+              ${readPill}
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+
+    listEl.innerHTML = olderHtml + bubblesHtml;
+    const olderBtn = $("btn-chat-load-older");
+    if (olderBtn) olderBtn.addEventListener("click", loadOlderChatMessages);
+    if (scrollToBottom) {
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+  }
+
+  async function toggleChatMessagesRead(msgIds, targetRead, toastText) {
+    const detail = state.chat.detail;
+    if (!detail || !msgIds.length) return;
+    const sid = detail.store_id || state.chat.selectedStoreId || "internal";
+    const ctx = mail.context(sid, state.persona);
+    try {
+      if (ctx.peers) {
+        await mail.request(ctx.id, "mark", {
+          ids: msgIds,
+          flag: targetRead ? "read" : "unread",
+          identity: ctx.me,
+        });
+      } else {
+        await apiRequest("/api/messages/state", {
+          method: "POST",
+          body: { agent: ctx.me, msg_ids: msgIds, read: Boolean(targetRead) },
+        });
+      }
+      if (toastText) showToast(toastText, "success", 2000);
+      await Promise.all([
+        openChatContact(sid, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: false }),
+        loadChatContacts({ silent: true }),
+        loadOverview(),
+      ]);
+    } catch (err) {
+      showToast(`更新已读状态失败 · ${err.message}`, "error");
+    }
+  }
+
+  function findCompatibleReplyParent(messages, me, targetAgent, isExternal) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      const from = m.from || m.from_agent || "";
+      const to = Array.isArray(m.to) ? m.to : [];
+      if (!isExternal) {
+        if (from === targetAgent || to.includes(targetAgent)) return m;
+        continue;
+      }
+      const pairMatch = (from === targetAgent && to.length === 1 && to[0] === me) ||
+        (from === me && to.length === 1 && to[0] === targetAgent);
+      const broadcastFromPeer = from === targetAgent && to.length === 1 && (to[0] === "all" || to[0].startsWith("#") || to[0].startsWith("all@"));
+      if (pairMatch || broadcastFromPeer) return m;
+    }
+    return null;
+  }
+
+  async function handleChatSend(e) {
+    e.preventDefault();
+    const detail = state.chat.detail;
+    if (!detail || state.chat.sending) return;
+    const sid = detail.store_id || state.chat.selectedStoreId || "internal";
+    if (sid !== "internal" && mail.observed(sid)) return;
+
+    const body = $("chat-body").value.trim();
+    const targetAgent = $("chat-target-select").value;
+    const msgType = $("chat-type-select").value || "note";
+    if (!body) {
+      showToast("请先输入消息内容", "warn");
+      $("chat-body").focus();
+      return;
+    }
+    if (!targetAgent) {
+      showToast("请选择目标 Agent", "warn");
+      return;
+    }
+
+    const ctx = mail.context(sid, state.persona);
+    const isExternal = Boolean(ctx.peers);
+    const isBroadcastTarget = /^(all|\*|@all|all@all|human@all|agents@all|#)/i.test(targetAgent) || targetAgent.toLowerCase().endsWith("@all");
+    const forceNew = state.chat.topicMode === "new" || detail.kind === "broadcast_channel" || (isExternal && isBroadcastTarget);
+    const parent = forceNew
+      ? null
+      : (detail.kind === "group_thread" && !isExternal && (detail.messages || []).length
+          ? detail.messages[detail.messages.length - 1]
+          : findCompatibleReplyParent(detail.messages || [], ctx.me, targetAgent, isExternal));
+    let subject = $("chat-subject-input").value.trim();
+    if (!parent && !subject) {
+      const lastTopic = (detail.messages || []).length ? (detail.messages[detail.messages.length - 1].topic || "") : "";
+      subject = (detail.kind === "broadcast_channel" ? "" : lastTopic) || `群聊 · ${targetAgent}`;
+    }
+
+    state.chat.sending = true;
+    const btn = $("btn-chat-send");
+    btn.disabled = true;
+    btn.textContent = "发送中…";
+    try {
+      if (isExternal) {
+        const res = await mail.send(ctx, {
+          to: targetAgent,
+          subject: parent ? (parent.subject || subject).replace(/^(Re:\s*)?/i, "Re: ") : subject,
+          reply_to: parent ? parent.id : null,
+          type: msgType,
+          body,
+          expects_reply: msgType === "question" || msgType === "handoff",
+        });
+        showDelivery(ctx, res);
+      } else {
+        await apiRequest("/api/messages", {
+          method: "POST",
+          body: {
+            from_agent: ctx.me,
+            to: [targetAgent],
+            subject: parent ? (parent.subject || subject).replace(/^(Re:\s*)?/i, "Re: ") : subject,
+            body,
+            msg_type: msgType,
+            thread_id: parent ? (parent.thread_id || parent.id) : null,
+            reply_to: parent ? parent.id : null,
+            expects_reply: msgType === "question" || msgType === "handoff",
+            mark_read_reply_to: true,
+          },
+        });
+        showToast("已发送", "success", 1800);
+      }
+      $("chat-body").value = "";
+      $("chat-subject-input").value = "";
+      state.chat.topicMode = "continue";
+      await openChatContact(sid, state.chat.selectedPersonKey, { markRead: true, scrollToBottom: true });
+      await Promise.allSettled([loadChatContacts({ silent: true }), loadOverview()]);
+    } catch (err) {
+      showToast(`发送失败 · ${err.message}`, "error", 5000);
+    } finally {
+      state.chat.sending = false;
+      btn.disabled = false;
+      btn.textContent = "发送";
+    }
+  }
+
+  function jumpToThreadFromChat(storeId, threadId, msgId) {
+    const sid = storeId || "internal";
+    if (mail.id !== "all" && mail.id !== sid) {
+      switchMailbox(sid);
+    }
+    state.mailView = "all";
+    navigate("mail:all");
+    openThread(threadId, msgId, { markRead: true, source: sid, focusMsgId: msgId });
   }
 
   // --------------------------------------------------------------------------
@@ -3291,6 +4059,11 @@
       if (state.selectedThreadId) {
         tasks.push(openThread(state.selectedThreadId, state.selectedMsgId, { markRead }));
       }
+    } else if (state.section === "chat" || state.section === "groups") {
+      tasks.push(loadChatContacts({ silent: true }));
+      if (state.chat.selectedPersonKey) {
+        tasks.push(openChatContact(state.chat.selectedStoreId, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: false }));
+      }
     } else if (state.section === "plans") {
       tasks.push(loadPlans());
     } else if (state.section === "peers") {
@@ -3307,7 +4080,7 @@
     updatePollIndicator("syncing");
     try {
       let revision = "";
-      if (state.section === "mail" && !window.amFixture) {
+      if ((state.section === "mail" || state.section === "chat" || state.section === "groups") && !window.amFixture) {
         const res = await apiRequest("/api/mail-revision").catch(() => null);
         revision = res?.revision || "";
         if (revision && revision === lastRevision && Date.now() - lastCheck < 60000) return;
@@ -3315,7 +4088,7 @@
       await loadOverview();
       if (!typing) {
         if (state.section === "mail") {
-          await loadMessages();
+          await loadMessages({ keepCount: true });
           // Only refresh thread messages list silently if user isn't typing in reply box
           if (state.selectedThreadId && replyContext && !mail.sending.size) {
             const ctx = replyContext, stamp = detailTicket;
@@ -3328,6 +4101,13 @@
               state.threadMessages = incoming;
               renderThreadDetail({ scrollToBottom: false });
             }
+          }
+          lastRevision = revision;
+          lastCheck = Date.now();
+        } else if (state.section === "chat" || state.section === "groups") {
+          await loadChatContacts({ silent: true });
+          if (state.chat.selectedPersonKey && !state.chat.sending) {
+            await openChatContact(state.chat.selectedStoreId, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: false });
           }
           lastRevision = revision;
           lastCheck = Date.now();
@@ -3475,6 +4255,7 @@
     $("mail-search-input").addEventListener("input", (e) => {
       state.filters.q = e.target.value;
       $("btn-search-clear").hidden = !state.filters.q;
+      syncQuickChipStates();
       clearTimeout(searchDebounce);
       searchDebounce = setTimeout(() => loadMessages(), 200);
     });
@@ -3482,8 +4263,18 @@
     $("btn-search-clear").addEventListener("click", () => {
       state.filters.q = "";
       $("mail-search-input").value = "";
+      syncQuickChipStates();
       loadMessages();
     });
+
+    const quickChipsEl = $("search-quick-chips");
+    if (quickChipsEl) {
+      quickChipsEl.addEventListener("click", (e) => {
+        const chip = e.target.closest("[data-search-token]");
+        if (!chip) return;
+        toggleSearchToken(chip.dataset.searchToken);
+      });
+    }
 
     $("filter-type").addEventListener("change", (e) => {
       state.filters.type = e.target.value;
@@ -3501,6 +4292,108 @@
     });
 
     $("btn-clear-filters").addEventListener("click", clearMailFilters);
+    const markAllReadBtn = $("btn-mark-all-read");
+    if (markAllReadBtn) markAllReadBtn.addEventListener("click", markVisibleListAllRead);
+
+    // Chat view controls
+    $("btn-refresh-chat").addEventListener("click", () => {
+      loadChatContacts();
+      if (state.chat.selectedPersonKey) {
+        openChatContact(state.chat.selectedStoreId, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: false });
+      }
+    });
+    $("chat-search-input").addEventListener("input", (e) => {
+      state.chat.filterQ = e.target.value;
+      renderChatContacts();
+    });
+    $("btn-new-group-chat").addEventListener("click", async () => {
+      const sid = mail.id;
+      if (sid === "all" || mail.observed(sid)) return;
+      state.chat.topicMode = "new";
+      await openChatContact(sid, "group:all", { markRead: false, scrollToBottom: true });
+      state.chat.topicMode = "new";
+      renderChatDetail({ scrollToBottom: true });
+      $("chat-subject-input").focus();
+    });
+    $("btn-chat-scope").addEventListener("click", () => {
+      if (!state.chat.selectedPersonKey) return;
+      state.chat.scope = state.chat.scope === "all" ? "me" : "all";
+      openChatContact(state.chat.selectedStoreId, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: true });
+    });
+    $("chat-filter-unread").addEventListener("click", () => {
+      state.chat.filterUnread = !state.chat.filterUnread;
+      renderChatContacts();
+    });
+    $("chat-contact-list").addEventListener("click", (e) => {
+      const card = e.target.closest("[data-chat-person]");
+      if (!card) return;
+      openChatContact(card.dataset.chatStore, card.dataset.chatPerson, { markRead: true, scrollToBottom: true });
+    });
+    $("chat-contact-list").addEventListener("keydown", (e) => {
+      if (e.target.matches("[data-chat-person]") && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
+    $("btn-chat-back").addEventListener("click", () => {
+      $("view-chat").classList.remove("mobile-detail-open");
+    });
+    $("btn-chat-refresh").addEventListener("click", () => {
+      if (state.chat.selectedPersonKey) {
+        openChatContact(state.chat.selectedStoreId, state.chat.selectedPersonKey, { markRead: false, scrollToBottom: false });
+      }
+    });
+    $("btn-chat-mark-read").addEventListener("click", () => {
+      const msgs = state.chat.detail?.messages || [];
+      const ids = msgs.filter(m => m.side === "peer" && !m.is_read).map(m => m.id);
+      if (ids.length) toggleChatMessagesRead(ids, true, "已将对方消息全部标为已读");
+    });
+    $("btn-chat-mark-unread").addEventListener("click", () => {
+      const msgs = state.chat.detail?.messages || [];
+      const lastPeer = [...msgs].reverse().find(m => m.side === "peer");
+      if (lastPeer) toggleChatMessagesRead([lastPeer.id], false, "已将最新来信标回未读");
+    });
+    $("chat-peer-agents").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-pick-target]");
+      if (!chip) return;
+      const sel = $("chat-target-select");
+      if (Array.from(sel.options).some(o => o.value === chip.dataset.pickTarget)) {
+        sel.value = chip.dataset.pickTarget;
+        showToast(`发信目标已切换为 ${chip.dataset.pickTarget}`, "info", 1500);
+      }
+    });
+    $("chat-messages").addEventListener("click", (e) => {
+      const groupJump = e.target.closest("[data-jump-group-thread]");
+      if (groupJump) {
+        const sid = groupJump.dataset.jumpGroupStore || state.chat.selectedStoreId || "internal";
+        const tid = groupJump.dataset.jumpGroupThread;
+        navigate("groups");
+        openChatContact(sid, "thread:" + tid, { markRead: true, scrollToBottom: true });
+        return;
+      }
+      const toggleBtn = e.target.closest("[data-chat-toggle-read]");
+      if (toggleBtn) {
+        const targetRead = toggleBtn.dataset.chatTargetRead === "true";
+        toggleChatMessagesRead([toggleBtn.dataset.chatToggleRead], targetRead, targetRead ? "已标为已读" : "已标回未读");
+        return;
+      }
+      const topicBtn = e.target.closest("[data-open-thread-id]");
+      if (topicBtn) {
+        jumpToThreadFromChat(topicBtn.dataset.openThreadStore, topicBtn.dataset.openThreadId, topicBtn.dataset.openMsgId);
+      }
+    });
+    $("chat-topic-mode").addEventListener("click", () => {
+      state.chat.topicMode = state.chat.topicMode === "new" ? "continue" : "new";
+      renderChatDetail({ scrollToBottom: false });
+      if (state.chat.topicMode === "new") $("chat-subject-input").focus();
+    });
+    $("chat-body").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        $("chat-form").requestSubmit();
+      }
+    });
+    $("chat-form").addEventListener("submit", handleChatSend);
 
     // Mail list click delegation
     $("mail-list").addEventListener("keydown", (e) => {
@@ -3510,6 +4403,12 @@
       }
     });
     $("mail-list").addEventListener("click", (e) => {
+      const withBadge = e.target.closest("[data-filter-with]");
+      if (withBadge) {
+        e.stopPropagation();
+        toggleSearchToken("with:" + withBadge.dataset.filterWith);
+        return;
+      }
       const planJump = e.target.closest("[data-jump-plan]");
       if (planJump) {
         e.stopPropagation();
@@ -3518,7 +4417,11 @@
       }
       const card = e.target.closest(".msg-card");
       if (card) {
-        openThread(card.dataset.threadId, card.dataset.msgId, { markRead: true, source: card.dataset.storeId });
+        openThread(card.dataset.threadId, card.dataset.msgId, {
+          markRead: true,
+          source: card.dataset.storeId,
+          focusMsgId: card.dataset.matchedMsgId || "",
+        });
       }
     });
 
@@ -3536,9 +4439,20 @@
     });
 
     $("btn-thread-read").addEventListener("click", () => {
-      const ids = state.threadMessages.filter((m) => !m.is_read).map((m) => m.id);
-      if (!ids.length) return;
-      updateMessagesState(ids, { read: true }, "已标为已读");
+      const action = $("btn-thread-read").dataset.readAction || "read";
+      if (action === "unread") {
+        const me = replyContext?.me || state.persona;
+        const incomingIds = state.threadMessages
+          .filter((m) => m.from_agent !== me || m.to.includes(me))
+          .map((m) => m.id);
+        const ids = incomingIds.length ? [incomingIds[incomingIds.length - 1]] : state.threadMessages.map(m => m.id);
+        if (!ids.length) return;
+        updateMessagesState(ids, { read: false }, "已标回未读");
+      } else {
+        const ids = state.threadMessages.filter((m) => !m.is_read).map((m) => m.id);
+        if (!ids.length) return;
+        updateMessagesState(ids, { read: true }, "已标为已读");
+      }
     });
 
     $("btn-thread-ack").addEventListener("click", () => {
@@ -3611,6 +4525,15 @@
         if (txt && navigator.clipboard) {
           navigator.clipboard.writeText(txt).then(() => showToast(`已复制 ${txt}`, "info", 1600));
         }
+        return;
+      }
+
+      // Per-message Read / Unread toggle button
+      const msgReadBtn = e.target.closest("[data-msg-read-toggle]");
+      if (msgReadBtn) {
+        const id = msgReadBtn.dataset.msgReadToggle;
+        const targetRead = msgReadBtn.dataset.targetRead === "true";
+        if (id) updateMessagesState([id], { read: targetRead }, targetRead ? "已标为已读" : "已标回未读");
         return;
       }
 

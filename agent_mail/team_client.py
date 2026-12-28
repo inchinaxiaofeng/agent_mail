@@ -34,6 +34,9 @@ def github_user():
         check=False,  # GitHub SSH returns non-zero for its successful greeting.
         timeout=20,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     match = re.search(
         r"Hi ([a-zA-Z0-9-]+)! You've successfully authenticated",
@@ -113,7 +116,7 @@ def mount(
     if resume:
         # Resume an interrupted bootstrap or renamed repository, never a different mailbox.
         home = mb.location(store_id)
-        meta = json.loads((home / ".agent_mail.json").read_text())
+        meta = json.loads((home / ".agent_mail.json").read_text(encoding="utf-8"))
         mb.require(
             meta.get("external") is True
             and meta["store_id"] == store_id
@@ -189,11 +192,11 @@ def mount(
             if not observe:
                 from .team_signing import account_key
 
-                anchor = json.loads((store.tmp_dir / "verified.json").read_text())
+                anchor = json.loads((store.tmp_dir / "verified.json").read_text(encoding="utf-8"))
                 observe = account_key(username)[1] != anchor["keys"][username]
         mb.validate_members(me, peers, enabled)
         if result["pending"]:
-            queue = json.loads((store.tmp_dir / "outbox.json").read_text())
+            queue = json.loads((store.tmp_dir / "outbox.json").read_text(encoding="utf-8"))
             mb.require(
                 all(store.read_message(mid)["from"] in [me, *enabled] for mid in queue),
                 "Restore local senders before unmounting pending mail",
@@ -246,10 +249,10 @@ def _refresh_remote(alias):
     store = mb.open_box(box)
     transport = Exchange(box, store)
     verified = (
-        json.loads(transport.anchor.read_text()) if transport.anchor.exists() else {}
+        json.loads(transport.anchor.read_text(encoding="utf-8")) if transport.anchor.exists() else {}
     )
     pending = (
-        json.loads(transport.queue.read_text()) if transport.queue.exists() else {}
+        json.loads(transport.queue.read_text(encoding="utf-8")) if transport.queue.exists() else {}
     )
     out = {
         "mailbox": alias,
@@ -285,8 +288,8 @@ def refresh(alias):
         out.update(_route_verified(box, store))
         if set(out["route_states"]) & {"replied", "pending-sync"}:
             # A live reply has its own push, after the original fetch.
-            out["head"] = json.loads(transport.anchor.read_text())["head"]
-            out["pending"] = len(json.loads(transport.queue.read_text()))
+            out["head"] = json.loads(transport.anchor.read_text(encoding="utf-8"))["head"]
+            out["pending"] = len(json.loads(transport.queue.read_text(encoding="utf-8")))
             out["published"] += out["route_states"].get("replied", 0)
     return out
 
@@ -309,7 +312,7 @@ def _local_due(box, live):
     if stamp is None:
         return False
     try:
-        return json.loads((tmp / "last-route.json").read_text()).get("generation") != stamp
+        return json.loads((tmp / "last-route.json").read_text(encoding="utf-8")).get("generation") != stamp
     except (FileNotFoundError, ValueError, AttributeError):
         return True
 

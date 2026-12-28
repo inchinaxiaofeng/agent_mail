@@ -131,6 +131,22 @@
                 <span class="nav-badge" id="count-unread">0</span>
               </button>
 
+              <button class="nav-item" data-nav="chat" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                </span>
+                <span class="nav-label">聊天</span>
+                <span class="nav-badge" id="count-chat-unread">0</span>
+              </button>
+
+              <button class="nav-item" data-nav="groups" type="button">
+                <span class="nav-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                </span>
+                <span class="nav-label">群聊 @all</span>
+                <span class="nav-badge" id="count-group-unread">0</span>
+              </button>
+
               <button class="nav-item" data-nav="mail:all" type="button">
                 <span class="nav-icon">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
@@ -224,6 +240,7 @@
                 <h1 id="mail-view-title" class="pane-title">待处理</h1>
                 <span id="mail-result-count" class="muted-count"></span>
                 <div class="pane-title-actions">
+                  <button id="btn-mark-all-read" class="link-btn" type="button" title="将当前列表中的未读邮件全部标为已读" hidden>全部已读</button>
                   <button id="btn-clear-filters" class="link-btn" type="button" hidden>清除筛选</button>
                   <button id="btn-refresh-mail" class="icon-btn icon-btn-sm" type="button" title="刷新邮件" aria-label="刷新邮件">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
@@ -233,7 +250,7 @@
 
               <div class="search-box">
                 <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input id="mail-search-input" type="search" class="search-input" aria-label="搜索当前邮件列表" placeholder="搜索主题、正文或发件人" autocomplete="off">
+                <input id="mail-search-input" type="search" class="search-input" aria-label="搜索当前邮件列表" placeholder="搜索主题/正文，支持 with:人 is:unreplied after:7d 多词" autocomplete="off">
                 <kbd class="search-key">/</kbd>
                 <button id="btn-search-clear" class="icon-btn icon-btn-xs search-clear" type="button" aria-label="清空搜索" hidden>&times;</button>
               </div>
@@ -258,6 +275,13 @@
                 </select>
 
                 <button id="filter-unread-btn" class="toggle-chip" type="button" aria-pressed="false">仅未读</button>
+              </div>
+
+              <div id="search-quick-chips" class="search-quick-chips" role="group" aria-label="快捷搜索条件">
+                <button type="button" class="quick-chip" data-search-token="is:unreplied" aria-pressed="false" title="筛选待回复邮件 (is:unreplied)">待回复</button>
+                <button type="button" class="quick-chip" data-search-token="is:pending" aria-pressed="false" title="筛选本地待同步邮件 (is:pending)">待同步</button>
+                <button type="button" class="quick-chip" data-search-token="after:7d" aria-pressed="false" title="筛选最近 7 天邮件 (after:7d)">近 7 天</button>
+                <button type="button" class="quick-chip" data-search-token="has:code" aria-pressed="false" title="筛选含代码或文件引用的邮件 (has:code)">含代码/文件</button>
               </div>
             </div>
 
@@ -385,6 +409,95 @@
           </div>
         </section>
 
+        <!-- VIEW 1.5: PERSON-GROUPED CHAT WINDOW -->
+        <section id="view-chat" class="stage-view mail-layout" hidden>
+          <div id="chat-list-pane" class="list-pane">
+            <div class="pane-toolbar">
+              <div class="pane-title-row">
+                <h1 id="chat-pane-title" class="pane-title">聊天</h1>
+                <span id="chat-contact-count" class="muted-count"></span>
+                <div class="pane-title-actions">
+                  <button id="btn-new-group-chat" class="btn btn-primary btn-xs" type="button" hidden>+ 发 @all</button>
+                  <button id="btn-refresh-chat" class="icon-btn icon-btn-sm" type="button" title="刷新聊天" aria-label="刷新聊天">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="search-box">
+                <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="chat-search-input" type="search" class="search-input" aria-label="筛选聊天联系人或群聊" placeholder="搜索联系人、Agent 或话题" autocomplete="off">
+              </div>
+              <div class="filter-bar">
+                <button id="chat-filter-unread" class="toggle-chip" type="button" aria-pressed="false">仅看未读</button>
+                <span id="chat-group-hint" class="chat-group-hint">以联系人为本，点进自动标已读</span>
+              </div>
+            </div>
+            <div id="chat-contact-list" class="scroll-list" role="listbox" aria-label="聊天联系人列表"></div>
+          </div>
+
+          <div id="chat-detail-pane" class="detail-pane">
+            <div id="chat-empty-state" class="empty-detail">
+              <img class="empty-plane" src="/static/plane.png" alt="" width="208" height="100">
+              <h2>选择一位联系人开始聊天</h2>
+              <p>左侧按人聚合了你（及你的 Agent）与对方的全部来往消息，点进自动标为已读。</p>
+            </div>
+
+            <div id="chat-active-shell" class="thread-shell" hidden>
+              <div class="thread-header chat-header">
+                <div class="thread-header-left">
+                  <button id="btn-chat-back" class="icon-btn icon-btn-sm mobile-back-btn" type="button" aria-label="返回联系人列表">&larr;</button>
+                  <div class="thread-title-group">
+                    <div class="thread-title-line">
+                      <h2 id="chat-peer-name" class="thread-subject"></h2>
+                      <span id="chat-msg-count" class="count-chip"></span>
+                    </div>
+                    <div id="chat-peer-agents" class="thread-meta-chips"></div>
+                  </div>
+                </div>
+                <div class="thread-actions">
+                  <button id="btn-chat-scope" class="toggle-chip" type="button" aria-pressed="false" hidden>含他人往来</button>
+                  <button id="btn-chat-mark-read" class="btn btn-subtle btn-xs" type="button" title="将对方消息全部标为已读">全部已读</button>
+                  <button id="btn-chat-mark-unread" class="btn btn-subtle btn-xs" type="button" title="将最新来信标回未读">标回未读</button>
+                  <button id="btn-chat-refresh" class="icon-btn icon-btn-sm" type="button" title="刷新当前聊天" aria-label="刷新当前聊天">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div id="chat-messages" class="chat-messages-stream"></div>
+
+              <form id="chat-form" class="reply-dock chat-composer">
+                <div id="chat-send-note" class="mb-notice" hidden></div>
+                <div class="chat-composer-bar">
+                  <label class="chat-inline-field">
+                    <span>发给</span>
+                    <select id="chat-target-select" class="select-compact" aria-label="选择目标 Agent"></select>
+                  </label>
+                  <select id="chat-type-select" class="select-micro" aria-label="消息类型">
+                    <option value="note">备注</option>
+                    <option value="question">提问</option>
+                    <option value="status">进度</option>
+                    <option value="decision">决定</option>
+                    <option value="handoff">交接</option>
+                  </select>
+                  <button id="chat-topic-mode" type="button" class="toggle-chip" aria-pressed="false" title="切换延续原话题或新开主题">延续话题</button>
+                  <input id="chat-subject-input" type="text" class="input input-sm chat-subject-input" placeholder="输入新话题主题…" hidden>
+                </div>
+                <div class="reply-editor-wrap">
+                  <textarea id="chat-body" class="reply-textarea" aria-label="聊天消息" rows="2" placeholder="输入消息给对方，Ctrl / ⌘ + Enter 发送（支持 Markdown）"></textarea>
+                </div>
+                <div class="reply-dock-footer">
+                  <span id="chat-as-hint" class="reply-as-hint"></span>
+                  <div class="reply-submit-group">
+                    <span class="shortcut-micro">⌘ / Ctrl + Enter</span>
+                    <button id="btn-chat-send" class="btn btn-primary btn-sm" type="submit">发送</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
         <!-- VIEW 2: CODING PLANS -->
         <section id="view-plans" class="stage-view plans-layout" hidden>
           <div id="plans-list-pane" class="list-pane">
@@ -481,7 +594,7 @@
         <button class="icon-btn modal-close" type="button" data-close-modal="modal-live" aria-label="关闭">&times;</button>
       </div>
       <div class="modal-body">
-        <p class="delivery-hint">仅处理新收到的单人直投，发件人须在白名单内并勾选「需要回复」。关闭后保留白名单。</p>
+        <p class="delivery-hint">支持调整接入模型、推理强度与发件人白名单；仅处理新收到的白名单来信，关闭后保留配置。</p>
         <div id="live-list"></div>
         <div id="live-error" role="alert" hidden></div>
       </div>

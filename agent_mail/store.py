@@ -782,27 +782,86 @@ class MailStore:
         safe_node = sanitize_token(node or self.node, fallback="local")
         return self.cursors_dir / f"{safe_agent}__{safe_node}.json"
 
+    def _unread_overrides_path(self) -> Path:
+        return self.tmp_dir / "unread_overrides.json"
+
+    def _load_unread_overrides(self, agent_id: str) -> Set[str]:
+        path = self._unread_overrides_path()
+        if not path.is_file():
+            return set()
+        try:
+            raw = self._read_json(path)
+        except Exception:
+            return set()
+        if not isinstance(raw, dict):
+            return set()
+        vals = raw.get(agent_id)
+        if not isinstance(vals, list):
+            return set()
+        return {str(v) for v in vals if isinstance(v, str) and v}
+
+    def _update_unread_overrides(
+        self,
+        agent_id: str,
+        *,
+        add_ids: Sequence[str] = (),
+        remove_ids: Sequence[str] = (),
+    ) -> None:
+        if not add_ids and not remove_ids:
+            return
+        path = self._unread_overrides_path()
+        data: Dict[str, List[str]] = {}
+        if path.is_file():
+            try:
+                loaded = self._read_json(path)
+                if isinstance(loaded, dict):
+                    data = {
+                        str(k): [str(x) for x in v if isinstance(x, str)]
+                        for k, v in loaded.items()
+                        if isinstance(v, list)
+                    }
+            except Exception:
+                data = {}
+        current = set(data.get(agent_id, []))
+        changed = False
+        for mid in add_ids:
+            if mid not in current:
+                current.add(mid)
+                changed = True
+        for mid in remove_ids:
+            if mid in current:
+                current.discard(mid)
+                changed = True
+        if not changed:
+            return
+        if current:
+            data[agent_id] = sorted(current)
+        else:
+            data.pop(agent_id, None)
+        self._atomic_write_json(path, data)
+
     def _load_merged_cursor(self, agent_id: str) -> Tuple[Set[str], Set[str], Set[str]]:
         read_ids: Set[str] = set()
         acked_ids: Set[str] = set()
         archived_ids: Set[str] = set()
-        if not self.cursors_dir.exists():
-            return read_ids, acked_ids, archived_ids
+        if self.cursors_dir.exists():
+            safe_agent = self._cursor_token(agent_id)
+            for path in self.cursors_dir.glob(f"{safe_agent}__*.json"):
+                try:
+                    state = CursorState.from_dict(self._read_json(path))
+                except Exception:
+                    continue
+                if state.agent_id and state.agent_id != agent_id and sanitize_token(state.agent_id) != safe_agent:
+                    continue
+                read_ids.update(state.read_ids)
+                acked_ids.update(state.acked_ids)
+                archived_ids.update(state.archived_ids)
 
-        safe_agent = self._cursor_token(agent_id)
-        for path in self.cursors_dir.glob(f"{safe_agent}__*.json"):
-            try:
-                state = CursorState.from_dict(self._read_json(path))
-            except Exception:
-                continue
-            if state.agent_id and state.agent_id != agent_id and sanitize_token(state.agent_id) != safe_agent:
-                continue
-            read_ids.update(state.read_ids)
-            acked_ids.update(state.acked_ids)
-            archived_ids.update(state.archived_ids)
-
-        # Acking always implies read in merged state
+        # Acking always implies read unless the user explicitly toggled back to unread locally
         read_ids.update(acked_ids)
+        unread_overrides = self._load_unread_overrides(agent_id)
+        if unread_overrides:
+            read_ids.difference_update(unread_overrides)
         return read_ids, acked_ids, archived_ids
 
     def mark_messages(
@@ -894,6 +953,8 @@ class MailStore:
         for mid in resolved_ids:
             if read or ack:
                 read_set.add(mid)
+            elif read is False:
+                read_set.discard(mid)
             if ack:
                 acked_set.add(mid)
             if archive:
@@ -905,6 +966,10 @@ class MailStore:
         state.updated_at = utc_now_iso()
 
         self._atomic_write_json(cursor_file, state.to_dict())
+        if read or ack:
+            self._update_unread_overrides(clean_agent, remove_ids=resolved_ids)
+        elif read is False:
+            self._update_unread_overrides(clean_agent, add_ids=resolved_ids)
         return state
 
     # ------------------------------------------------------------------
@@ -1276,6 +1341,7 @@ class MailStore:
         thread_id: str,
         agent_id: Optional[str] = None,
         mark_read: bool = False,
+        auto_read_replied: bool = False,
     ) -> Dict[str, Any]:
         """Return all messages in a thread in chronological order."""
         query = (thread_id or "").strip()
@@ -1324,10 +1390,12 @@ class MailStore:
         read_ids: Set[str] = set()
         acked_ids: Set[str] = set()
         archived_ids: Set[str] = set()
+        unread_overrides: Set[str] = set()
         reply_lookup: Optional[_ReplyLookup] = None
         clean_agent = self._validate_agent_id(agent_id) if agent_id else None
         if clean_agent:
             read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
+            unread_overrides = self._load_unread_overrides(clean_agent)
             reply_lookup = _build_reply_lookup(all_messages)
 
         rendered_msgs: List[Dict[str, Any]] = []
@@ -1337,16 +1405,18 @@ class MailStore:
                 plan_id = msg.plan_id
             item = msg.to_dict(include_body=True)
             if clean_agent:
-                if msg.from_agent == clean_agent and not any(
+                assert reply_lookup is not None
+                is_replied = reply_lookup.is_replied(msg, clean_agent)
+                if msg.id in unread_overrides:
+                    item["is_read"] = False
+                elif msg.from_agent == clean_agent and not any(
                     _recipient_matches_agent(r, clean_agent) for r in msg.to
                 ):
                     item["is_read"] = True
                 else:
-                    item["is_read"] = msg.id in read_ids
+                    item["is_read"] = (msg.id in read_ids) or (auto_read_replied and is_replied)
                 item["is_acked"] = msg.id in acked_ids
                 item["is_archived"] = msg.id in archived_ids
-                assert reply_lookup is not None
-                is_replied = reply_lookup.is_replied(msg, clean_agent)
                 item["is_replied"] = is_replied
                 item["needs_reply"] = message_requires_reply(msg, clean_agent) and not is_replied
             rendered_msgs.append(item)

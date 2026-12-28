@@ -6,12 +6,32 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import threading
+import time
 from typing import Any, ContextManager, Dict, Iterator, List, Optional, Union
 
 try:
     import fcntl
-except ImportError:  # Windows: no cross-process lock
+except ImportError:  # Windows: use msvcrt.locking
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    key = str(lock_path.resolve())
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
 
 from .ids import default_node
 from .models import utc_now_iso
@@ -64,8 +84,11 @@ def _run_git(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             start_new_session=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
         raise SyncError(f"Failed to execute git ({git_bin}): {exc}") from exc
@@ -184,16 +207,40 @@ def init_git_sync(
 
 @contextmanager
 def _file_lock(lock_path: Path) -> Iterator[None]:
-    if fcntl is None:
-        yield
-        return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    tlock = _thread_lock_for(lock_path)
+    with tlock:
+        if fcntl is not None:
+            with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            return
+        if msvcrt is not None:
+            with open(lock_path, "a+b") as lock_fh:
+                lock_fh.seek(0, os.SEEK_END)
+                if lock_fh.tell() == 0:
+                    lock_fh.write(b"0")
+                    lock_fh.flush()
+                while True:
+                    try:
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    try:
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            return
+        yield
 
 
 def _sync_lock(home: Path) -> ContextManager[None]:

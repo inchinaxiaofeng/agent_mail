@@ -22,6 +22,7 @@ EXPECTED_TOOLS = {
     "mail_plan_show",
     "mail_plan_update",
     "mail_send",
+    "mail_search",
     "mail_inbox",
     "mail_read",
     "mail_thread",
@@ -200,10 +201,10 @@ class TestMCPServer(unittest.TestCase):
         client.request("initialize", {"protocolVersion": "2025-03-26"})
         client.notify("notifications/initialized")
 
-        # tools/list verifies all 22 tools and valid JSON schemas
+        # tools/list verifies all 23 tools and valid JSON schemas
         tools_resp = client.request("tools/list")
         tools = tools_resp["result"]["tools"]
-        self.assertEqual(len(tools), 22)
+        self.assertEqual(len(tools), 23)
         names = {t["name"] for t in tools}
         self.assertEqual(names, EXPECTED_TOOLS)
 

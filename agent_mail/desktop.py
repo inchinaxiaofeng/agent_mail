@@ -42,6 +42,18 @@ def require(ok, reason):
         raise ValidationError(reason)
 
 
+def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
+    if hasattr(os, "O_NOFOLLOW"):
+        return os.open(path, flags | os.O_NOFOLLOW, mode)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (path.is_symlink() or getattr(st, "st_reparse_tag", 0)):
+        raise ValidationError("Unsafe desktop state")
+    return os.open(path, flags, mode)
+
+
 def current_session(agent):
     return os.environ.get(ENV[agent], "").strip()
 
@@ -99,7 +111,7 @@ def context(msg, sessions):
 class Desktop:
     def __init__(self, store, agent, *, readonly=False):
         require(agent in ENV and not store.mailbox, "Internal Desktop identity required")
-        meta = json.loads(store.meta_path.read_text())
+        meta = json.loads(store.meta_path.read_text(encoding="utf-8"))
         require(
             not meta.get("external") and ID.fullmatch(meta.get("store_id", "")),
             "Invalid internal store",
@@ -115,7 +127,7 @@ class Desktop:
             require(self.path.is_file() and not self.path.is_symlink(), "No local Desktop registry")
             return
         root.mkdir(mode=0o700, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = _open_no_follow(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         os.close(fd)
         with closing(self.connect()) as db:
             db.executescript(SCHEMA)
@@ -135,11 +147,14 @@ class Desktop:
             yield db
 
     def notify(self):
-        fd = os.open(self.signal, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = _open_no_follow(self.signal, os.O_WRONLY | os.O_CREAT, 0o600)
         try:
-            os.utime(fd, None)
+            if os.utime in os.supports_fd:
+                os.utime(fd, None)
         finally:
             os.close(fd)
+        if os.utime not in os.supports_fd:
+            os.utime(self.signal, None)
 
     def _sessions(self, db):
         return {
@@ -654,6 +669,14 @@ def verify_codex(sid, workspace):
     if str(UUID(sid)) != sid:
         return False
     cli = os.environ.get("AMAIL_CODEX_BIN") or shutil.which("codex")
+    if not cli and os.name == "nt":
+        for candidate in (
+            Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe",
+            Path.home() / ".codex" / ".sandbox-bin" / "codex.exe",
+        ):
+            if candidate.is_file():
+                cli = str(candidate)
+                break
     require(cli, "Codex CLI unavailable")
     with subprocess.Popen(
         [cli, "app-server", "--listen", "stdio://"],
@@ -663,27 +686,37 @@ def verify_codex(sid, workspace):
         bufsize=0,
     ) as proc:
         try:
-            with selectors.DefaultSelector() as sel:
-                sel.register(proc.stdout, selectors.EVENT_READ)
-                buf = b""
-                deadline = time.monotonic() + 12
+            deadline = time.monotonic() + 12
 
-                def send(msg):
-                    proc.stdin.write(json.dumps(msg).encode() + b"\n")
+            def send(msg):
+                proc.stdin.write(json.dumps(msg).encode() + b"\n")
+                proc.stdin.flush()
+
+            if os.name == "nt":
+                import queue
+                import threading
+
+                lines_q: queue.Queue = queue.Queue()
+
+                def _reader():
+                    try:
+                        for raw_line in iter(proc.stdout.readline, b""):
+                            lines_q.put(raw_line)
+                    finally:
+                        lines_q.put(None)
+
+                threading.Thread(target=_reader, daemon=True).start()
 
                 def rpc(n, method, params):
-                    nonlocal buf
                     send(dict(id=n, method=method, params=params))
                     while time.monotonic() < deadline:
-                        if b"\n" not in buf:
-                            if not sel.select(max(0, deadline - time.monotonic())):
-                                break
-                            chunk = os.read(proc.stdout.fileno(), 65536)
-                            if not chunk:
-                                break
-                            buf += chunk
-                            continue
-                        line, buf = buf.split(b"\n", 1)
+                        remaining = max(0.0, deadline - time.monotonic())
+                        try:
+                            line = lines_q.get(timeout=remaining)
+                        except queue.Empty:
+                            break
+                        if line is None:
+                            break
                         result = json.loads(line)
                         if result.get("id") == n and "method" not in result:
                             require("result" in result, "Cannot verify Desktop thread")
@@ -693,12 +726,39 @@ def verify_codex(sid, workspace):
                 rpc(1, "initialize", dict(clientInfo=dict(name="agent_mail", version="1")))
                 send(dict(method="initialized"))
                 thread = rpc(2, "thread/read", dict(threadId=sid, includeTurns=False))["thread"]
-                return (
-                    thread["id"] == sid
-                    and Path(thread["cwd"]).resolve() == Path(workspace).resolve()
-                    and "archived_sessions" not in Path(thread.get("path") or "").parts
-                    and thread.get("canAcceptDirectInput") is not False
-                )
+            else:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(proc.stdout, selectors.EVENT_READ)
+                    buf = b""
+
+                    def rpc(n, method, params):
+                        nonlocal buf
+                        send(dict(id=n, method=method, params=params))
+                        while time.monotonic() < deadline:
+                            if b"\n" not in buf:
+                                if not sel.select(max(0, deadline - time.monotonic())):
+                                    break
+                                chunk = os.read(proc.stdout.fileno(), 65536)
+                                if not chunk:
+                                    break
+                                buf += chunk
+                                continue
+                            line, buf = buf.split(b"\n", 1)
+                            result = json.loads(line)
+                            if result.get("id") == n and "method" not in result:
+                                require("result" in result, "Cannot verify Desktop thread")
+                                return result["result"]
+                        raise ValidationError("Desktop verification timed out")
+
+                    rpc(1, "initialize", dict(clientInfo=dict(name="agent_mail", version="1")))
+                    send(dict(method="initialized"))
+                    thread = rpc(2, "thread/read", dict(threadId=sid, includeTurns=False))["thread"]
+            return (
+                thread["id"] == sid
+                and Path(thread["cwd"]).resolve() == Path(workspace).resolve()
+                and "archived_sessions" not in Path(thread.get("path") or "").parts
+                and thread.get("canAcceptDirectInput") is not False
+            )
         finally:
             proc.terminate()
             try:

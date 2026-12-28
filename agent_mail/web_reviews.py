@@ -147,7 +147,19 @@ def review_action(store, body):
         markers = store.tmp_dir / "web-reviewed"
         markers.mkdir(mode=0o700, exist_ok=True)
         # Each version has its own marker, so parallel reviews cannot erase one another.
-        fd = os.open(markers / item["version"], os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        marker = markers / item["version"]
+        if hasattr(os, "O_NOFOLLOW"):
+            fd = os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        else:
+            try:
+                lst = os.lstat(marker)
+            except FileNotFoundError:
+                lst = None
+            mb.require(
+                lst is None or (not marker.is_symlink() and not getattr(lst, "st_reparse_tag", 0)),
+                "Unsafe review marker",
+            )
+            fd = os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600)
         os.close(fd)
         return {"ok": True}
     raise mb.ValidationError("审查记录已变更，请刷新")

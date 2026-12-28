@@ -32,6 +32,15 @@ WAKE_MODES: Tuple[str, ...] = ("wait", "resume")
 SESSION_STATES: Tuple[str, ...] = ("idle", "busy")
 OFFER_STATUSES: Tuple[str, ...] = ("pending", "accepted", "declined", "transferred", "expired")
 UNMATCHED_POLICIES: Tuple[str, ...] = ("spawn", "wait")
+MAX_SUMMARY_CHARS = 600
+MAX_RECENT_FILES = 20
+
+
+def _clean_summary(raw: Optional[str]) -> str:
+    collapsed = " ".join(str(raw or "").split())
+    if len(collapsed) > MAX_SUMMARY_CHARS:
+        return collapsed[: MAX_SUMMARY_CHARS - 1].rstrip() + "…"
+    return collapsed
 
 
 def _format_iso(dt: datetime) -> str:
@@ -176,6 +185,8 @@ class SessionRecord:
     label: str = ""
     role: str = "worker"
     workspace: str = ""
+    summary: str = ""
+    recent_files: List[str] = field(default_factory=list)
     owned_threads: List[str] = field(default_factory=list)
     owned_plans: List[str] = field(default_factory=list)
     keywords: List[str] = field(default_factory=list)
@@ -211,6 +222,8 @@ class SessionRecord:
             "label": self.label,
             "role": self.role,
             "workspace": self.workspace,
+            "summary": self.summary,
+            "recent_files": list(self.recent_files),
             "owned_threads": list(self.owned_threads),
             "owned_plans": list(self.owned_plans),
             "keywords": list(self.keywords),
@@ -238,6 +251,8 @@ class SessionRecord:
             label=str(data.get("label") or ""),
             role=str(data.get("role") or "worker"),
             workspace=str(data.get("workspace") or ""),
+            summary=_clean_summary(data.get("summary")),
+            recent_files=_normalize_list_arg(data.get("recent_files"), split_commas=False)[-MAX_RECENT_FILES:],
             owned_threads=_normalize_list_arg(data.get("owned_threads"), split_commas=False),
             owned_plans=_normalize_list_arg(data.get("owned_plans"), split_commas=False),
             keywords=_normalize_list_arg(data.get("keywords"), split_commas=False),
@@ -562,6 +577,8 @@ class MailRouter:
         label: str = "",
         role: str = "worker",
         workspace: str = "",
+        summary: Optional[str] = None,
+        recent_files: Optional[Union[str, Sequence[str]]] = None,
         owned_threads: Optional[Union[str, Sequence[str]]] = None,
         owned_plans: Optional[Union[str, Sequence[str]]] = None,
         keywords: Optional[Union[str, Sequence[str]]] = None,
@@ -594,6 +611,8 @@ class MailRouter:
         new_threads = _normalize_list_arg(owned_threads, split_commas=True)
         new_plans = _normalize_list_arg(owned_plans, split_commas=True)
         new_keywords = _normalize_list_arg(keywords, split_commas=True)
+        new_recent_files = _normalize_list_arg(recent_files, split_commas=True)
+        cleaned_summary = _clean_summary(summary) if summary is not None else ""
 
         now_dt = utc_now()
         now_iso = _format_iso(now_dt)
@@ -608,18 +627,26 @@ class MailRouter:
                     if keywords is not None
                     else list(existing.keywords)
                 )
+                merged_recent_files = (
+                    _union_lists(existing.recent_files, new_recent_files)[-MAX_RECENT_FILES:]
+                    if recent_files is not None
+                    else list(existing.recent_files)
+                )
                 created_at = existing.created_at or now_iso
                 resolved_label = (label or "").strip() or existing.label
                 resolved_workspace = (workspace or "").strip() or existing.workspace
+                resolved_summary = cleaned_summary or existing.summary
                 resolved_resume_id = (resume_id or "").strip() or existing.resume_id
                 resolved_pid = pid if pid is not None else existing.pid
             else:
                 merged_threads = new_threads
                 merged_plans = new_plans
                 merged_keywords = new_keywords
+                merged_recent_files = new_recent_files[-MAX_RECENT_FILES:]
                 created_at = now_iso
                 resolved_label = (label or "").strip()
                 resolved_workspace = (workspace or "").strip()
+                resolved_summary = cleaned_summary
                 resolved_resume_id = (resume_id or "").strip()
                 resolved_pid = pid
 
@@ -629,6 +656,8 @@ class MailRouter:
                 label=resolved_label,
                 role=role,
                 workspace=resolved_workspace,
+                summary=resolved_summary,
+                recent_files=merged_recent_files,
                 owned_threads=merged_threads,
                 owned_plans=merged_plans,
                 keywords=merged_keywords,
@@ -648,8 +677,10 @@ class MailRouter:
         session_id: str,
         state: Optional[str] = None,
         ttl_seconds: Optional[float] = None,
+        summary: Optional[str] = None,
+        recent_files: Optional[Union[str, Sequence[str]]] = None,
     ) -> Dict[str, Any]:
-        """Refresh a session's heartbeat timestamp (and optional state/ttl)."""
+        """Refresh a session's heartbeat timestamp (and optional state/ttl/summary/recent_files)."""
         clean_sid = _validate_session_id(session_id)
         if state is not None and state not in SESSION_STATES:
             raise ValidationError(f"Invalid state {state!r}; expected one of {SESSION_STATES}")
@@ -668,6 +699,11 @@ class MailRouter:
                 record.state = state
             if ttl_seconds is not None:
                 record.ttl_seconds = float(ttl_seconds)
+            if summary is not None:
+                record.summary = _clean_summary(summary)
+            if recent_files is not None:
+                new_files = _normalize_list_arg(recent_files, split_commas=True)
+                record.recent_files = _union_lists(record.recent_files, new_files)[-MAX_RECENT_FILES:]
             self._save_session_unlocked(record)
             return record.to_dict(now=now_dt, include_liveness=True)
 
@@ -1174,6 +1210,130 @@ class MailRouter:
                 offer_ttl_seconds=offer_ttl_seconds,
                 unmatched_policy=unmatched_policy,
                 now=now,
+                dry_run=dry_run,
+            )
+
+    def triage_candidates(
+        self,
+        msg: Dict[str, Any],
+        agent: str,
+        now: Optional[Union[datetime, float, int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return live worker sessions for agent not yet attempted for msg."""
+        clean_agent = self.store._validate_agent_id(agent, field_name="agent")
+        msg_id = str(msg.get("id") or "").strip()
+        if not msg_id:
+            raise ValidationError("Message must contain a non-empty 'id'")
+        now_dt = _coerce_now(now)
+
+        with self._guard(create_lock=False):
+            route = self._load_route_unlocked(msg_id, clean_agent)
+            if route is not None:
+                if route.accepted_by or route.spawned_fallback:
+                    return []
+                if route.active_offer_id:
+                    active = self._load_offer_unlocked(route.active_offer_id)
+                    if active is not None and active.status == "pending" and not active.is_expired(now=now_dt):
+                        return []
+            attempted: Set[str] = set(route.attempted_sessions) if route else set()
+            candidates: List[Dict[str, Any]] = []
+            for sess in self._iter_sessions_unlocked():
+                if sess.agent != clean_agent or sess.role != "worker":
+                    continue
+                if sess.session_id in attempted:
+                    continue
+                if not sess.is_live(now=now_dt) and sess.wake_mode != "resume":
+                    continue
+                candidates.append(sess.to_dict(now=now_dt, include_liveness=True))
+            candidates.sort(key=lambda s: str(s.get("session_id") or ""))
+            return candidates
+
+    def offer_to_session(
+        self,
+        msg: Dict[str, Any],
+        agent: str,
+        target_session: str,
+        route_level: str = "L4_semantic_triage",
+        route_reason: str = "",
+        offer_ttl_seconds: float = 60.0,
+        now: Optional[Union[datetime, float, int]] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Create a pending offer targeting a specific verified worker session."""
+        clean_agent = self.store._validate_agent_id(agent, field_name="agent")
+        clean_sid = _validate_session_id(target_session)
+        if isinstance(offer_ttl_seconds, bool) or float(offer_ttl_seconds) <= 0:
+            raise ValidationError(f"offer_ttl_seconds must be positive: {offer_ttl_seconds!r}")
+        msg_id = str(msg.get("id") or "").strip()
+        if not msg_id:
+            raise ValidationError("Message must contain a non-empty 'id'")
+        thread_id = str(msg.get("thread_id") or msg_id).strip()
+        raw_plan = msg.get("plan_id")
+        plan_id = str(raw_plan).strip() if raw_plan and str(raw_plan).strip() else None
+        now_dt = _coerce_now(now)
+
+        with self._guard(create_lock=not dry_run):
+            if not dry_run:
+                self._expire_stale_offers_unlocked(now=now_dt)
+            route = self._load_route_unlocked(msg_id, clean_agent)
+            if route is None:
+                route = RouteRecord(
+                    msg_id=msg_id,
+                    agent=clean_agent,
+                    thread_id=thread_id,
+                    plan_id=plan_id,
+                    updated_at=_format_iso(now_dt),
+                )
+            if route.accepted_by:
+                return {
+                    "action": "already_accepted",
+                    "session_id": route.accepted_by,
+                    "msg_id": msg_id,
+                    "agent": clean_agent,
+                    "route": route.to_dict(),
+                }
+            if route.spawned_fallback:
+                return {
+                    "action": "already_spawned",
+                    "msg_id": msg_id,
+                    "agent": clean_agent,
+                    "route": route.to_dict(),
+                }
+            if route.active_offer_id:
+                active = self._load_offer_unlocked(route.active_offer_id)
+                if active is not None and active.status == "pending" and not active.is_expired(now=now_dt):
+                    return {
+                        "action": "offer_pending",
+                        "offer": active.to_dict(),
+                        "msg_id": msg_id,
+                        "agent": clean_agent,
+                        "route": route.to_dict(),
+                    }
+                if not dry_run:
+                    route.active_offer_id = None
+
+            sess = self._load_session_unlocked(clean_sid)
+            if sess is None:
+                raise NotFoundError(f"Session not found: {clean_sid}")
+            if sess.agent != clean_agent:
+                raise ValidationError(
+                    f"Session {clean_sid!r} belongs to agent {sess.agent!r}, not {clean_agent!r}"
+                )
+            if not sess.is_live(now=now_dt) and sess.wake_mode != "resume":
+                raise ValidationError(f"Session {clean_sid!r} is stale")
+            if clean_sid in route.attempted_sessions:
+                raise ValidationError(
+                    f"Session {clean_sid!r} was already attempted for message {msg_id}"
+                )
+
+            return self._create_offer_unlocked(
+                session=sess,
+                route=route,
+                msg=msg,
+                route_level=route_level,
+                route_reason=(route_reason or "semantic triage selection").strip(),
+                offer_ttl_seconds=offer_ttl_seconds,
+                now_dt=now_dt,
                 dry_run=dry_run,
             )
 

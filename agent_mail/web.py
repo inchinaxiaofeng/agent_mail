@@ -11,12 +11,19 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 import webbrowser
 
 from . import __version__, afk
 from .models import MESSAGE_TYPES, PLAN_STATUSES, Message, parse_iso, utc_now
+from .search import (
+    SearchIndex,
+    compute_store_etag,
+    etag_matches,
+    matches_query_message,
+)
 from .store import (
     AgentMailError,
     AmbiguousIDError,
@@ -186,8 +193,11 @@ def _get_git_status(home: Path) -> Dict[str, Any]:
                 cwd=str(home),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -296,21 +306,7 @@ def _needs_attention(
 
 
 def _matches_search(msg: Message, q_lower: str) -> bool:
-    haystacks: List[str] = [
-        msg.subject,
-        msg.body,
-        msg.from_agent,
-        msg.plan_id or "",
-        msg.repo,
-        msg.branch,
-    ]
-    haystacks.extend(msg.to)
-    haystacks.extend(msg.cc)
-    haystacks.extend(msg.touched_files)
-    for text in haystacks:
-        if text and q_lower in text.lower():
-            return True
-    return False
+    return matches_query_message(msg, q_lower)
 
 
 def _enrich_claim(claim: Dict[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -346,16 +342,22 @@ def _inherit_reply_recipients(parent: Message, from_agent: str) -> List[str]:
 # ----------------------------------------------------------------------
 
 
-def _mail_counts(store, agent_id, messages, replies):
+def _mail_counts(store, agent_id, messages, replies, auto_read_replied: bool = False):
     read, acked, archived = store._load_merged_cursor(agent_id)
+    unread_overrides = store._load_unread_overrides(agent_id)
     plans = store._plan_ids_for_agent(agent_id)
     unread = attention = pending_ack = 0
     for msg in messages:
         if msg.id in archived or not _is_addressed_to(msg, agent_id, plans):
             continue
         seen, done, _ = _message_flags(msg, agent_id, read, acked, archived)
+        replied = replies.is_replied(msg, agent_id)
+        if msg.id in unread_overrides:
+            seen = False
+        elif auto_read_replied and replied:
+            seen = True
         unread += int(not seen)
-        if replies.is_replied(msg, agent_id):
+        if replied:
             pending_ack += int(not done)
         elif not seen or (not done and (msg.expects_reply or msg.type in ATTENTION_TYPES)):
             attention += 1
@@ -369,15 +371,26 @@ class AgentMailWebAPI:
     def __init__(self, store: MailStore, default_agent: str = DEFAULT_AGENT) -> None:
         self.store = store
         self.default_agent = (default_agent or "").strip() or DEFAULT_AGENT
+        self._search_index = SearchIndex(store)
 
     def _resolve_agent(self, value: Optional[str]) -> str:
         resolved = (value or "").strip() or self.default_agent
         return self.store._validate_agent_id(resolved, field_name="agent")
 
-    def get_overview(self, agent: Optional[str] = None) -> Dict[str, Any]:
+    def get_overview(
+        self,
+        agent: Optional[str] = None,
+        auto_read_replied: bool = False,
+    ) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
-        all_msgs = list(self.store._iter_messages(reverse=True))
-        counts = _mail_counts(self.store, agent_id, all_msgs, _build_reply_lookup(all_msgs))
+        all_msgs = self._search_index.list_lightweight_messages()
+        counts = _mail_counts(
+            self.store,
+            agent_id,
+            all_msgs,
+            _build_reply_lookup(all_msgs),
+            auto_read_replied=auto_read_replied,
+        )
         counts.pop("awaiting_ack")  # Only the mailbox list exposes this separate counter.
         active_plans = self.store.list_plans(status="active")
         active_claims = self.store.list_claims(include_inactive=False)
@@ -412,88 +425,24 @@ class AgentMailWebAPI:
         from_agent: Optional[str] = None,
         q: Optional[str] = None,
         limit: int = 100,
+        offset: int = 0,
+        group_threads: bool = False,
+        auto_read_replied: bool = False,
     ) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
-        clean_view = (view or "all").strip().lower()
-        if clean_view not in VALID_VIEWS:
-            raise ValidationError(
-                f"Invalid view {view!r}; expected one of {', '.join(VALID_VIEWS)}"
-            )
-        if msg_type is not None and msg_type not in MESSAGE_TYPES:
-            raise ValidationError(
-                f"Invalid type {msg_type!r}; expected one of {MESSAGE_TYPES}"
-            )
-
-        all_msgs = list(self.store._iter_messages(reverse=True))
-        reply_lookup = _build_reply_lookup(all_msgs)
-        thread_counts: Dict[str, int] = {}
-        for msg in all_msgs:
-            tid = msg.thread_id or msg.id
-            thread_counts[tid] = thread_counts.get(tid, 0) + 1
-
-        read_ids, acked_ids, archived_ids = self.store._load_merged_cursor(agent_id)
-        agent_plans = self.store._plan_ids_for_agent(agent_id)
-        q_lower = q.strip().lower() if q and q.strip() else None
-
-        matched: List[Dict[str, Any]] = []
-        total = 0
-
-        for msg in all_msgs:
-            if plan_id and msg.plan_id != plan_id:
-                continue
-            if msg_type and msg.type != msg_type:
-                continue
-            if from_agent and msg.from_agent != from_agent:
-                continue
-
-            is_read, is_acked, is_archived = _message_flags(
-                msg, agent_id, read_ids, acked_ids, archived_ids
-            )
-
-            if clean_view == "all":
-                if is_archived:
-                    continue
-            elif clean_view == "inbox":
-                if is_archived or not _is_addressed_to(msg, agent_id, agent_plans):
-                    continue
-            elif clean_view == "attention":
-                if not _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived, reply_lookup):
-                    continue
-            elif clean_view == "sent":
-                if msg.from_agent != agent_id:
-                    continue
-            elif clean_view == "archived":
-                if not is_archived:
-                    continue
-
-            if unread and is_read:
-                continue
-            if q_lower and not _matches_search(msg, q_lower):
-                continue
-
-            total += 1
-            if limit <= 0 or len(matched) < limit:
-                is_replied = reply_lookup.is_replied(msg, agent_id)
-                needs_reply = message_requires_reply(msg, agent_id) and not is_replied
-                summary = self.store._message_summary(
-                    msg,
-                    is_read=is_read,
-                    is_acked=is_acked,
-                    is_archived=is_archived,
-                    is_replied=is_replied,
-                    needs_reply=needs_reply,
-                    include_body=False,
-                )
-                summary["body_preview"] = msg.body_preview(max_chars=180)
-                summary["reply_count"] = thread_counts.get(msg.thread_id or msg.id, 1)
-                matched.append(summary)
-
-        return {
-            "messages": matched,
-            "total": total,
-            "agent": agent_id,
-            "view": clean_view,
-        }
+        return self._search_index.search(
+            agent=agent_id,
+            view=view,
+            unread=unread,
+            plan_id=plan_id,
+            msg_type=msg_type,
+            from_agent=from_agent,
+            q=q,
+            limit=limit,
+            offset=offset,
+            group_threads=group_threads,
+            auto_read_replied=auto_read_replied,
+        )
 
     def get_message(
         self,
@@ -543,6 +492,7 @@ class AgentMailWebAPI:
         touched_files = _body_str_list(payload, "touched_files")
         refs = _body_str_list(payload, "refs")
         ack_reply_to = _body_bool(payload, "ack_reply_to", default=False)
+        mark_read_reply_to = _body_bool(payload, "mark_read_reply_to", default=False)
 
         has_to = False
         if isinstance(to_raw, str):
@@ -574,6 +524,11 @@ class AgentMailWebAPI:
             refs=refs,
             ack_reply_to=ack_reply_to,
         )
+        if mark_read_reply_to and msg.get("reply_to") and not ack_reply_to:
+            try:
+                self.store.mark_messages(from_agent, [msg["reply_to"]], read=True, ack=False)
+            except (AgentMailError, OSError, ValueError):
+                pass
         return {"message": msg}
 
     def update_message_state(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -603,12 +558,14 @@ class AgentMailWebAPI:
         thread_id: str,
         agent: Optional[str] = None,
         mark_read: bool = False,
+        auto_read_replied: bool = False,
     ) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
         return self.store.get_thread(
             thread_id=thread_id,
             agent_id=agent_id,
             mark_read=mark_read,
+            auto_read_replied=auto_read_replied,
         )
 
     def list_plans(self, status: Optional[str] = None) -> Dict[str, Any]:
@@ -840,17 +797,34 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         cache_control: str = "no-store",
         head_only: bool = False,
+        etag: Optional[str] = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", cache_control)
+        self.send_header("Cache-Control", "no-cache" if etag else cache_control)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if not head_only and data:
             self.wfile.write(data)
 
-    def _send_json(self, status: int, payload: Any, head_only: bool = False) -> None:
+    def _send_not_modified(self, etag: str) -> None:
+        self.send_response(HTTPStatus.NOT_MODIFIED)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", "0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        head_only: bool = False,
+        etag: Optional[str] = None,
+    ) -> None:
         encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         self._send_bytes(
             status=status,
@@ -858,6 +832,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
             content_type="application/json; charset=utf-8",
             cache_control="no-store",
             head_only=head_only,
+            etag=etag,
         )
 
     def _send_error_json(
@@ -1009,9 +984,56 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
             from .mailbox_api import revision
             return HTTPStatus.OK, {"revision": revision(self.web_server.store)}
 
+        # GET /api/chat/contacts
+        if segments == ["api", "chat", "contacts"]:
+            from .chat import list_chat_contacts
+
+            agent_id = api._resolve_agent(_query_str(qs, "agent"))
+            mode = (_query_str(qs, "mode", "direct") or "direct").strip().lower()
+            peers = [p["agent_id"] for p in self.web_server.store.list_peers() if p.get("agent_id")]
+            contacts = list_chat_contacts(
+                self.web_server.store,
+                agent_id,
+                roster_peers=peers,
+                auto_read_replied=_query_bool(qs, "auto_read_replied", default=True),
+                mode=mode,
+            )
+            return HTTPStatus.OK, {
+                "contacts": [dict(c, store_id="internal", mailbox="internal") for c in contacts],
+                "agent": agent_id,
+                "mode": mode,
+            }
+
+        # GET /api/chat/messages
+        if segments == ["api", "chat", "messages"]:
+            from .chat import get_chat_timeline
+
+            agent_id = api._resolve_agent(_query_str(qs, "agent"))
+            person = _query_str(qs, "person") or ""
+            peers = [p["agent_id"] for p in self.web_server.store.list_peers() if p.get("agent_id")]
+            data = get_chat_timeline(
+                self.web_server.store,
+                agent_id,
+                person,
+                roster_peers=peers,
+                limit=_query_int(qs, "limit", default=40, minimum=0),
+                before_id=_query_str(qs, "before_id"),
+                mark_read=_query_bool(qs, "mark_read", default=False),
+                auto_read_replied=_query_bool(qs, "auto_read_replied", default=True),
+                scope=_query_str(qs, "scope", "me") or "me",
+            )
+            data["store_id"] = "internal"
+            data["mailbox"] = "internal"
+            for m in data["messages"]:
+                m["store_id"] = "internal"
+            return HTTPStatus.OK, data
+
         # GET /api/overview
         if segments == ["api", "overview"]:
-            return HTTPStatus.OK, api.get_overview(agent=_query_str(qs, "agent"))
+            return HTTPStatus.OK, api.get_overview(
+                agent=_query_str(qs, "agent"),
+                auto_read_replied=_query_bool(qs, "auto_read_replied", default=False),
+            )
 
         # GET /api/messages
         if segments == ["api", "messages"]:
@@ -1024,6 +1046,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 from_agent=_query_str(qs, "from"),
                 q=_query_str(qs, "q"),
                 limit=_query_int(qs, "limit", default=100, minimum=0),
+                offset=_query_int(qs, "offset", default=0, minimum=0),
+                group_threads=_query_bool(qs, "group_threads", default=False),
+                auto_read_replied=_query_bool(qs, "auto_read_replied", default=False),
             )
 
         # GET /api/messages/<msg_id>
@@ -1045,6 +1070,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 thread_id=thread_id,
                 agent=_query_str(qs, "agent"),
                 mark_read=_query_bool(qs, "mark_read", default=False),
+                auto_read_replied=_query_bool(qs, "auto_read_replied", default=False),
             )
 
         # GET /api/plans
@@ -1220,13 +1246,34 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     self.headers.get("Origin","http://"+host)!="http://"+host or
                     (method=="POST" and self.headers.get("X-Amail")!="mailboxes")):
                     raise _HTTPError(403, "Local browser only")
-                body = self._read_json_body() if method=="POST" else {}
+                body = (
+                    self._read_json_body()
+                    if method == "POST"
+                    else {"auto_read_replied": _query_bool(qs, "auto_read_replied", default=False)}
+                )
                 if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:
                     raise _HTTPError(403, "Local browser only")
                 self._send_json(200,request(self.web_server,body,method))
             elif method in ("GET", "HEAD"):
+                etag: Optional[str] = None
+                if segments in (
+                    ["api", "messages"],
+                    ["api", "overview"],
+                    ["api", "mail-revision"],
+                    ["api", "chat", "contacts"],
+                ):
+                    q_val = (_query_str(qs, "q") or "").lower()
+                    time_bucket = str(int(time.time() // 60)) if ("after:" in q_val or "before:" in q_val) else ""
+                    scope_key = json.dumps(
+                        [raw_path, sorted((k, v) for k, v in qs.items()), time_bucket],
+                        ensure_ascii=False,
+                    )
+                    etag = compute_store_etag(self.web_server.store, scope_key)
+                    if etag_matches(self.headers.get("If-None-Match"), etag):
+                        self._send_not_modified(etag)
+                        return
                 status, payload = self._dispatch_api_get(segments, qs)
-                self._send_json(status, payload, head_only=(method == "HEAD"))
+                self._send_json(status, payload, head_only=(method == "HEAD"), etag=etag)
             elif method == "POST":
                 status, payload = self._dispatch_api_post(segments)
                 self._send_json(status, payload)

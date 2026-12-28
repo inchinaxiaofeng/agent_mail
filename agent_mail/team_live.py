@@ -122,14 +122,20 @@ class Answer(str):
     """Expose aggregate CLI accounting without retaining prompts or generated text on disk."""
 
 
-def _model(model, rows):
+def _model(model, rows, effort="low"):
     cli = shutil.which("codex")
+    if not cli and os.name == "nt":
+        candidate = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
+        if candidate.is_file():
+            cli = str(candidate)
     mb.require(cli, "Codex CLI not available")
+    effort = effort if effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent") else "low"
+    timeout = 120 if effort in ("low", "medium") else 240
     with tempfile.TemporaryDirectory(prefix="amail-live-") as temp:
         role = Path(temp) / "role.md"
-        role.write_text(INSTRUCTIONS)
+        role.write_text(INSTRUCTIONS, encoding="utf-8")
         schema = Path(temp) / "answer.json"
-        schema.write_text(json.dumps(SCHEMA))
+        schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
         cmd = [
             cli,
             "exec",
@@ -150,7 +156,7 @@ def _model(model, rows):
             "-c",
             "web_search=disabled",
             "-c",
-            "model_reasoning_effort=low",
+            "model_reasoning_effort=" + effort,
             "-c",
             "suppress_unstable_features_warning=true",
             "--enable",
@@ -181,9 +187,12 @@ def _model(model, rows):
             env={"HOME": temp, "CODEX_HOME": str(Path.home() / ".codex"),
                  "PATH": os.environ.get("PATH", os.defpath)},
             capture_output=True,
-            timeout=120,
+            timeout=timeout,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     mb.require(events and events[-1]["type"] == "turn.completed", "Incomplete Codex turn")
@@ -192,6 +201,12 @@ def _model(model, rows):
         if event["type"] in ("thread.started", "turn.started", "turn.completed"):
             continue
         item = event.get("item", {})
+        if (
+            event["type"] == "item.completed"
+            and item.get("type") == "error"
+            and str(item.get("message", "")).startswith("Model metadata for ")
+        ):
+            continue
         mb.require(
             event["type"] in ("item.started", "item.completed")
             and item.get("type") in ("agent_message", "reasoning"),
@@ -212,16 +227,18 @@ _AGY_ALLOWED_STEPS = frozenset(
 )
 
 
-def _model_agy(model, rows):
+def _model_agy(model, rows, effort="low"):
     cli = shutil.which("agy")
     if not cli:
         candidate = Path.home() / ".local" / "bin" / "agy"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             cli = str(candidate)
     mb.require(cli, "AGY CLI not available")
+    effort = effort if effort in ("low", "medium", "high", "xhigh") else "low"
+    timeout = 120 if effort in ("low", "medium") else 240
     with tempfile.TemporaryDirectory(prefix="amail-live-agy-") as temp:
         schema = Path(temp) / "answer.json"
-        schema.write_text(json.dumps(SCHEMA))
+        schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
         prompt = INSTRUCTIONS + "\n\n" + _payload(rows)
         cmd = [
             cli,
@@ -231,13 +248,13 @@ def _model_agy(model, rows):
             "--model",
             model,
             "--effort",
-            "low",
+            effort,
             "--output-format",
             "stream-json",
             "--json-schema",
             str(schema),
             "--print-timeout",
-            "110s",
+            f"{timeout - 10}s",
             f"--print={prompt}",
         ]
         # Do not pass the surrounding agent's session, keys or mail configuration.
@@ -247,9 +264,12 @@ def _model_agy(model, rows):
             cwd=temp,
             env={"HOME": str(Path.home()), "PATH": os.environ.get("PATH", os.defpath)},
             capture_output=True,
-            timeout=120,
+            timeout=timeout,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     mb.require(events and events[-1].get("event") == "result", "Incomplete AGY turn")
@@ -357,10 +377,11 @@ def respond(box, cfg, event):
     skipped = _reserve(scope, cfg, event)
     if skipped:
         return skipped
+    effort = cfg.get("live_reasoning_effort") or "low"
     if cfg["adapter"] == "agy-live":
-        answer = _model_agy(cfg["live_model"], rows)
+        answer = _model_agy(cfg["live_model"], rows, effort=effort)
     else:
-        answer = _model(cfg["live_model"], rows)
+        answer = _model(cfg["live_model"], rows, effort=effort)
     _record(scope, mid, answer)
     if not answer or RECEIPT.fullmatch(_normal(answer)):
         return "quiet"
