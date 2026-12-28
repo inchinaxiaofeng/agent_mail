@@ -9,7 +9,10 @@ from urllib.parse import unquote
 
 from . import __version__
 from .models import MESSAGE_TYPES, PLAN_STATUSES, PRIORITIES
-from .output import dump_compact_json, slim_send_receipt, slim_session_accept
+from .output import (
+    compact_batch, compact_read, compact_receipt, dump_compact_json,
+    slim_send_receipt, slim_session_accept,
+)
 from .router import (
     MailRouter,
     OFFER_STATUSES,
@@ -407,6 +410,7 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "description": "When reply_to is set, also mark the parent message as read and acknowledged after sending (default: false).",
                         "default": False,
                     },
+                    "compact": {"type": "boolean", "description": "Return a short local receipt."},
                 },
                 "additionalProperties": False,
             },
@@ -478,13 +482,29 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
         },
         {
             "name": "mail_read",
-            "description": "Read a single message by ID or unique prefix (does not mark read unless mark_read=true).",
+            "description": (
+                "Choose msg_id (ID or prefix) or msg_ids (1–15 unique full IDs). "
+                "Batch direct mail to one identity and target session in one read-only call. "
+                "Targeted mail requires a matching host threadId. Use msg_id for broadcasts or CC."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "msg_id": {
                         "type": "string",
                         "description": "Message ID or unique prefix.",
+                    },
+                    "msg_ids": {
+                        "type": "array", "items": {"type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"},
+                        "minItems": 1, "maxItems": 15, "uniqueItems": True,
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": (
+                            "Compact single read. Batches always use common + messages, in input order. "
+                            "Missing thread_id means id, missing type means note. Status lists true flags "
+                            "read, acked, archived, replied, needs_reply, or unread for none."
+                        ),
                     },
                     "agent": {
                         "type": "string",
@@ -510,7 +530,6 @@ def _build_tool_definitions() -> List[Dict[str, Any]]:
                         "default": "",
                     },
                 },
-                "required": ["msg_id"],
                 "additionalProperties": False,
             },
         },
@@ -964,7 +983,19 @@ class AgentMailMCPServer:
         self.default_agent = (default_agent or "").strip() or None
         self._tools = _build_tool_definitions()
         if store.mailbox:
+            from . import mailboxes as mb
+
             self._tools = [t for t in self._tools if t["name"] in ("mail_read","mail_inbox","mail_thread")]
+            if not mb.team(store.mailbox):
+                read = next(t for t in self._tools if t["name"] == "mail_read")
+                read["description"] = "Read a single message by ID or unique prefix."
+                schema = read["inputSchema"]
+                del schema["properties"]["msg_ids"]
+                schema["required"] = ["msg_id"]
+                schema["properties"]["compact"]["description"] = (
+                    "Compact single read. Missing thread_id means id, missing type means note. "
+                    "Status lists true flags or unread for none."
+                )
             if not store.mailbox.get("observe"):
                 self._tools.append(dict(name="mail_draft",description="Save a local reply suggestion for human review. Cannot send.",
                     inputSchema=dict(type="object",properties={"msg_id":{"type":"string"},"body":{"type":"string"}},
@@ -1098,6 +1129,7 @@ class AgentMailMCPServer:
         )
 
     def _tool_send(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        _as_bool(args.get("compact"), default=False)  # Validate before writing.
         from_agent = self._resolve_agent(
             args.get("from_agent"), required=True, field_name="from_agent"
         )
@@ -1156,7 +1188,26 @@ class AgentMailMCPServer:
             include_body=_as_bool(args.get("include_body"), default=False),
         )
 
-    def _tool_read(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _tool_read(
+        self, args: Dict[str, Any], session: Optional[str] = None
+    ) -> Dict[str, Any]:
+        compact = _as_bool(args.get("compact"), default=False)
+        if "msg_ids" in args:
+            ids = args["msg_ids"]
+            if "msg_id" in args or not isinstance(ids, list):
+                raise ValidationError("Provide only msg_ids for a batch")
+            allowed = {"msg_ids", "agent", "compact", "mark_read", "ack", "force", "reason"}
+            if self.store.mailbox:
+                allowed.add("store_id")
+            if args.keys() - allowed:
+                raise ValidationError("Unexpected batch read argument")
+            if any(_as_bool(args.get(k), default=False) for k in ("mark_read", "ack", "force")):
+                raise ValidationError("Batch reads are read-only")
+            agent = self._resolve_agent(args.get("agent"), required=True)
+            assert agent is not None
+            if self.default_agent and self.default_agent != agent:
+                raise ValidationError("Batch identity mismatch")
+            return compact_batch(self.store.read_direct_batch(ids, agent, session))
         msg_id = _as_optional_str(args.get("msg_id"), "msg_id")
         if not msg_id:
             raise ValidationError("msg_id is required")
@@ -1172,7 +1223,7 @@ class AgentMailMCPServer:
             raise ValidationError(
                 "agent is required when ack=true (pass 'agent' or configure --agent / AGENT_MAIL_AGENT)"
             )
-        return self.store.read_message(
+        result = self.store.read_message(
             msg_id=msg_id,
             agent_id=agent_id,
             mark_read=mark_read,
@@ -1180,6 +1231,7 @@ class AgentMailMCPServer:
             force=_as_bool(args.get("force"), default=False),
             reason=_as_str(args.get("reason"), "", "reason"),
         )
+        return compact_read(result) if compact else result
 
     def _tool_thread(self, args: Dict[str, Any]) -> Dict[str, Any]:
         thread_id = _as_optional_str(args.get("thread_id"), "thread_id")
@@ -1464,6 +1516,14 @@ class AgentMailMCPServer:
                     "'arguments' in tools/call must be a JSON object",
                 )
 
+            meta = params.get("_meta")
+
+            def invoke(server, args):
+                if tool_name == "mail_read" and "msg_ids" in args:
+                    thread = meta.get("threadId") if isinstance(meta, dict) else None
+                    return server._tool_read(args, _as_optional_str(thread, "threadId"))
+                return server._handlers[tool_name](args)
+
             if self.store.mailbox:
                 from . import mailboxes as mb
                 box = self.store.mailbox
@@ -1482,6 +1542,8 @@ class AgentMailMCPServer:
                     if mb.team(box):
                         from .team_delivery import VerifiedInbox
                         scoped = AgentMailMCPServer(VerifiedInbox(self.store, identity), identity)
+                    elif tool_name == "mail_read" and "msg_ids" in tool_args:
+                        raise ValidationError("External batch reads require a signed team mailbox")
                     if tool_name == "mail_draft":
                         msg = scoped.store.read_message(tool_args["msg_id"], agent_id=identity)
                         mb.require(
@@ -1497,12 +1559,11 @@ class AgentMailMCPServer:
                         )
                         data = {"draft_for": msg["id"]}
                     else:
-                        data = scoped._handlers[tool_name](dict(tool_args, agent=identity))
+                        data = invoke(scoped, dict(tool_args, agent=identity))
                     return _tool_result(mb.tag(box, {"data": data, "identity": identity}))
                 except (AgentMailError,KeyError,ValueError,TypeError,OSError) as exc:
                     return _tool_result({'error':str(exc)},is_error=True)
-            handler = self._handlers.get(tool_name)
-            if handler is None:
+            if tool_name not in self._handlers:
                 return _tool_result(
                     {
                         "error": "unknown_tool",
@@ -1512,14 +1573,15 @@ class AgentMailMCPServer:
                 )
 
             try:
-                result = handler(tool_args)
+                result = invoke(self, tool_args)
                 if tool_name == "mail_send" and self.default_agent == result.get("from") == "codex":
                     # The MCP process can serve many threads. Only the host's per-call
                     # metadata identifies the caller. Never use target_session for this.
-                    meta = params.get("_meta")
                     if isinstance(meta, dict) and isinstance(meta.get("threadId"), str):
                         from .desktop import after_send
                         after_send(self.store, result, caller=meta["threadId"])
+                if tool_name == "mail_send" and tool_args.get("compact"):
+                    result = compact_receipt(result)
                 return _tool_result(result, is_error=False)
             except ClaimConflictError as exc:
                 return _tool_result(

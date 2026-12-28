@@ -33,7 +33,7 @@ from .store import (
 )
 from .sync import SyncError, init_git_sync, sync_store
 
-__version__ = "1.7.6"
+__version__ = "1.8.0"
 
 __all__ = [
     "__version__",

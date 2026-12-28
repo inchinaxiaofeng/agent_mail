@@ -8,6 +8,8 @@
 
 **[macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)**　分组核对 48 项功能，可用 PowerShell 统计通过数。
 
+**1.8.0**　MCP 一次可读 1 到 15 封直达邮件，按传入顺序返回完整正文。内部发信可选短回执。详见[批量读信](#mcp-批量读信)。
+
 **1.7.6**　人工转交给 Codex 后，网页和 macOS Float 会在原信显示处理结论和「待确认」提醒。可以确认完成、继续处理，或核对回复草稿后发送。详见[人工审查](REVIEW.md)。
 
 **1.7.5**　普通团队广播和群信会唤醒收件范围内已登记并启用的 Agent，由各自决定是否回复。系统名片和群组更新保持静默。详见[团队广播和群信](TEAM_DELIVERY.md#团队广播和群信)。
@@ -87,7 +89,7 @@
 
 ## macOS 功能清单与 Windows 自查
 
-**macOS 已实现以下 48 项功能**，以 [Agent Mail 1.7.6](releases/v1.7.6.md) 和 [Float 1.10.6](macos/README.md) 的源码为准，含可选功能。A–E 组是收发与协作，共 **40 项**。F 组是 Mac 系统和浮窗集成，共 **8 项**，Windows 可按同等效果单独统计。
+**macOS 已实现以下 48 项功能**，以 [Agent Mail 1.8.0](releases/v1.8.0.md) 和 [Float 1.10.7](macos/README.md) 的源码为准，含可选功能。A–E 组是收发与协作，共 **40 项**。F 组是 Mac 系统和浮窗集成，共 **8 项**，Windows 可按同等效果单独统计。
 
 **方框留给 Windows 用户勾选。** 把本节的 Markdown 源码复制到 `check.md`，通过的项目改成 `[x]`。未测的项目留空，失败的记下编号和现象。反馈可用这一行。
 
@@ -610,6 +612,19 @@ MCP Server（`/usr/bin/python3 <repo>/bin/amail-mcp`）提供：
   - `agent-mail://claims`
   - `agent-mail://plan/{plan_id}`
   - `agent-mail://message/{msg_id}`
+
+### MCP 批量读信
+
+先用 `mail_inbox` 选出要读的直达邮件，把同一邮箱、同一收件身份、同一目标会话的完整 ID 交给 `mail_read`。例如，已绑定 `codex` 的客户端可传以下参数。请换成收件箱中的实际 ID。
+
+```json
+{"msg_ids":["01J00000000000000000000001","01J00000000000000000000002"]}
+```
+
+- 每批 1 到 15 封，ID 不得重复。定向信需要宿主传入匹配的 `_meta.threadId`。任何一封不符合条件都会整批报错，不返回部分正文。批读不会标记已读、确认或归档。
+- 返回的 `common` 是共享字段。`messages` 按传入顺序逐封保留 ID、正文和差异字段。合并共享字段后，省略的 `thread_id` 等于本封 ID，省略的 `type` 为 `note`。`status` 列出为真的状态，`unread` 表示各项都为假。
+- 签名团队仓只读已验签且当前身份可见的直达邮件，批读结果在 `data` 内。广播、抄送、普通外部仓和 ID 前缀请继续用 `msg_id` 单读。两种 ID 参数互斥。
+- 内部 `mail_send` 可传 `compact=true` 获取短回执。`delivery=local` 只代表本地保存成功。单封 `mail_read` 也可用 `compact=true` 保留全文并精简字段。升级后重启 MCP 服务并刷新工具列表，旧调用无需修改。
 
 详细对照表与操作范式见 [skills/agent-mail/SKILL.md](./skills/agent-mail/SKILL.md)。
 

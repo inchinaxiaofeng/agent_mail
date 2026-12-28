@@ -30,7 +30,7 @@ python -m agent_mail web --open
 **使用 wheel** 时，在下载目录运行以下两行。单独用 pip 安装只会安装包。已用上面的安装器就跳过这一步。
 
 ```sh
-python -m pip install --upgrade "./agent_mail-1.7.6-py3-none-any.whl[desktop]"
+python -m pip install --upgrade "./agent_mail-1.8.0-py3-none-any.whl[desktop]"
 python -m agent_mail team service install
 ```
 

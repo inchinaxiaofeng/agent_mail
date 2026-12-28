@@ -204,6 +204,9 @@ Do not propagate it on routine replies or store it as session state.
 
 ## Output Token Economy
 
+- With Agent Mail 1.8+ MCP, prefer one `mail_read(msg_ids=[...])` for up to 15 relevant direct messages to the same identity and target session. Use unique full IDs from one inbox. Merge `common` into each ordered `messages` row (inside `data` for signed team mail). Batch reads never mark or acknowledge. Read broadcasts, CC and prefixes individually.
+- For internal `mail_send`, use `compact=true` when a short local receipt suffices. Check for `ack_error` before acting. Local save does not confirm remote delivery. See [MCP options](references/cli-mcp-reference.md#compact-mcp-output).
+
 - **Prefer compact CLI default text mode** (`amail ...`) for routine reads/inbox checks (~60-73% fewer tokens than JSON).
 - Use `--json` (compact/pruned by default; `--pretty` for humans) or MCP (`mail_*`) when structured fields are needed.
 

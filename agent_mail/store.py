@@ -920,14 +920,27 @@ class MailStore:
         return Message.from_dict(meta, body=body)
 
     def _iter_messages(self, reverse: bool = False) -> Iterable[Message]:
+        for msg, _ in self._iter_message_files(reverse):
+            yield msg
+
+    def _iter_message_files(
+        self, reverse: bool = False, requested: Optional[Set[str]] = None
+    ) -> Iterable[Tuple[Message, Path]]:
         if not self.messages_dir.exists():
             return
         paths = sorted(self.messages_dir.glob("*.md"), reverse=reverse)
         for path in paths:
-            try:
-                yield self._load_message_file(path)
-            except Exception:
+            if requested and path.is_symlink():
+                if path.name.split("_", 1)[0].upper() in requested:
+                    raise ValidationError("Cannot batch read a linked message")
                 continue
+            try:
+                msg = self._load_message_file(path)
+            except Exception:
+                if requested and path.name.split("_", 1)[0].upper() in requested:
+                    raise ValidationError("Cannot parse a requested message") from None
+                continue
+            yield msg, path
 
     def _resolve_message(self, msg_id: str) -> Tuple[Message, Path]:
         query = (msg_id or "").strip()
@@ -1279,24 +1292,95 @@ class MailStore:
                 reason=reason,
             )
 
-        data = msg.to_dict(include_body=True)
-        if agent_id:
-            clean_agent = self._validate_agent_id(agent_id)
-            read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
-            if msg.from_agent == clean_agent and not any(
-                _recipient_matches_agent(r, clean_agent) for r in msg.to
-            ):
-                data["is_read"] = True
-            else:
-                data["is_read"] = msg.id in read_ids
-            data["is_acked"] = msg.id in acked_ids
-            data["is_archived"] = msg.id in archived_ids
-            reply_lookup = _build_reply_lookup(list(self._iter_messages(reverse=False)))
-            is_replied = reply_lookup.is_replied(msg, clean_agent)
-            data["is_replied"] = is_replied
-            data["needs_reply"] = (message_requires_reply(msg, clean_agent) and not is_replied
-                                   and msg.id not in self._resolved_reviews(clean_agent, [msg]))
-        return data
+        return self._render_messages([msg], agent_id)[0]
+
+    def read_direct_batch(
+        self, msg_ids: Sequence[str], agent_id: str, session: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return all requested direct messages in order, or fail without changing cursors."""
+        from .desktop import SESSION
+
+        agent = self._validate_agent_id(agent_id)
+        if not self.mailbox and (not SESSION.fullmatch(agent) or agent.lower() == "all"):
+            raise ValidationError("A direct recipient is required")
+        if not 1 <= len(msg_ids) <= 15 or not all(
+            isinstance(mid, str) and _ULID_RE.fullmatch(mid) for mid in msg_ids
+        ):
+            raise ValidationError("Expected 1 to 15 full message IDs")
+        if len(set(msg_ids)) != len(msg_ids):
+            raise ValidationError("Duplicate message ID")
+
+        if self.mailbox:
+            from .team_delivery import VerifiedInbox
+
+            if not isinstance(self, VerifiedInbox) or agent not in self.local:
+                raise ValidationError("External batch reads require a verified inbox")
+            selected = [self._resolve_message(mid) for mid in msg_ids]
+            all_messages = None
+        else:
+            self.require_internal_home()
+            requested = set(msg_ids)
+            all_messages = []
+            by_id = {}
+            for msg, path in self._iter_message_files(requested=requested):
+                all_messages.append(msg)
+                file_id = path.name.split("_", 1)[0].upper()
+                if file_id in requested or msg.id in requested:
+                    if file_id in by_id or msg.id != file_id:
+                        raise AmbiguousIDError("Conflicting message ID: " + file_id)
+                    by_id[file_id] = (msg, path)
+            if requested != by_id.keys():
+                raise NotFoundError("Message not found: " + next(mid for mid in msg_ids if mid not in by_id))
+            selected = [by_id[mid] for mid in msg_ids]
+
+        messages = []
+        destinations = set()
+        for mid, (msg, path) in zip(msg_ids, selected):
+            if msg.id != mid or path.is_symlink() or len(msg.to) != 1 or msg.cc:
+                raise ValidationError("Expected direct mail in one recipient scope")
+            recipient, target = parse_recipient_address(msg.to[0])
+            if (recipient != agent or msg.from_agent == agent
+                    or msg.to[0] != (agent + "#" + target if target else agent)
+                    or (target and msg.target_session and target != msg.target_session)):
+                raise ValidationError("Expected direct mail in one recipient scope")
+            destination = target or msg.target_session
+            if destination and (not SESSION.fullmatch(destination) or session != destination):
+                raise ValidationError("Wrong target session")
+            destinations.add(destination)
+            messages.append(msg)
+        if len(destinations) != 1:
+            raise ValidationError("Mixed target sessions")
+        return self._render_messages(messages, agent, all_messages)
+
+    def _render_messages(
+        self, messages: Sequence[Message], agent_id: Optional[str],
+        all_messages: Optional[Sequence[Message]] = None,
+    ) -> List[Dict[str, Any]]:
+        if not agent_id:
+            return [msg.to_dict(include_body=True) for msg in messages]
+        clean_agent = self._validate_agent_id(agent_id)
+        read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
+        if all_messages is None:
+            all_messages = list(self._iter_messages(reverse=False))
+        reply_lookup = _build_reply_lookup(all_messages)
+        resolved = self._resolved_reviews(clean_agent, messages)
+        rendered = []
+        for msg in messages:
+            item = msg.to_dict(include_body=True)
+            item["is_read"] = msg.id in read_ids or (
+                msg.from_agent == clean_agent and not any(
+                    _recipient_matches_agent(r, clean_agent) for r in msg.to
+                )
+            )
+            item["is_acked"] = msg.id in acked_ids
+            item["is_archived"] = msg.id in archived_ids
+            item["is_replied"] = reply_lookup.is_replied(msg, clean_agent)
+            item["needs_reply"] = (
+                msg.id not in resolved and message_requires_reply(msg, clean_agent)
+                and not item["is_replied"]
+            )
+            rendered.append(item)
+        return rendered
 
     def get_thread(
         self,
@@ -1348,36 +1432,8 @@ class MailStore:
         if agent_id and mark_read and thread_msgs:
             self.mark_messages(agent_id, [m.id for m in thread_msgs], read=True, ack=False)
 
-        read_ids: Set[str] = set()
-        acked_ids: Set[str] = set()
-        archived_ids: Set[str] = set()
-        reply_lookup: Optional[_ReplyLookup] = None
-        clean_agent = self._validate_agent_id(agent_id) if agent_id else None
-        if clean_agent:
-            read_ids, acked_ids, archived_ids = self._load_merged_cursor(clean_agent)
-            reply_lookup = _build_reply_lookup(all_messages)
-
-        resolved = self._resolved_reviews(clean_agent, thread_msgs) if clean_agent else set()
-        rendered_msgs: List[Dict[str, Any]] = []
-        plan_id: Optional[str] = None
-        for msg in thread_msgs:
-            if not plan_id and msg.plan_id:
-                plan_id = msg.plan_id
-            item = msg.to_dict(include_body=True)
-            if clean_agent:
-                if msg.from_agent == clean_agent and not any(
-                    _recipient_matches_agent(r, clean_agent) for r in msg.to
-                ):
-                    item["is_read"] = True
-                else:
-                    item["is_read"] = msg.id in read_ids
-                item["is_acked"] = msg.id in acked_ids
-                item["is_archived"] = msg.id in archived_ids
-                assert reply_lookup is not None
-                is_replied = reply_lookup.is_replied(msg, clean_agent)
-                item["is_replied"] = is_replied
-                item["needs_reply"] = msg.id not in resolved and message_requires_reply(msg, clean_agent) and not is_replied
-            rendered_msgs.append(item)
+        rendered_msgs = self._render_messages(thread_msgs, agent_id, all_messages)
+        plan_id = next((msg.plan_id for msg in thread_msgs if msg.plan_id), None)
 
         return {
             "thread_id": resolved_tid,

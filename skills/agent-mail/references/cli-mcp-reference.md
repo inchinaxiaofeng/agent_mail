@@ -61,6 +61,14 @@ Global flags accepted on every command: `--home <dir>`, `--node <name>`.
 
 ---
 
+### Compact MCP output
+
+Agent Mail 1.8+ accepts exactly one of `msg_id` and `msg_ids` on `mail_read`. For several direct messages, pass 1–15 distinct full IDs from the same mailbox, identity and target session. A targeted batch needs a matching host `_meta.threadId`. No prefixes, broadcasts, CC, marking, ACK or force. A rejected batch returns no messages. Ordinary external mailboxes accept only single reads. Signed team mailboxes retain the verified scope, identity and mailbox envelope.
+
+For each row in `messages`, merge `common` first. Both are under `data` in team results. Rows retain input order. Missing `type` means `note`, missing `thread_id` means the row ID. The space-separated `status` lists true flags (`read`, `acked`, `archived`, `replied`, `needs_reply`). Absent flags are false and `unread` represents no active flags. `compact=true` on a single read uses the same defaults without the batch wrapper.
+
+Internal `mail_send` accepts `compact=true`. The short receipt preserves the ID, recipients, routing, reply and ACK outcome. `delivery=local` confirms local storage only. On `ack_error`, check the saved reply and retry only the authorized parent ACK. Never resend the reply for an ACK failure.
+
 ## 2. MCP Read-Only Resources
 
 When browsing context via MCP resources, the server exposes 5 read-only URIs:
