@@ -113,6 +113,91 @@ class Team(Route, unittest.TestCase):
         self.post(dict(actions.fields(new), action="review-confirm", decision="handled", note="完成"))
         self.assertEqual(web_reviews.lists(self.store)[1][0]["reply"], reply["reply"])
 
+    def test_cross_thread_retest_request_boundary(self):
+        """Original-thread-only routing misses a retest sent on another thread until a cross-thread clue is given."""
+        row, = web_reviews.reviews(self.store)
+        first_reply = self.post(dict(actions.reply(row), body="两个 PR 暂缓合并，等新提交。"))
+        self.assertEqual(first_reply["receipt"], "verified")
+        # Second reply in the same thread, still without any retest request.
+        self.live.ask(
+            "已收到暂缓合并结论，后续再同步。",
+            kind="note",
+            expects=False,
+            parent=first_reply["reply"],
+        )
+        self.assertEqual(self.live.drain(), ["quiet"])
+        self.assertEqual(len(self.store.get_thread(self.mid)["messages"]), 3)
+
+        # Formal Windows retest request sent in a separate thread (cf. 01MAYP26HV98ZESQ8T7DT5F6EE).
+        retest = self.store.send_message(
+            handoff.fixtures.ME,
+            [handoff.fixtures.PEER],
+            "Windows 复测步骤",
+            "正式版已发布，请按新包在 Windows 真机复测。",
+            msg_type="question",
+            expects_reply=True,
+        )
+        self.assertEqual(retest["delivery"], "verified")
+        retest_id = retest["id"]
+        self.assertNotEqual(retest["thread_id"], self.mid)
+
+        row, = web_reviews.lists(self.store)[1]
+        self.assertEqual(self.preview(row)["answers"], [])
+
+        def cross_thread_aware_router(sid, workspace, prompt, ready, *, receipt):
+            self.assertEqual(sid, "hub")
+            self.assertTrue(ready())
+            self.prompts.append(prompt)
+            if retest_id in prompt:
+                answer = f"已核对跨线程复测请求 {retest_id}：正式复测请求已发出并核验投递，无需重发，等待真机结果。"
+            else:
+                answer = "原线程已有两封回信且尚未包含复测请求。正式版发布后再发 Windows 复测请求。"
+            receipt.update(turn_id=f"decision-{len(self.prompts)}", final_text=answer)
+            return "completed"
+
+        self.router.side_effect = cross_thread_aware_router
+
+        # Round 1: only original thread context is supplied.
+        first = self.run_order(dict(self.order(row), instruction="这封邮件现在该怎么处理？"))
+        self.worker.assert_not_called()
+        self.assertEqual((first["state"], first["routed"], first["has_result"]), ("assigned", True, True))
+        self.assertEqual(first["reply"], first_reply["reply"])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn(self.mid, self.prompts[0])
+        self.assertIn("同一邮件线程", self.prompts[0])
+        self.assertNotIn(retest_id, self.prompts[0])
+        self.assertNotIn("Windows 真机复测", self.prompts[0])
+        preview1 = self.preview(first)
+        self.assertEqual(preview1["feedback"]["projects"], [])
+        self.assertIn("尚未包含复测请求", preview1["feedback"]["summary"])
+        self.assertIn("上次结论 · 原线程已有两封回信", preview1["router"]["context"])
+
+        # Round 2: owner supplies the cross-thread retest ID when returning to Router.
+        second = self.run_order(
+            dict(
+                self.order(first),
+                instruction=f"另一条线程已发出正式复测请求 {retest_id}，请核对当前处理建议",
+            )
+        )
+        self.worker.assert_not_called()
+        self.assertEqual((second["state"], second["routed"], second["has_result"]), ("assigned", True, True))
+        self.assertEqual(second["reply"], first_reply["reply"])
+        self.assertEqual(len(self.prompts), 2)
+        self.assertIn(retest_id, self.prompts[1])
+        self.assertIn(self.mid, self.prompts[1])
+        self.assertIn("上次结论 · 原线程已有两封回信", self.prompts[1])
+        preview2 = self.preview(second)
+        self.assertEqual(preview2["feedback"]["projects"], [])
+        self.assertIn(retest_id, preview2["feedback"]["summary"])
+        self.assertIn("无需重发", preview2["feedback"]["summary"])
+        self.assertIn(retest_id, preview2["router"]["context"])
+        self.assertNotIn("发布后再发", preview2["router"]["context"])
+
+        self.post(dict(actions.fields(second), action="review-confirm", decision="handled", note="已核对跨线程复测请求"))
+        active, history = web_reviews.lists(self.store)
+        self.assertFalse(active)
+        self.assertEqual(history[0]["reply"], first_reply["reply"])
+
     def test_direct_reply_after_results_does_not_complete_assignment(self):
         result = self.run_order(self.order())
         out = self.post(dict(actions.reply(result), body="OK"))
