@@ -149,11 +149,23 @@ extension PanelApp {
                 precondition(!island.replacesIsland && abs(panel.frame.maxY-shifted.minY+6)<1)
                 hostChanged(replacing(host(true)))
                 print("OK island replacement, no feedback loop, legacy host fallback")
+                var review = replacing(command("show")).userInfo!
+                review["review"] = true
+                commandReceived(Notification(name:Island.command, userInfo:review))
+                try await wait("!I('modal-reviews').hidden && I('review-active').getAttribute('aria-pressed')==='true'")
+                try await wait("I('modal-reviews').hidden", "Q('#modal-reviews .modal-close').click()")
+                recordReviews(3, 1)
+                recordReviews(2, 3)
+                precondition(island.simulatedPosts.last?["reviews"] as? Int == 3)
+                precondition(island.simulatedPosts.last?["confirmations"] as? Int == 1)
+                precondition(island.status.unread == 5)
+                recordReviews(0, 0)
+                print("OK independent approval counts and read-only review command")
                 let before = island.simulatedPosts.count
                 heartbeat()
                 precondition(island.simulatedPosts.count == before+1)
                 for data in island.simulatedPosts {
-                    precondition(Set(data.keys)==["unread","expanded","online"] && PropertyListSerialization.propertyList(data,isValidFor:.binary))
+                    precondition(Set(data.keys)==["unread","expanded","online","reviews","confirmations"] && PropertyListSerialization.propertyList(data,isValidFor:.binary))
                 }
                 @MainActor func shortcut(_ code: UInt16, up: Bool = false, shift: Bool = false) -> NSEvent {
                     NSEvent.keyEvent(with: up ? .keyUp : .keyDown, location:.zero, modifierFlags:shift ? .shift : [],
@@ -349,15 +361,19 @@ extension PanelApp {
                 precondition(!island.status.online && island.status.unread == 5)
                 await refreshCount()
                 precondition(island.status.online && island.status.unread == 5 && !island.presented)
-                let legacy = try await Self.ownerUnread { path in
-                    if path == "api/mailboxes?unread=1" {
+                let legacy = try await Self.ownerCounts { path in
+                    if path == "api/mailboxes?unread=1&reviews=1" {
                         return (200, Data(#"{"boxes":[{"unread":1,"counts_by_identity":{"cc@alice":{"unread":1}}},{"unread":2}]}"#.utf8))
                     }
                     precondition(path == "api/overview?agent=human")
                     return (200, Data(#"{"counts":{"unread":4}}"#.utf8))
                 }
-                precondition(legacy == 7)
-                let failed = try? await Self.ownerUnread { _ in (503, Data()) }
+                precondition(legacy.unread == 7 && legacy.reviews == nil)
+                let result = try await Self.ownerCounts { _ in
+                    (200, Data(#"{"unread":9,"reviews":2,"confirmations":1}"#.utf8))
+                }
+                precondition(result.reviews == 2 && result.confirmations == 1 && result.unread == 9)
+                let failed = try? await Self.ownerCounts { _ in (503, Data()) }
                 precondition(failed == nil)
                 print("OK hidden owner total includes team broadcast once, legacy counts, failed refresh")
                 commandReceived(replacing(command("show")))

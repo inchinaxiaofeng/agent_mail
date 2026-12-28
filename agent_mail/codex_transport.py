@@ -24,6 +24,37 @@ class Busy(Exception):
     """The queue has not been touched. A later attempt is safe."""
 
 
+def _final_text(turn):
+    """Only a terminal, visible answer to one request may leave this thread."""
+    items = turn["items"]
+    if turn.get("error") or turn.get("itemsView", "full") != "full":
+        return None
+    # A human may steer a running turn. Its final answer could then refer to
+    # something other than the queued prompt, even if the receipt matched.
+    users = [i for i in items if i["type"] == "userMessage"]
+    if len(users) != 1 or len(users[0]["content"]) != 1:
+        return None
+    # Older providers have no phase. Only accept the terminal item, never
+    # search backwards through tools, partial replies or hidden answers.
+    item = items[-1]
+    if (
+        item["type"] != "agentMessage"
+        or item.get("phase") not in ("final_answer", None)
+        or item.get("delivery") is not None
+        or item.get("questions")
+    ):
+        return None
+    moderation = item.get("moderation")
+    if moderation is not None:
+        if not isinstance(moderation, dict) or moderation.get("moderated") is not False:
+            return None
+        display = moderation.get("display")
+        if display is not None and (not isinstance(display, dict) or display.get("mode") != "show"):
+            return None
+    text = item.get("text")
+    return text if isinstance(text, str) and text.strip() else None
+
+
 def matches_thread(thread, sid, project):
     path = Path(thread.get("path") or "")
     if (
@@ -106,6 +137,7 @@ class Server:
         return last["id"]
 
     def send(self, sid, previous, text):
+        self.last_answer = None
         if self.url is None:
             # Same queue as codex queue --resume. Never retry an ambiguous enqueue
             # or substitute turn/start, which could interrupt another user's turn.
@@ -178,6 +210,9 @@ class Server:
                 and row["id"] == last.get("id")
                 and matches
             ):
+                answer = _final_text(row)
+                if answer:
+                    self.last_answer = (sid, row["id"], answer)
                 return row["id"]
             raise RuntimeError("No matching completed turn")
         raise TimeoutError("Turn completion")

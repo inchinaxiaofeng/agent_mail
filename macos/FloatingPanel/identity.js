@@ -62,6 +62,13 @@
         const boxes = data.boxes || [];
         canMount = data.can_mount === true;
         identities = new Map(boxes.map(box => [box.store_id, box]));
+        if (resp.ok && Array.isArray(data.internal_reviews)) {
+          const rows = data.internal_reviews.concat(boxes.flatMap(box =>
+            box.team && !box.observe && box.me?.startsWith("human@") ? box.reviews || [] : []));
+          window.webkit.messageHandlers.agentMailFloat.postMessage({
+            reviews:rows.length, confirmations:rows.filter(r => r.state === 'assigned' && r.has_result === true).length
+          });
+        }
       }
       if (url.pathname === '/api/overview') {
         const data = resp.ok ? await resp.clone().json() : null;

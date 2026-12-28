@@ -43,7 +43,8 @@
 
       <div class="topbar-right">
         <button id="review-alert" class="btn btn-sm" type="button" aria-haspopup="dialog" aria-controls="modal-reviews" hidden>
-          待审 <span id="review-alert-count" aria-live="polite" aria-atomic="true">0</span>
+          <span class="review-alert-total">待审 <span id="review-alert-count" aria-live="polite" aria-atomic="true">0</span></span>
+          <span id="review-alert-confirm" aria-live="polite" aria-atomic="true" hidden></span>
         </button>
         <button id="btn-poll-toggle" class="poll-pill" type="button" aria-pressed="true" title="每 5 秒刷新一次，点击暂停或恢复">
           <span class="poll-dot" id="poll-dot"></span>
@@ -510,6 +511,7 @@
         <div id="review-detail" hidden>
           <button class="link-btn" id="review-back" type="button">返回列表</button>
           <div id="review-meta"></div>
+          <section id="review-feedback" aria-label="Agent 处理结果" hidden></section>
           <pre id="review-body" tabindex="0" aria-label="原信正文"></pre>
           <div id="review-progress" role="status" aria-live="polite"></div>
           <div class="review-actions" id="review-actions"></div>

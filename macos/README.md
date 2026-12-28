@@ -1,4 +1,6 @@
-# Agent Mail Float 1.10.5
+# Agent Mail Float 1.10.6
+
+配合 Agent Mail 1.7.6 使用。Codex 转交有结果后，标题栏显示橙色「待确认」，折叠时也能打开。查看结论、回复草稿或跳到接收会话，详见[人工审查](../REVIEW.md)。
 
 浮窗连接的 Agent Mail 服务升级到 1.7.5 后，普通团队广播会唤醒收件范围内已登记的 Agent，由它们自行判断是否回复。名片和群组更新保持静默。
 
@@ -10,6 +12,8 @@
 
 ## 1.10.1
 
+搭配支持待审的 Glass Island 时，蓝色信封是未读数，旁边的橙色入口是待审总数，其中包含已返回结果的待确认邮件。待审为零时岛上收起橙色入口。点击它只打开待审列表，已有草稿或弹窗不会被替换。旧版宿主仍可点信封进入邮箱查看待审。
+
 菜单栏和灵动岛在窗口隐藏或编辑草稿时也会显示内部 human 加上各启用邮箱所有者的未读总数。团队广播只计一次。搭配 1.7.1 Web 服务时，后台只取总数。旧服务仍可通过邮箱列表和内部未读数合计。
 
 ## 1.10.0
@@ -18,7 +22,7 @@
 
 ## 1.9.0
 
-配合 Agent Mail 1.6.0 的 Web 服务，在团队邮箱选择本机 human 身份，点击「自动问答」管理已登记的接收器和白名单。顶部「待审」显示所有邮箱的待审数量。可预览原信和标记已审，内部邮箱按其他身份打开对话请使用网页版。
+配合 Agent Mail 1.6.0 的 Web 服务，在团队邮箱选择本机 human 身份，点击「自动问答」管理已登记的接收器和白名单。顶部「待审」显示所有邮箱的待审数量。可预览原信和记录处理结果，内部邮箱按其他身份打开对话请使用网页版。
 
 共享 Glass Island 时先点信封，在邮箱顶部选择「讨论室」。粘贴 GitHub Issue 或评论链接即可查看。本机订阅按议题和接收身份显示，定向唤醒只允许通过本机 CLI 授权。点「定位并引用」后复制草稿到 GitHub 发布。草稿按引用目标保留在当前窗口，重载或退出前请复制保存。需要同机运行 1.2.0 或更新的 amail Web 服务。未开启共享时，独立浮窗使用同一入口。
 
@@ -59,14 +63,14 @@ open "macos/Agent Mail Float.app"
 | 通知名 | 发送方 | 字段 |
 | --- | --- | --- |
 | `local.clawdstudio.island.host.v1` | 宿主 | `frame`、`expanded`、`visible`、可选 `mailReplacesIsland` |
-| `local.clawdstudio.island.command.v1` | 宿主 | `target = mail`、`action = show` 或 `hide`、`frame`、可选 `mailReplacesIsland` |
-| `local.clawdstudio.island.mail.v1` | 悬浮窗 | `unread`、`expanded`、`online` |
+| `local.clawdstudio.island.command.v1` | 宿主 | `target = mail`、`action = show` 或 `hide`、`frame`、可选 `mailReplacesIsland`，`show` 可附 `review = true` 打开待审 |
+| `local.clawdstudio.island.mail.v1` | 悬浮窗 | `unread`、`expanded`、`online`、`reviews`（待审总数）、`confirmations`（其中待确认数） |
 
 当宿主同时声明 `panelDrag` 和 `mailReplacesIsland` 时，标题拖动只在松手时发送 `local.clawdstudio.island.move.v1`，字段为 `source = mail` 和窗口 `frame`。
 
 当宿主声明 `mailReplacesIsland = true` 时，邮箱对齐收起条的顶边和水平中心，并在屏幕边缘避让。宿主让位时仍发送 `visible = true`、`expanded = false` 和原收起条坐标。只有用户隐藏宿主或宿主退出时才发送 `visible = false`。
 
-悬浮窗每 2 秒及状态变化时发布一次状态。窗口隐藏或网页暂停刷新时，通过只读请求补充未读总数。其他本机进程也可以监听或发送分布式通知。状态通知不含发件人、主题或正文，控制指令仅支持显隐。
+悬浮窗每 2 秒及状态变化时发布一次状态。窗口隐藏或网页暂停刷新时，通过只读请求补充未读、待审和待确认数。其他本机进程也可以监听或发送分布式通知。状态通知不含发件人、主题或正文，控制指令仅控制显示和定位，不能确认、转交或发信。
 
 ## 模拟测试
 

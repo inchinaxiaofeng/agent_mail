@@ -14,6 +14,33 @@
 #review-alert-count, #count-reviews {
   font-variant-numeric: tabular-nums;
 }
+.review-alert-total { display: inline-flex; align-items: center; gap: inherit; }
+#review-alert-confirm, .review-ready {
+  font-weight: 650;
+  color: #fff;
+  background: #9d3900;
+  border-radius: var(--radius-pill);
+  line-height: 1.5;
+  padding: 1px 7px;
+}
+#review-alert.has-results {
+  padding-right: 4px;
+  background: #ffedd5;
+  border-color: #f39444;
+}
+@media (max-width: 986px) {
+  #review-alert.has-results {
+    flex-direction: column;
+    gap: 1px;
+    height: 42px;
+    padding: 2px;
+    border-radius: 10px;
+    font-size: 11px;
+  }
+  #review-alert.has-results .review-alert-total { gap: 4px; }
+  #review-alert.has-results #review-alert-count { line-height: 14px; }
+  #review-alert-confirm { padding-inline: 4px; border-radius: 6px; }
+}
 #review-alert-count {
   min-width: 18px;
   padding: 0 4px;
@@ -31,6 +58,7 @@
   background: #933700;
   color: white;
 }
+#review-alert.has-results #review-alert-count { background: transparent; color: inherit; min-width: 0; padding: 0; }
 #review-alert:hover { box-shadow: 0 0 0 2px var(--border-strong); }
 #count-reviews.has-items { border-radius: var(--radius-pill); padding: 2px 8px; }
 @media (min-width: 701px) and (max-width: 820px) {
@@ -135,6 +163,47 @@
 .live-save { justify-self: end; }
 #live-error, #review-error { color: var(--danger); overflow-wrap: anywhere; }
 .review-reason { font-size: 13px; color: var(--type-question-fg); }
+.review-reason.review-ready {
+  width: fit-content;
+  margin-top: 2px;
+  font-size: 12px;
+  color: #8f3100;
+  background: #ffdfae;
+}
+#review-feedback {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid #e98231;
+  border-radius: var(--radius-md);
+  background: var(--warning-soft);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  font-size: 13px;
+}
+.review-feedback-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.review-feedback-bar strong { margin-right: auto; font-size: 14px; }
+.review-feedback-bar .review-session { text-decoration: none; }
+.review-summary {
+  margin: 0;
+  font: 14px/1.6 var(--font-sans);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 28dvh;
+  overflow: auto;
+}
+.review-summary, #review-log, #review-meta .mono { -webkit-user-select: text; user-select: text; }
+.review-draft summary { cursor: pointer; font-weight: 600; }
+.review-draft[open] summary { margin-bottom: 6px; }
+#review-feedback p { margin: 0; }
+#review-detail #review-feedback:not([hidden]) + #review-body { max-height: 18dvh; }
+#review-feedback:not([hidden]) + #review-body::before {
+  display: block;
+  content: "原信";
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-size: 12px;
+}
 #review-detail { display: grid; gap: 12px; }
 #review-back { justify-self: start; }
 #review-body {

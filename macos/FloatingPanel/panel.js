@@ -147,7 +147,10 @@
       const count = Number($('count-reviews').textContent) || 0;
       const badge = $('review-alert') || $('btn-reviews');
       reviews.hidden = badge.hidden;
-      const label = $('btn-reviews').hidden ? '待审' : '待审 ' + (count > 99 ? '99+' : count);
+      const ready = Number(badge.dataset.confirmCount) || 0;
+      const label = $('btn-reviews').hidden ? '待审' :
+        ready ? '待确认 ' + (ready > 99 ? '99+' : ready) : '待审 ' + (count > 99 ? '99+' : count);
+      reviews.classList.toggle('has-results', ready > 0);
       if (reviews.textContent !== label) reviews.textContent = label;
       reviews.title = badge.title || '所有邮箱 · 待审 ' + count + ' 封 · 查看审查记录';
       reviews.setAttribute('aria-haspopup', badge.getAttribute('aria-haspopup') || 'dialog');
@@ -197,6 +200,8 @@
   for(const el of [list,$("mb-sync-note"),$('count-unread'),$('count-attention'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
   for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
     obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
+  // A handoff can finish without changing the total pending count.
+  if ($('review-alert')) obs.observe($('review-alert'),{attributes:true,attributeFilter:['data-confirm-count','hidden','title']});
   if ($('room')) obs.observe($('room'),{attributes:true,attributeFilter:['open']});
   // The native panel only needs focus state, never input content.
   const updateEditing = () => post({editing:!!document.activeElement?.matches('input,textarea,select,[contenteditable="true"]')});

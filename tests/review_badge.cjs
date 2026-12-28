@@ -16,6 +16,13 @@ async function exercise(browser, float) {
     peers: [agent], members: [], groups: [], unread: 0 };
   const row = { store_id: "team", identity: agent, from: "cc@bob", state: "open", subject: "部署咨询",
     reason: "总台已分拣，待转交", created_at: new Date().toISOString() };
+  const target = "00000000-0000-0000-0000-000000000001";
+  const feedback = { session:target, turn_id:"turn-1", summary:"已查收件记录。桌面提醒正常，暂时无需改动。",
+    draft:"已确认桌面提醒正常。", truncated:false };
+  const transfer = { ...row, id:"worker", state:"assigning", target, created_at:"2021-01-01T00:00:00Z",
+    subject:"收件与提交状态", turn_id:feedback.turn_id };
+  const changes = [];
+  let handed = false;
   let count = 6, deadline = 0;
   if (float) {
     await page.addInitScript(css => {
@@ -32,6 +39,11 @@ async function exercise(browser, float) {
     if (/^\/static\/(?:vendor\/)?[\w.-]+$/.test(path)) return route.fulfill({ path: join(web, path.slice(8)) });
     if (path === "/api/mailboxes" && req.method() === "GET") {
       team.reviews = Array.from({length: count}, (_,i) => ({...row, id: String(i)}));
+      if (handed) {
+        const archived = ["handled","covered"].includes(transfer.state);
+        team.review_history = archived ? [transfer] : [];
+        if (!archived) team.reviews.push(transfer);
+      }
       if (deadline) {
         const waiting = Date.now() < deadline;
         const item = {...row, id:"due1", remind_at:deadline/1000, state:waiting ? "snoozed" : "due"};
@@ -40,7 +52,25 @@ async function exercise(browser, float) {
       }
       return route.fulfill({json:{boxes:[team], internal_reviews:[]}});
     }
-    if (req.method() === "POST") assert.equal(req.postDataJSON().action, "list");
+    if (req.method() === "POST") {
+      const post = req.postDataJSON();
+      if (handed && post.action.startsWith("review-")) {
+        assert.equal(post.id, transfer.id);
+        assert.equal(post.identity, owner);
+        assert.equal(post.receiver, agent);
+        if (post.action === "review-preview") {
+          const result = transfer.has_result || ["handled","covered"].includes(transfer.state);
+          return route.fulfill({json:{state: transfer.state, body:"桌面收件提醒正常吗？",
+            feedback:result ? feedback : null, events:[{state:transfer.state, at:Date.now()/1000, target}]}});
+        }
+        changes.push(post);
+        assert.equal(post.action, "review-confirm");
+        transfer.state = post.decision;
+        transfer.has_result = false;
+        return route.fulfill({json:{state:transfer.state}});
+      }
+      assert.equal(post.action, "list");
+    }
     return route.fulfill({json:{counts:{unread:11}, default_agent:"human", messages:[]}});
   });
   await page.goto("http://agent-mail.test/");
@@ -112,9 +142,105 @@ async function exercise(browser, float) {
   assert(await page.locator("#modal-reviews").isHidden());
   await page.locator(".toast").getByText(/切回 human/).waitFor();
   assert.equal(await page.locator("#team-identity").inputValue(), agent);
+  await page.locator("#team-identity").selectOption(owner);
+  await page.locator(".mb-pick").selectOption("internal");
+
+  // Keep the read-only preview open while a desktop turn finishes.
+  handed = true;
+  count = 2;
+  const $ = sel => page.locator(sel);
+  await $("#btn-refresh-mail").click();
+  await expectCount(3);
+  await badge.click();
+  await $('.review-item[data-id="worker"] .review-open').click();
+  await $("#review-progress").filter({hasText:/核对目标会话/}).waitFor();
+  assert(await $("#review-feedback").isHidden());
+  Object.assign(transfer, { state:"assigned", has_result:true });
+  await $("#review-feedback").waitFor();
+  await $(".toast").getByText(/Agent 已返回/).waitFor();
+  assert.equal(await $(".review-summary").first().textContent(), feedback.summary);
+  assert.equal(await $(".review-session").getAttribute("href"), "codex://threads/"+target);
+  assert.match(await badge.getAttribute("title"), /待审 3 封 · 其中待确认 1 封/);
+  assert.equal(await $("#review-alert").getAttribute("data-confirm-count"), "1");
+  await $("#review-back").click();
+  assert.equal(await $(".review-item").first().getAttribute("data-id"), transfer.id);
+  assert.match(await $(".review-item").first().innerText(), /待确认/);
+  assert(!(await $("#review-list").innerText()).includes(feedback.summary));
+  await page.keyboard.press("Escape");
+  for (const w of float ? [900,390] : [1280,987,901,820,701,471,410,390,320]) {
+    await size(w);
+    assert.match(await badge.innerText(), /待确认 1/);
+    if ([1280,390,320].includes(w)) await snap((float ? "float-" : "web-") + "ready-" + w);
+  }
+  if (float) {
+    await page.evaluate(() => window.amSetFolded(true));
+    await size(390,52);
+    await snap("float-ready-folded");
+  }
+  await badge.click();
+  await page.setViewportSize({width:float ? 390 : 1120,height:800});
+  await $(".review-open").first().click();
+  await $("#review-confirm").waitFor();
+  await snap(float ? "float-result" : "web-result");
+  assert(await $("#review-detail").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await $("#review-reply").click();
+  assert.equal(await $("#review-input").inputValue(), feedback.draft);
+  assert(await $("#review-input").isEditable());
+  await $("#review-input").fill("改过的草稿");
+  await $("#review-submit").click();
+  assert(await $("#review-submit").isDisabled());
+  assert(!await $("#review-consent").isChecked());
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-return").click();
+  assert.equal(await $("#review-input").inputValue(), "");
+  await $("#review-editor").getByText("取消").click();
+  assert.deepEqual(changes, []);
+  await $("#review-back").click();
+  feedback.summary = "<img onerror=alert(1)>";
+  feedback.draft = "";
+  await $(".review-open").first().click();
+  await $("#review-feedback").waitFor();
+  assert.equal(await $(".review-summary").textContent(), feedback.summary);
+  assert.equal(await $("#review-feedback img").count(), 0);
+  await $("#review-reply").click();
+  assert.equal(await $("#review-input").inputValue(), "");
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-confirm").click();
+  await $("#review-submit").click();
+  await $("#review-history[aria-pressed=true]").waitFor();
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].decision, "handled");
+  assert.equal(await $("#review-alert").getAttribute("data-confirm-count"), "0");
+  await $(".review-open").click();
+  await $("#review-feedback").waitFor();
+  assert.equal(await $(".review-summary").textContent(), feedback.summary);
+  assert.equal(await $("#review-confirm").count(), 0);
+  assert.equal(await $("#review-reply").count(), 0);
+  await $("#review-back").click();
+  transfer.state = "covered";
+  await $("#review-refresh").click();
+  await $(".review-item").filter({hasText:/同一对话已答复/}).locator(".review-open").click();
+  await $("#review-feedback").waitFor();
+  assert.equal(await $(".review-summary").textContent(), feedback.summary);
+  await $("#review-back").click();
+  Object.assign(transfer, { state:"assigned", has_result:true });
+  await $("#review-refresh").click();
+  await $("#review-active").filter({hasText:/待处理 3/}).click();
+  await $(".review-open").first().click();
+  await $("#review-return").click();
+  await $("#review-input").fill("仍需核对");
+  await $("#review-submit").click();
+  await $('.review-item[data-id="worker"] .review-open').click();
+  await $("#review-reply").click();
+  assert(await $("#review-feedback").isHidden());
+  assert.equal(await $("#review-input").inputValue(), "");
+  assert.deepEqual(changes.map(x=>x.decision), ["handled","open"]);
+  await page.keyboard.press("Escape");
+  assert.equal(await $("#review-feedback").textContent(), "");
   assert.deepEqual(errors, []);
   await page.close();
-  console.log("PASS", float ? "Float" : "Web", "review entry, live count, history, owner isolation");
+  console.log("PASS", float ? "Float" : "Web", "review entry, live result, owner isolation, editable draft, confirmed history");
 }
 
 (async () => {

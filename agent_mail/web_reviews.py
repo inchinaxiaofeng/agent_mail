@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -125,7 +127,20 @@ def _events(path):
 def _record(store, path, state, **detail):
     events = _events(path)
     events.append(dict(state=state, at=time.time(), **detail))
-    store._atomic_write_json(path, {"events": events})
+    # The journal can contain unsent drafts. Create it owner-only, including
+    # subsequent writes to the same journal after the review has been closed.
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    )
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump({"events": events}, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return len(events)
 
 
@@ -320,6 +335,7 @@ def _entries(store):
             "state": state,
             "target": last.get("target"),
             "turn_id": last.get("turn_id"),
+            "has_result": state == "assigned" and bool(_last_feedback(events)),
             "remind_at": remind_at,
             "needs_reply": message_requires_reply(msg, identity),
             "informational": row["state"] == "quiet"
@@ -352,6 +368,19 @@ def lists(store):
 
 def reviews(store):
     return lists(store)[0]
+
+
+def _last_feedback(events):
+    """Return the most recent handoff only. Reopening starts a fresh decision."""
+    for event in reversed(events):
+        if event["state"] == "assigned":
+            payload = event.get("feedback")
+            if payload and event.get("turn_id") and event.get("target"):
+                return dict(payload, session=event["target"], turn_id=event["turn_id"])
+            return None
+        if event["state"] in ("open", "assigning", "awaiting"):
+            break
+    return None
 
 
 def _lookup(store, body):
@@ -449,7 +478,10 @@ def review_action(store, body):
         options = []
         if item["state"] not in HISTORY | BLOCKED | {"assigned"}:
             options = targets(store, msg, row)
-        trail = [{k: v for k, v in event.items() if k != "grant"} for event in events]
+        trail = [
+            {k: v for k, v in event.items() if k not in ("grant", "feedback")}
+            for event in events
+        ]
         answers = []
         if item["needs_reply"] and item["state"] in (
             "open",
@@ -464,6 +496,7 @@ def review_action(store, body):
             "answers": answers,
             "body": msg.body,
             "events": trail,
+            "feedback": _last_feedback(events),
             "targets": options,
             "state": item["state"],
         }

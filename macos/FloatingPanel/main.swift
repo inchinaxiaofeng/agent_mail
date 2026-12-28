@@ -270,6 +270,17 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        // Keep the inbox loaded. Open only an explicit thread link in Codex.
+        if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+           action.sourceFrame.request.url == home, let url = action.request.url,
+           let id = UUID(uuidString: url.lastPathComponent),
+           url.absoluteString.lowercased() == "codex://threads/" + id.uuidString.lowercased() {
+            decisionHandler(.cancel)
+            #if !TEST
+            NSWorkspace.shared.open(url)
+            #endif
+            return
+        }
         decisionHandler(action.request.url == home && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
     }
     func userContentController(_ controller: WKUserContentController, didReceive msg: WKScriptMessage) {
@@ -291,6 +302,9 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             if first && island.folded { setFolded(true) }
             if first && enlarged { syncEnlarged() }
             if island.folded == (height == 52) { resize(min(maxPanelHeight, max(52, ceil(height)))) }
+        }
+        if let total = m["reviews"] as? Int, let ready = m["confirmations"] as? Int {
+            recordReviews(total, ready)
         }
         if let success = m["overview"] as? Bool {
             recordCount(success ? m["unread"] as? Int : nil)

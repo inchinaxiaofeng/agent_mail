@@ -815,6 +815,7 @@ class AgentMailWebServer(ThreadingHTTPServer):
         self.api = AgentMailWebAPI(store=store, default_agent=self.default_agent)
         self._unread_lock = threading.Lock()
         self._unread_cache: Optional[Tuple[str, float, int]] = None
+        self._review_cache: Optional[Tuple[float, int, int]] = None
         self.static_dir = (
             static_dir.resolve()
             if static_dir is not None
@@ -825,6 +826,10 @@ class AgentMailWebServer(ThreadingHTTPServer):
 
     def owner_unread(self) -> int:
         """The Float badge counts one owner per store, independent of the selected persona."""
+        return self.owner_badges()["unread"]
+
+    def owner_badges(self, reviews: bool = False) -> Dict[str, int]:
+        """Expose counts only. Review text, participants and IDs stay out of the badge API."""
         from . import mailboxes as mb
         from .mailbox_api import revision
 
@@ -841,15 +846,46 @@ class AgentMailWebServer(ThreadingHTTPServer):
         with self._unread_lock:
             stamp = revision(self.store)
             cached = self._unread_cache
-            if cached and cached[0] == stamp and time.monotonic() < cached[1]:
-                return cached[2]
-            total = count(self.store, "human")
-            if self.store.home == (Path.home() / ".agent_mail").resolve():
-                for box in mb.entries().values():
-                    if box["enabled"]:
-                        total += count(mb.open_box(box), box["me"])
-            self._unread_cache = (stamp, time.monotonic() + 60, total)
-            return total
+            default_home = self.store.home == (Path.home() / ".agent_mail").resolve()
+            if not cached or cached[0] != stamp or time.monotonic() >= cached[1]:
+                total = count(self.store, "human")
+                if default_home:
+                    for box in mb.entries().values():
+                        if box["enabled"]:
+                            total += count(mb.open_box(box), box["me"])
+                self._unread_cache = (stamp, time.monotonic() + 60, total)
+                self._review_cache = None
+            else:
+                total = cached[2]
+            if not reviews:
+                return {"unread": total}
+            # A snoozed item can become due without any write to the mailbox.
+            if not self._review_cache or time.time() >= self._review_cache[0]:
+                self._review_cache = self._owner_reviews() if default_home else (float("inf"), 0, 0)
+            _, active, confirmations = self._review_cache
+            return {"unread": total, "reviews": active, "confirmations": confirmations}
+
+    def _owner_reviews(self) -> Tuple[float, int, int]:
+        from . import mailboxes as mb
+        from .web_reviews import lists
+
+        def sources():
+            yield self.store
+            for box in mb.entries().values():
+                if (box["enabled"] and mb.team(box) and not box.get("observe")
+                        and box["me"].startswith("human@")):
+                    yield mb.open_box(box)
+
+        active = confirmations = 0
+        deadline = float("inf")
+        for store in sources():
+            rows, history = lists(store)
+            active += len(rows)
+            confirmations += sum(row["has_result"] for row in rows)
+            for row in history:
+                if row["state"] == "snoozed":
+                    deadline = min(deadline, row["remind_at"])
+        return deadline, active, confirmations
 
 
 class AgentMailRequestHandler(BaseHTTPRequestHandler):
@@ -1271,7 +1307,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     (method=="POST" and self.headers.get("X-Amail")!="mailboxes")):
                     raise _HTTPError(403, "Local browser only")
                 if method == "GET" and _query_bool(qs, "unread"):
-                    self._send_json(200, {"unread": self.web_server.owner_unread()})
+                    self._send_json(200, self.web_server.owner_badges(_query_bool(qs, "reviews")))
                     return
                 body = self._read_json_body() if method=="POST" else {}
                 if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:

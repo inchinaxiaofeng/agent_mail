@@ -40,6 +40,7 @@ class TeamHandoff(unittest.TestCase):
             server = connect.return_value.__enter__.return_value
             server.check.return_value = "previous"
             server.send.return_value = "matched-turn"
+            server.last_answer = ("designer", "matched-turn", "Verified, no action required.")
             self.live.web(**data)
             row = wait(self.store)
             self.assertEqual(row["state"], "assigned")
@@ -60,6 +61,8 @@ class TeamHandoff(unittest.TestCase):
             self.store.read_message(self.mid, agent_id=fixtures.ME), before
         )
         preview = self.live.web(action="review-preview", **fields(row))
+        self.assertTrue(row["has_result"])
+        self.assertEqual(preview["feedback"]["summary"], "Verified, no action required.")
         self.assertEqual(preview["events"][-1]["turn_id"], "matched-turn")
         self.assertNotIn("grant", preview["events"][-1])
         self.assertFalse(preview["targets"])
@@ -137,3 +140,89 @@ class DesktopReceipt(unittest.TestCase):
                 server.last.side_effect = [last, dict(full, **change)]
                 with self.assertRaises(RuntimeError):
                     server.send("worker", "before", "notice")
+
+    def test_only_the_matching_terminal_answer_reaches_the_receipt(self):
+        server = object.__new__(codex_transport.Server)
+        server.url = "local"
+        server.check = Mock(return_value="before")
+        server._queue_remote = Mock()
+        server.last = Mock()
+        last = dict(id="after", status="completed", completedAt=1)
+        user = dict(type="userMessage", content=[dict(type="text", text="notice")])
+        final = dict(type="agentMessage", text="简报\n核对完成。", phase="final_answer")
+        progress = dict(type="agentMessage", text="not a result", phase="commentary")
+        tool = dict(type="commandExecution", text="not for display")
+        receipt = {}
+
+        def run(*items, **fields):
+            row = dict(last, items=[user, *items])
+            row.update(fields)
+            server.last.side_effect = [last, row]
+            return td._codex_turn("worker", "workspace", "notice", lambda: True, receipt=receipt)
+
+        with (
+            patch.object(codex_transport, "private_server") as connect,
+            patch.object(codex_transport.time, "sleep"),
+        ):
+            connect.return_value.__enter__.return_value = server
+            self.assertEqual(run(progress, tool, final), "completed")
+            self.assertEqual(receipt, dict(turn_id="after", final_text=final["text"]))
+            # Older providers omit phase on the last agentMessage.
+            self.assertEqual(run(dict(type="agentMessage", text="legacy")), "completed")
+            self.assertEqual(receipt, dict(turn_id="after", final_text="legacy"))
+            for item in (
+                progress, tool, dict(final, type="reasoning"), dict(final, text="  "),
+                dict(final, text=["secret"]), dict(final, phase="partial_answer"),
+                dict(final, phase="unknown"), dict(final, delivery="async"),
+                dict(final, moderation={"moderated": True}),
+                dict(final, moderation={"moderated": False, "display": {"mode": "hide"}}),
+            ):
+                with self.subTest(item=item):
+                    self.assertEqual(run(final, item), "completed")
+                    self.assertEqual(receipt, {"turn_id": "after"})
+            self.assertEqual(run(user, final), "completed")
+            self.assertEqual(receipt, {"turn_id": "after"})
+            self.assertEqual(run(final, itemsView="summary"), "completed")
+            self.assertEqual(receipt, {"turn_id": "after"})
+            self.assertEqual(run(final), "completed")
+            with self.assertRaises(RuntimeError):
+                run(final, id="other")
+            self.assertFalse(receipt)
+            self.assertIsNone(server.last_answer)
+
+    def test_queued_client_id_and_session_scope_the_answer(self):
+        server = object.__new__(codex_transport.Server)
+        server.url = None
+        server.check = Mock(return_value="before")
+        server.rpc = Mock()
+        server.last = Mock()
+        last = dict(id="after", status="completed", completedAt=1)
+        receipt = {}
+        with (
+            patch.object(codex_transport, "private_server") as connect,
+            patch.object(codex_transport.time, "sleep"),
+            patch.object(codex_transport.uuid, "uuid4", return_value="id"),
+        ):
+            connect.return_value.__enter__.return_value = server
+            for client in ("id", "other"):
+                server.rpc.side_effect = [
+                    {"queuedSubmission": {"id": "q", "clientUserMessageId": "id"}},
+                    {"thread": {"id": "worker"}},
+                ]
+                server.last.side_effect = [last, dict(last, items=[
+                    dict(type="userMessage", clientId=client, content=[dict(text="notice")]),
+                    dict(type="agentMessage", text="summary", phase="final_answer"),
+                ])]
+                args = ("worker", "workspace", "notice", lambda: True)
+                if client == "id":
+                    self.assertEqual(td._codex_turn(*args, receipt=receipt), "completed")
+                    self.assertEqual(receipt, dict(turn_id="after", final_text="summary"))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        td._codex_turn(*args, receipt=receipt)
+                    self.assertFalse(receipt)
+            server.send = Mock(return_value="after")
+            for old in (("other", "after", "secret"), ("worker", "different", "secret")):
+                server.last_answer = old
+                self.assertEqual(td._codex_turn(*args, receipt=receipt), "completed")
+                self.assertEqual(receipt, {"turn_id": "after"})

@@ -418,6 +418,9 @@ def _codex(box, event, prompt):
 
 
 def _codex_turn(session, project, prompt, ready=None, *, receipt=None):
+    if receipt is not None:
+        receipt.pop("turn_id", None)
+        receipt.pop("final_text", None)
     with codex_transport.private_server(os.getenv("AMAIL_CODEX_BIN", "codex")) as server:
         if not ready:
             thread = server.rpc("thread/read", threadId=session, includeTurns=False)["thread"]
@@ -438,7 +441,13 @@ def _codex_turn(session, project, prompt, ready=None, *, receipt=None):
         if receipt is not None:
             mb.require(isinstance(turn_id, str) and desktop.SESSION.fullmatch(turn_id)
                        and turn_id != previous, "Missing matching Desktop turn")
-            receipt["turn_id"] = turn_id
+            answer = getattr(server, "last_answer", None)
+    if receipt is not None:
+        receipt["turn_id"] = turn_id
+        if (isinstance(answer, tuple) and len(answer) == 3
+                and answer[:2] == (session, turn_id)
+                and isinstance(answer[2], str) and answer[2].strip()):
+            receipt["final_text"] = answer[2]
     return "completed"
 
 

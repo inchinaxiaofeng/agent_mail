@@ -20,7 +20,19 @@ function deliveryControls(mail, {
     return el;
   }
 
-  let reminder, nextReminder = 0;
+  let reminder, nextReminder = 0, previousResults;
+  const ready = row => row.state === "assigned" && row.has_result === true;
+  const countText = count => count > 99 ? "99+" : String(count);
+
+  function resultCount(visible) {
+    const results = new Set(visible.flatMap(scope => scope.reviews.filter(ready).map(row =>
+      [scope.id, row.identity, row.id, row.turn_id].join("/"))));
+    if (previousResults && [...results].some(key => !previousResults.has(key))) {
+      showToast("Agent 已返回处理结果，请查看待确认邮件。", "warn");
+    }
+    previousResults = visible.length ? results : null;
+    return results.size;
+  }
   function scheduleReminders(visible) {
     clearTimeout(reminder);
     const deadlines = visible.flatMap(scope => (scope.history || [])
@@ -64,18 +76,26 @@ function deliveryControls(mail, {
     const visible = mail.deliveryScopes(persona());
     scheduleReminders(visible);
     const count = visible.reduce((n, scope) => n + scope.reviews.length, 0);
+    const confirmations = resultCount(visible);
     const receivers = visible.flatMap(scope => scope.receivers);
     const enabled = receivers.filter(row => row.enabled && !row.expired).length;
     const badge = $("review-alert"), hint = visible.length ? "" : reviewHint();
     $("btn-reviews").hidden = !visible.length;
     badge.hidden = !visible.length && !hint;
     badge.classList.toggle("has-items", count > 0);
-    badge.title = hint || "所有邮箱 · 待审 " + count + " 封 · 查看审查记录";
+    badge.classList.toggle("has-results", confirmations > 0);
+    badge.dataset.confirmCount = String(confirmations);
+    badge.title = hint || "所有邮箱 · 待审 " + count + " 封" +
+      (confirmations ? " · 其中待确认 " + confirmations + " 封" : "") + " · 查看审查记录";
     badge.setAttribute("aria-haspopup", hint ? "false" : "dialog");
     const total = $("review-alert-count");
     total.hidden = !visible.length;
-    const label = count > 99 ? "99+" : String(count);
+    const label = countText(count);
     if (total.textContent !== label) total.textContent = label;
+    const resultBadge = $("review-alert-confirm");
+    resultBadge.hidden = !confirmations;
+    const text = confirmations ? "待确认 " + countText(confirmations) : "";
+    if (resultBadge.textContent !== text) resultBadge.textContent = text;
     $("btn-live-settings").hidden = !receivers.length;
     $("count-reviews").textContent = String(count);
     $("count-reviews").classList.toggle("has-items", count > 0);
@@ -84,7 +104,9 @@ function deliveryControls(mail, {
     $("team-delivery").hidden = !current;
     if (!current) return;
     const local = current.reviews.length;
-    $("team-reviews").textContent = local ? "人工审查 " + local : "人工审查";
+    const check = current.reviews.filter(ready).length;
+    $("team-reviews").textContent = (local ? "人工审查 " + local : "人工审查") +
+      (check ? " · 待确认 " + check : "");
     $("team-reviews").classList.toggle("has-items", local > 0);
     $("team-live").hidden = !current.receivers.length;
     const localEnabled = current.receivers.filter(row => row.enabled && !row.expired).length;
@@ -236,6 +258,9 @@ function deliveryControls(mail, {
 
   function clearReview() {
     clearTimeout(watching);
+    watching = null;
+    $("review-feedback").replaceChildren();
+    $("review-feedback").hidden = true;
     $("review-actions").replaceChildren();
     $("review-editor").replaceChildren();
     $("review-editor").hidden = true;
@@ -247,11 +272,15 @@ function deliveryControls(mail, {
   function reviewInfo(row) {
     const info = element("div", "delivery-info");
     info.append(element("strong", "", row.subject || "（无主题）"),
-      element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")),
-      element("span", "review-reason", label(row.state) + (row.state === "open" ? " · " : " · 原审查原因 · ") + row.reason));
+      element("small", "", [mail.name(row.store_id), row.from + " → " + row.identity, formatExactTime(row.created_at)].join(" · ")));
+    if (ready(row)) {
+      info.append(element("span", "review-reason review-ready", "待确认 · Agent 已返回结果"));
+      return info;
+    }
+    info.append(element("span", "review-reason", label(row.state) + (row.state === "open" ? " · " : " · 原审查原因 · ") + row.reason));
     if (row.remind_at) info.append(element("small", "", "提醒时间 " + timeLabel(row.remind_at)));
-    if (row.turn_id) info.append(element("small", "mono", "目标会话已响应 · 回合 " + row.turn_id));
-    if (row.target) info.append(element("small", "", "目标会话 " + row.target));
+    if (row.turn_id && !row.has_result) info.append(element("small", "mono", "目标会话已响应 · 回合 " + row.turn_id));
+    if (row.target && !row.has_result) info.append(element("small", "", "目标会话 " + row.target));
     if (row.reply) info.append(element("small", "mono", "回复 " + row.reply));
     return info;
   }
@@ -259,6 +288,55 @@ function deliveryControls(mail, {
   async function reload() {
     await mail.refresh();
     refresh();
+  }
+
+  // Only poll a read-only detail while the worker is running. Never replace an editor.
+  function watchTransfer(scope, row) {
+    const timer = watching = setTimeout(async () => {
+      try {
+        await reload();
+        if (timer !== watching || $("modal-reviews").hidden || $("review-detail").hidden) return;
+        const current = scopes().find(s => s.id === scope.id && s.owner === scope.owner);
+        const updated = current?.reviews.find(r => r.id === row.id && r.identity === row.identity);
+        if (!updated) return reviews();
+        if (updated.state === "assigning") watchTransfer(current, updated);
+        else await preview(current, updated);
+      } catch {
+        if (timer === watching) error("review", "进度刷新失败，请返回列表重新核对。");
+      }
+    }, 2500);
+  }
+
+  function showFeedback(feedback) {
+    const box = $("review-feedback");
+    const header = element("div", "review-feedback-bar");
+    const summary = element("pre", "review-summary", feedback.summary);
+    summary.tabIndex = 0;
+    const copy = button("复制结论", "review-copy", async () => {
+      try {
+        await navigator.clipboard.writeText(summary.textContent);
+        showToast("已复制 Agent 结论", "success");
+      } catch {
+        window.getSelection()?.selectAllChildren(summary);
+        showToast("请手动复制选中的结论。");
+      }
+    });
+    header.append(element("strong", "", "Agent 结论"), copy);
+    if (typeof feedback.session === "string" &&
+        /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(feedback.session)) {
+      const link = element("a", "link-btn review-session", "打开 Codex 会话 ↗");
+      link.href = "codex://threads/" + feedback.session;
+      link.title = feedback.session;
+      header.append(link);
+    }
+    box.append(header, summary);
+    if (feedback.truncated) box.append(element("p", "review-reason", "内容已截短，请在原会话查看完整结果。"));
+    if (feedback.draft) {
+      const draft = element("details", "review-draft");
+      draft.append(element("summary", "", "查看回复草稿"), element("pre", "review-summary", feedback.draft));
+      box.append(draft);
+    }
+    box.hidden = false;
   }
 
   async function preview(scope, row) {
@@ -283,6 +361,11 @@ function deliveryControls(mail, {
     };
     const actions = $("review-actions"), editor = $("review-editor"), progress = $("review-progress");
     const state = result.state || row.state || "open";
+    const feedback = result.feedback;
+    const returned = state === "assigned" && ready(row) && feedback?.summary &&
+      feedback.session === row.target && feedback.turn_id === row.turn_id;
+    if (returned || (["handled", "covered"].includes(state) && feedback?.summary)) showFeedback(feedback);
+    if (state === "assigning") watchTransfer(scope, row);
     const events = result.events || [];
     const log = $("review-log");
     log.hidden = !events.length;
@@ -292,7 +375,7 @@ function deliveryControls(mail, {
     }
     const lastEvent = events.at(-1);
     const note = lastEvent?.state === state && lastEvent.note;
-    progress.textContent = note || ({
+    progress.textContent = returned ? "确认完成会保留结论，不会向发件人发送邮件。" : note || ({
       covered: "已关联同一对话中的回复，没有重复发信。",
       snoozed: "到时会重新显示在待审中。可提前恢复。",
       reviewed: "旧版只记录了已查看。恢复后可继续处理，不会自动唤醒或发送。",
@@ -354,12 +437,16 @@ function deliveryControls(mail, {
     function explain(title, decision) {
       const input = element("textarea");
       input.maxLength = 300;
+      if (returned && decision === "handled") input.value = "已核对本次 Agent 结论，确认处理完成。";
       form("请记下原因或核对依据。仅本机可见，不会发送。", input, title, note =>
         decide(decision ? "confirm" : "ignore", {note, ...(decision ? {decision} : {})}));
     }
     actions.hidden = false;
     if (["reviewed","ignored","snoozed","covered"].includes(state) || (state === "handled" && !row.reply)) {
       add("reopen", "恢复到待处理", () => decide("reopen"), true);
+    } else if (returned) {
+      add("confirm", "确认完成", () => explain("确认完成", "handled"), true);
+      add("return", "继续处理", () => explain("返回待处理", "open"));
     } else if (["uncertain","awaiting","assigned"].includes(state)) {
       add("confirm", "已核实处理完成", () => explain("确认完成", "handled"), state !== "assigned");
       add("return", "核实后重新处理", () => explain("确认尚未处理，返回待处理", "open"));
@@ -368,10 +455,13 @@ function deliveryControls(mail, {
       if (row.informational && state !== "assigned") {
         add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), true);
       }
-      add("reply", "回复", () => {
+      add("reply", returned ? "核对后发送" : "回复", () => {
         const input = element("textarea");
         input.maxLength = 32000;
         input.rows = 5;
+        // A private review summary must never become an outgoing email.
+        if (returned && !feedback.truncated && typeof feedback.draft === "string" &&
+            feedback.draft.length <= input.maxLength) input.value = feedback.draft;
         const route = row.identity + " → " + row.from;
         function checkReply(body) {
           input.readOnly = true;
@@ -399,7 +489,7 @@ function deliveryControls(mail, {
           submit.before(edit);
         }
         form("仅回复原发件人 · " + route, input, "核对回复", checkReply);
-      }, !row.informational);
+      }, !returned && !row.informational);
       if (result.answers?.length) add("cover", "同一对话已答复", () => {
         const select = element("select");
         const body = element("pre", "review-answer");
@@ -420,7 +510,7 @@ function deliveryControls(mail, {
         const select = element("select");
         select.add(new Option("请选择已登记的会话", ""));
         for (const t of result.targets || []) select.add(new Option(t.label + " · " + t.session, t.token));
-        form("只通知所选会话核对原信和拟稿，不授权代发或执行任务。", select, "确认转交",
+        form("仅请所选会话核对原信和拟稿，不授权代发或执行任务。Codex 返回的结论将显示在这里。", select, "确认转交",
           token => decide("assign", {target:token, session:result.targets.find(t=>t.token===token).session, confirm:true}));
       });
       $("review-assign").disabled = !result.targets?.length;
@@ -456,19 +546,22 @@ function deliveryControls(mail, {
       btn.textContent = text + " " + groups[key].length;
       btn.onclick = () => { tab = key; reviews(); };
     }
+    const confirmations = groups.active.filter(({row}) => ready(row)).length;
     $("review-hint").textContent = tab === "legacy" ? "这些信只标记了已审，未记录处理结果。可以逐封恢复。"
       : tab === "snoozed" ? "到时回到待处理。点开原信可提前恢复。"
       : tab === "history" ? "回复、无需回复和原信关闭记录。点开可查详情。"
+      : confirmations ? "有 " + confirmations + " 封待确认，请先查看 Agent 的处理结果。"
       : "转交后仍会保留，直到核实处理结果。";
     const rows = groups[tab];
     rows.sort((a,b) => tab === "snoozed" ? a.row.remind_at - b.row.remind_at
-      : tab === "active" ? (b.row.remind_at || Date.parse(b.row.created_at)/1000) -
+      : tab === "active" ? Number(ready(b.row)) - Number(ready(a.row)) ||
+        (b.row.remind_at || Date.parse(b.row.created_at)/1000) -
         (a.row.remind_at || Date.parse(a.row.created_at)/1000)
       : b.row.updated-a.row.updated);
     const items = rows.map(({scope,row}) => {
       const card = element("section", "review-item delivery-row");
       card.dataset.id = row.id;
-      card.append(reviewInfo(row), button("查看原信", "review-open", () => preview(scope,row)));
+      card.append(reviewInfo(row), button(ready(row) ? "查看结果" : "查看原信", "review-open", () => preview(scope,row)));
       return card;
     });
     $("review-list").replaceChildren(...items);
@@ -487,6 +580,15 @@ function deliveryControls(mail, {
 
   $("btn-live-settings").onclick = () => open("modal-live", settings, false);
   $("team-live").onclick = () => open("modal-live", settings, true);
+  // Glass Island opens the owner's review list. Do not dismiss an existing
+  // modal, switch identity or replace a draft when the host is clicked.
+  window.addEventListener("am-open-reviews", async () => {
+    const busy = () => pending || mail.sending.size || document.querySelector(".modal-overlay:not([hidden]), #room[open]");
+    if (busy()) return;
+    try { await reload(); }
+    catch { showToast("无法刷新待审，请稍后重试。", "warn"); return; }
+    if (!busy() && !$("review-alert").hidden) $("review-alert").click();
+  });
   $("btn-reviews").onclick = () => open("modal-reviews", reviews, false);
   $("review-alert").onclick = () => {
     if (!$("btn-reviews").hidden) return $("btn-reviews").click();

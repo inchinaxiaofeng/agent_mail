@@ -13,7 +13,18 @@ struct MailStatus: Equatable {
     var unread = 0
     var online = false
     var expanded = false
-    var payload: [String:Any] { ["unread":unread, "expanded":expanded, "online":online] }
+    var reviews = 0
+    var confirmations = 0
+    var payload: [String:Any] {
+        ["unread":unread, "expanded":expanded, "online":online,
+         "reviews":reviews, "confirmations":confirmations]
+    }
+}
+
+struct OwnerCounts: Decodable {
+    let unread: Int
+    var reviews: Int?
+    var confirmations: Int?
 }
 
 @MainActor final class Island {
@@ -33,6 +44,7 @@ struct MailStatus: Equatable {
     var status = MailStatus()
     var lastPost: MailStatus?
     var lastOverview = Date.distantPast
+    var lastReviews = Date.distantPast
     var refreshing = false
     var pulse: Timer?
     var expiry: Timer?
@@ -141,6 +153,10 @@ extension PanelApp {
         attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         present(action == "show")
         if action == "show", Island.bool(info["focus"]) == true { panel.focusIsland() }
+        if action == "show", Island.bool(info["review"]) == true {
+            // The host may request this read-only view, never a specific mail action.
+            web.evaluateJavaScript("window.dispatchEvent(new Event('am-open-reviews'))")
+        }
     }
 
     // Preview locally so a heartbeat cannot move the window under the cursor.
@@ -262,7 +278,7 @@ extension PanelApp {
         expire(at:Date())
         publish(force:true)
         // The web app skips overview refreshes when hidden or editing.
-        if Date().timeIntervalSince(island.lastOverview) >= 5 && !island.refreshing {
+        if Date().timeIntervalSince(min(island.lastOverview, island.lastReviews)) >= 5 && !island.refreshing {
             island.refreshing = true
             Task { await refreshCount(); island.refreshing = false }
         }
@@ -278,15 +294,23 @@ extension PanelApp {
         publish()
     }
 
-    static func ownerUnread(fetch: (String) async throws -> (Int, Data)) async throws -> Int {
+    func recordReviews(_ total: Int, _ ready: Int) {
+        guard total >= 0, ready >= 0, ready <= total else { return }
+        island.lastReviews = Date()
+        island.status.reviews = total
+        island.status.confirmations = ready
+        publish()
+    }
+
+    static func ownerCounts(fetch: (String) async throws -> (Int, Data)) async throws -> OwnerCounts {
         struct Counts: Decodable { let unread: Int }
         struct Mailboxes: Decodable { let boxes: [Counts] }
         struct Overview: Decodable { let counts: Counts }
         let decoder = JSONDecoder()
-        let (status, data) = try await fetch("api/mailboxes?unread=1")
-        if status == 200, let total = try? decoder.decode(Counts.self, from:data) {
+        let (status, data) = try await fetch("api/mailboxes?unread=1&reviews=1")
+        if status == 200, let total = try? decoder.decode(OwnerCounts.self, from:data) {
             guard total.unread >= 0 else { throw URLError(.cannotParseResponse) }
-            return total.unread
+            return total
         }
         // Older services ignore the query and return each mailbox's owner count.
         // A failed request must not replace the last known total with a partial count.
@@ -300,17 +324,24 @@ extension PanelApp {
             guard box.unread >= 0, box.unread <= Int.max - total else { throw URLError(.cannotParseResponse) }
             total += box.unread
         }
-        return total
+        return OwnerCounts(unread: total)
     }
 
     func refreshCount() async {
         let previous = island.lastOverview
-        let count = try? await Self.ownerUnread { path in
+        let reviewsAt = island.lastReviews
+        let count = try? await Self.ownerCounts { path in
             let url = URL(string:path, relativeTo:home)!.absoluteURL
             let request = URLRequest(url:url, cachePolicy:.reloadIgnoringLocalCacheData, timeoutInterval:4)
             let (data, response) = try await island.session.data(for:request)
             return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
         }
-        if previous == island.lastOverview { recordCount(count) }
+        if reviewsAt == island.lastReviews {
+            island.lastReviews = Date()
+            if let total = count?.reviews, let ready = count?.confirmations {
+                recordReviews(total, ready)
+            }
+        }
+        if previous == island.lastOverview { recordCount(count?.unread) }
     }
 }
