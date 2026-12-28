@@ -336,19 +336,25 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     $("team-browser").hidden = true;
     $("team-title").textContent = "GitHub 协作权限";
     $("team-cancel").textContent = "返回";
-    $("team-editor-hint").textContent = "应用于本机邮箱别名、网页和浮窗。收发邮件不受影响。";
+    $("team-editor-hint").textContent = "设置仅对本机邮箱别名、网页和浮窗生效。收发邮件不受影响。";
     fields.append(element("p", "hub-intro", ctx.hub_levels
       ? "当前选择来自本机设置。检查只读取所选列表，不发帖。"
-      : "当前沿用已有授权。选择 Agent 可用的功能，保存后仅开放所选项。"));
+      : "当前沿用已有授权。请分别选择两项权限，不需要的功能可选关闭。"));
     for (const [key, title] of Object.entries(hubNames)) {
       const row = element("div", "hub-choice");
       const label = element("label", "", title);
       const select = element("select", "select-compact");
       select.name = key;
       label.htmlFor = select.id = "hub-level-" + key;
+      select.required = true;
+      if (!ctx.hub_levels) {
+        const empty = new Option("请选择", "");
+        empty.disabled = true;
+        select.append(empty);
+      }
       select.append(new Option("关闭", "off"), new Option("只读", "read"));
       if (!ctx.observe) select.append(new Option("读取和发布", "write"));
-      const current = ctx.hub_levels?.[key] || "off";
+      const current = ctx.hub_levels?.[key] || "";
       select.value = ctx.observe && current === "write" ? "read" : current;
       select.onchange = updatePlan;
       row.append(label, select);
@@ -362,8 +368,14 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     fields.append(status, setup);
     function updatePlan() {
       error();
-      const levels = Object.keys(hubNames).map(k => [k, $("hub-level-" + k).value])
-        .filter(([, level]) => level !== "off");
+      const choices = Object.keys(hubNames).map(k => [k, $("hub-level-" + k).value]);
+      if (choices.some(([, v]) => !v)) {
+        $("team-submit").textContent = "检查并保存";
+        status.textContent = "仅试读所选列表，不会发帖或自动更改 GitHub 权限。";
+        setup.hidden = true;
+        return;
+      }
+      const levels = choices.filter(([, level]) => level !== "off");
       $("team-submit").textContent = levels.length ? "检查并保存" : "关闭两项权限";
       status.textContent = !levels.length ? "关闭后，网页、浮窗和邮箱别名都将停止访问这两项。"
         : levels.some(([, level]) => level === "write")
@@ -390,11 +402,11 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         "，请只选择 " + ctx.repository + "，如需组织审批请等待批准。");
       const flags = levels.map(([k,v]) => " --" + k + " " + v).join("");
       const mac = /Mac/.test(navigator.platform);
-      const command = "amail mailbox auth " + ctx.alias + (mac ? " --keychain" : "") + flags;
+      const command = (mac ? "env -u GITHUB_TOKEN " : "") + "amail mailbox auth " + ctx.alias + (mac ? " --keychain" : "") + flags;
       setup.append(element("summary", "", "如何在 GitHub 授权？"), steps,
-        element("div", "", mac ? "新令牌在本机终端隐藏输入。若已设置 GITHUB_TOKEN，将使用该变量。"
+        element("div", "", mac ? "在本机终端隐藏输入新令牌。验证通过后会替换钥匙串中的旧令牌。"
           : "新令牌通过本机安全环境提供 GITHUB_TOKEN，运行客户端时也需保留该变量。"),
-        element("code", "", command), element("div", "", "命令验证通过后会保存选择。请勿在聊天、网页或命令参数中粘贴令牌。"));
+        element("code", "", command), element("div", "", "命令验证通过后会保存选择，请重新打开设置查看。请勿在聊天或命令参数中粘贴令牌。"));
     }
     updatePlan();
     $("hub-level-discussions").focus();
@@ -414,6 +426,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       .map(k => hubNames[k] + " · " + labels[result[k]]);
     if (result.saved) {
       ctx.hub_levels = levels;
+      fields.querySelector(".hub-intro").textContent = "下方为已保存的权限。更改选择后，再次检查并保存。";
       lines.push("已保存到本机。" + (Object.values(levels).includes("write") ? "写权限未测试。" : ""));
       $("hub-setup").open = false;
       mail.refresh().catch(() => showToast("已保存，请刷新邮箱列表", "info"));

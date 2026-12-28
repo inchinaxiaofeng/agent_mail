@@ -57,6 +57,45 @@ class HubAccess(unittest.TestCase):
     def writes(self):
         return [c for c in self.net.call_args_list if c.kwargs.get("writing")]
 
+    def test_policy_restricts_reads_and_publishing_before_keychain(self):
+        self.mount(hub_levels=dict(issues="off", discussions="read"))
+        self.run_cli("issues", ok=False)
+        self.run_cli(*POST, ok=False)
+        self.key.assert_not_called()
+        self.assertEqual(self.run_cli("access")["issues"], "off")
+        self.assertTrue(self.run_cli("discussions", "3")["items"])
+        self.assertFalse(self.writes())
+
+    def test_configure_validates_new_grant_before_storage(self):
+        os.environ["GITHUB_TOKEN"] = "new_secret"
+        with patch.object(github_auth, "_security") as security, patch("sys.platform", "darwin"):
+            self.net.side_effect = [dict(login="bob"), self.info, dict(errors=[dict(type="FORBIDDEN")])]
+            with self.assertRaises(ValidationError):
+                github_auth.configure("work", keychain=True, levels=dict(issues="off", discussions="read"))
+            security.assert_not_called()
+        self.assertNotIn("hub_levels", mailboxes.get("work"))
+        self.net.side_effect = self.api
+        result = github_auth.configure("work", levels=dict(issues="off", discussions="write"))
+        self.assertEqual(result["write"], "not_tested")
+        self.assertEqual(mailboxes.get("work")["hub_levels"]["discussions"], "write")
+        self.assertEqual(self.net.call_args.args[1], "new_secret")
+        self.assertNotIn("new_secret", self.path.read_text() + str(result))
+        self.key.assert_not_called()
+        self.assertFalse(self.writes())
+
+    def test_binding_change_after_probe_aborts_save(self):
+        from agent_mail.hub_access import settings
+        def changed(path, *args, **kwargs):
+            if path == "graphql":
+                self.mount(repository_id="52")
+            return self.api(path, *args, **kwargs)
+        self.net.side_effect = changed
+        box = mailboxes.get("work")
+        with self.assertRaises(ValidationError):
+            settings(box, dict(action="hub-settings", store_id=box["store_id"], identity=box["me"],
+                               repository=REPO, levels=dict(issues="off", discussions="read"), previous=None))
+        self.assertNotIn("hub_levels", mailboxes.get("work"))
+
     def test_read_and_probe(self):
         self.assertTrue(self.run_cli("discussions", "3")["comments"])
         self.assertEqual(self.run_cli("issues", "7")["items"][0]["number"], 7)

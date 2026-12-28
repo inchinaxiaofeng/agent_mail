@@ -117,8 +117,9 @@ class TeamHub(hub.GitHub):
 def access(box, *, levels=None, candidate=None):
     """Probe only requested reads. Never send mail or perform a write to test access."""
     if levels is None:
-        levels = {key: ("off" if box.get("hub_levels", {}).get(key) == "off" else "read")
-                  for key in FEATURES}
+        active = box.get("hub_levels", {key: "read" for key in FEATURES})
+        require(isinstance(active, dict), "请重新设置 GitHub 协作权限")
+        levels = {k: "read" if active.get(k) in ("read", "write") else "off" for k in FEATURES}
     check_levels(box, levels)
     require(candidate is None or any(v != "off" for v in levels.values()), "至少选一项读取权限")
     api = TeamHub(box, candidate=candidate)
@@ -161,6 +162,7 @@ def settings(box, body):
             and body["store_id"] == box["store_id"] and body["repository"] == box["repository"]
             and body["previous"] == box.get("hub_levels"), "邮箱身份或权限已变更，请重新打开")
     levels = body["levels"]
+    check_levels(box, levels)
     report = access(box, levels=levels)
     report["saved"] = ready(report)
     if report["saved"] and levels != box.get("hub_levels"):

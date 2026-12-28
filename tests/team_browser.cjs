@@ -240,6 +240,14 @@ async function exercise(browser, float, narrow = false) {
   await preview();
   await close();
   if (narrow) {
+    await $("#team-people").click();
+    await $("#team-hub").click();
+    await $("#hub-level-discussions").selectOption("off");
+    await $("#hub-level-issues").selectOption("read");
+    await $("#team-submit").click();
+    await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("未保存"));
+    assert(await $("#team-editor").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await snap("narrow-permissions");
     assert.deepEqual(errors, []);
     await page.close();
     console.log("PASS narrow Web live controls and reviews");
@@ -256,7 +264,10 @@ async function exercise(browser, float, narrow = false) {
   assert(status.endsWith(float ? "已绑定 agy@alice" : narrow ? "已绑定 codex@alice" : "已绑定 codex@alice、agy@alice"));
   assert.equal(last("hub-settings"), undefined);
   await $("#team-hub").click();
-  assert.equal(await $("#hub-level-discussions").inputValue(), "off");
+  if (process.env.AMAIL_UI_SNAP) await page.waitForFunction(() => !document.querySelector("#toast-container .toast"), null, {timeout:10000});
+  await snap("permission-options");
+  assert.equal(await $("#hub-level-discussions").inputValue(), "");
+  assert.equal(await $("#team-editor").evaluate(el => el.checkValidity()), false);
   await $("#hub-level-discussions").selectOption("write");
   await $("#hub-level-issues").selectOption("read");
   assert.equal(last("hub-settings"), undefined);
@@ -443,6 +454,7 @@ async function exercise(browser, float, narrow = false) {
   assert.equal(await $('#hub-level-discussions option[value="write"]').count(), 0);
   assert.equal(last("hub-settings").store_id, "de-store");
   await $("#hub-level-discussions").selectOption("read");
+  await $("#hub-level-issues").selectOption("off");
   await $("#team-submit").click();
   await page.waitForFunction(() => document.querySelector("#hub-check-result").textContent.includes("已保存到本机"));
   assert.equal(last("hub-settings").store_id, "demo-store");

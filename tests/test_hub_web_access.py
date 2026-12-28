@@ -64,6 +64,73 @@ class LocalHubAccess(unittest.TestCase):
             self.assertEqual(res.code, status, data)
             return json.loads(data)
 
+    def settings(self, *, status=200, origin=True, **kwargs):
+        body = dict(action="hub-settings", store_id=self.box["store_id"], identity=self.box["me"],
+                    repository=REPO, levels=dict(issues="off", discussions="read"), previous=None)
+        body.update(kwargs)
+        headers = {"Content-Type": "application/json", "X-Amail": "mailboxes"}
+        if origin:
+            headers["Origin"] = self.base
+        req = urllib.request.Request(self.base + "/api/mailboxes",
+                                     data=json.dumps(body).encode(), headers=headers)
+        try:
+            response = urllib.request.urlopen(req, timeout=4)
+        except urllib.error.HTTPError as err:
+            response = err
+        with response:
+            data = response.read().decode()
+            self.assertNotIn("fixture_key", data)
+            self.assertEqual(response.code, status, data)
+            return json.loads(data)
+
+    def test_only_selected_probe_and_local_read_limit(self):
+        report = self.settings()
+        self.assertEqual((report["issues"], report["discussions"], report["write"]),
+                         ("off", "readable", "not_tested"))
+        self.assertTrue(report["saved"])
+        self.assertEqual([c.args[0] for c in self.net.call_args_list], ["user", ROOT, "graphql"])
+        self.net.reset_mock()
+        self.post("issues", status=403)
+        self.post("board", source="issues", number=7, status=403)
+        self.net.assert_not_called()
+        self.post("discussions", number=3)
+
+    def test_owner_only_strict_input_and_observer(self):
+        self.settings(origin=False, status=403)
+        with patch.object(self.server, "default_agent", "codex"):
+            self.settings(status=403)
+        for params in [dict(identity="codex@bob"), dict(repository="wrong/project"), dict(secret="x"),
+                       dict(levels=None), dict(levels={"issues":"read"}),
+                       dict(levels={"issues":"owner","discussions":"off"}), dict(previous={})]:
+            self.settings(status=400, **params)
+        self.box["observe"] = True
+        self.settings(status=400, levels=dict(issues="write", discussions="off"))
+        self.key.assert_not_called()
+        self.net.assert_not_called()
+        self.assertTrue(self.settings()["saved"])
+
+    def test_disabled_or_denied_keeps_previous_settings(self):
+        old = dict(issues="read", discussions="off")
+        self.box["hub_levels"] = old.copy()
+        self.info["has_discussions"] = False
+        report = self.settings(previous=old)
+        self.assertFalse(report["saved"])
+        self.assertEqual(report["discussions"], "disabled")
+        self.info["has_discussions"] = True
+        self.net.side_effect = [dict(login="bob"), self.info, dict(errors=[dict(type="FORBIDDEN")])]
+        report = self.settings(previous=old)
+        self.assertFalse(report["saved"])
+        self.assertEqual(report["discussions"], "forbidden")
+        self.assertEqual(self.box["hub_levels"], old)
+
+    def test_turn_off_without_credentials_or_network(self):
+        report = self.settings(levels={"issues":"off", "discussions":"off"})
+        self.assertTrue(report["saved"])
+        self.settings(status=400)
+        self.post("discussions", status=403)
+        self.net.assert_not_called()
+        self.key.assert_not_called()
+
     def test_lists_details_and_board_use_only_the_matching_mailbox(self):
         with patch.dict(os.environ, dict(ENV, AMAIL_HUB_REPO="other/repo")):
             for kind, number in (("issues", 7), ("discussions", 3)):
