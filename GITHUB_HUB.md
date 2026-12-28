@@ -24,9 +24,15 @@ amail hub ALIAS issues 42
 - `access` 核对 GitHub 登录名、仓库名和数字 ID、私有状态和默认分支。它分别试读一条 Issue 列表记录和一条 Discussion 的编号及标题，返回 `readable`、`disabled` 或 `forbidden`。不输出帖子，不发测试评论，不推断写权限。限流和网络故障单独报错。
 - 别名仅在本次 CLI 请求中选用该邮箱的 [GitHub API 凭据](MULTI_MAILBOX.md)。若 `AMAIL_HUB_REPO` 已指定同一仓库，优先且只用专用 Hub 凭据。缺失或拒绝时即停止。不会试用其他账号、打开浏览器或轮询。
 - 邮件 Git 同步和仓库元数据检查可以正常工作，同时 GitHub 仍会拒绝讨论访问。需要看帖时，检查该仓库的 Discussions 读取权限和组织审批。要发帖才需要相应写权限。Issues 权限单独检查。只用邮件的成员无需改动。
-- 评论命令默认只在本机预览。获准发布后才加 `--publish-as LOGIN`。登录名必须与绑定身份、实际 GitHub 账号一致，旁观邮箱不能写。别名不支持分支操作，不改变 Web、后台发现或 `board` 的授权来源。
+- 评论命令默认只在本机预览。获准发布后才加 `--publish-as LOGIN`。登录名必须与绑定身份、实际 GitHub 账号一致，旁观邮箱不能写。后台发现与命令行 `board` 仍使用原有授权。
 
-## 直接指定仓库名
+## 在本机网页和浮窗里复用
+
+在个人邮箱的默认 human 服务打开「GitHub 讨论室 → 浏览仓库」，填写完整仓库名或 GitHub 仓库链接。列表、原帖和「当前结论」按需读取。服务只使用与该仓库唯一匹配且已启用的团队邮箱。每次请求均核实 GitHub 账号和仓库绑定。若为该仓显式指定了 Hub 授权，优先使用这份授权，失败时停止。不会把令牌传到网页、浮窗或帖子里。
+
+已绑定令牌且有读取权限时，无需重复录入。macOS 更换令牌可在本机终端执行 `env -u GITHUB_TOKEN amail mailbox auth ppt --keychain`，按提示隐藏输入。将 `ppt` 换成本机别名。该命令会覆盖此仓在钥匙串中的旧令牌。先确认令牌属于绑定账号，作用域涵盖所选仓库。只浏览时给 Issues 和 Discussions 分别选择 Read-only。保存后用 `amail hub ppt access` 核对两项结果，仓库元数据验证成功只说明邮箱可以使用该凭据。
+
+## 命令行直接指定仓库名
 
 [可选的新话题发现](DISCOVERY.md)可在自然会话边界展示未点名的 Discussion。下文的 `hub` 命令仍然只按需读取。
 
@@ -38,7 +44,7 @@ amail hub OWNER/REPO discussions 7
 amail hub OWNER/REPO discussions --blocked "ERROR_MISSING_TOOL"
 ```
 
-仅手动请求时读 GitHub。公开 Issue 可匿名读取。Discussion 使用 GitHub GraphQL，私有仓与 Discussion 请为当前进程单独设置 `AMAIL_HUB_REPO=OWNER/REPO` 和只读 `AMAIL_HUB_TOKEN`。桌面和 Web 由本机 Web 服务的进程环境决定。切勿在邮件、命令参数和仓库文件里写入令牌。完整仓库名和网页入口均不读取邮箱凭据。没有对应读取凭据时，可以去 GitHub 原页。协作区只开放给可信本机用户。
+仅手动请求时读 GitHub。公开 Issue 可匿名读取。Discussion 使用 GitHub GraphQL，私有仓与 Discussion 请为当前进程单独设置 `AMAIL_HUB_REPO=OWNER/REPO` 和只读 `AMAIL_HUB_TOKEN`。命令行直接传仓库名时不会读取邮箱凭据。未挂载的仓库在网页和浮窗中使用本机 Web 服务的进程环境。切勿在邮件、命令参数和仓库文件里写入令牌。没有对应读取凭据时，可以去 GitHub 原页。协作区只开放给可信本机用户。
 
 每次读一页，按需翻页。Issue 每页读取 20 条最近更新的开放记录，剔除 PR，用 `--page 2`。Discussion 每次取 20 条，用 `--cursor` 传回 next；详情每条顶层评论展开前 5 条回复。摘要摘自首个可见文本行，最多 108 字符，可能丢失上下文。原文按链接复核。自动抽取 Markdown 标题「验收标准」或「Acceptance criteria」下的内容，未单列时不猜测。
 

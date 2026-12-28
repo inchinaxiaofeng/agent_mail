@@ -91,7 +91,8 @@ class GitHub:
             if "RATE_LIMITED" in types:
                 raise ValidationError("GitHub 限流，稍后再查看。")
             if "FORBIDDEN" in types:
-                raise PermissionDenied("GitHub 拒绝读取 Discussion，请检查当前凭据的 Discussions 读取权限和组织授权。")
+                feature = getattr(self, "graphql_feature", "discussions").title()
+                raise PermissionDenied(f"GitHub 拒绝读取，请检查当前凭据的 {feature} 读取权限和组织授权。")
         require(isinstance(result, dict) and not result.get("errors") and result.get("data"),
                 UNCERTAIN if writing else "请核对仓库是否启用 Discussions 及访问权限。")
         return result["data"]

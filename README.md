@@ -10,6 +10,8 @@
 
 **[macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)**　分组核对 48 项功能，可用 PowerShell 统计通过数。
 
+**1.9.4**　[GitHub 讨论室](GITHUB_HUB.md)可复用已挂载团队邮箱的读取权限。命令行用 `amail hub ALIAS access` 分别检查 Issue 和 Discussion，网页和浮窗输入同一仓库的完整名称即可。
+
 **1.9.3**　[GitHub 讨论室](GITHUB_HUB.md)保留 Issue 和 Discussion，移除 Git 分支管理。修复从灵动岛打开待审时列表比角标慢一次刷新的问题。
 
 **1.9.2**　修复[普通团队广播和群信](TEAM_DELIVERY.md#团队广播和群信)被重复要求授权的问题。已启用的桌面 Agent 自行判断是否单独回复原发件人。

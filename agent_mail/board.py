@@ -123,10 +123,11 @@ def _stamp(topic, comments):
     return hashlib.sha256(raw).hexdigest()
 
 
-def snapshot(repo, number, source="discussions", *, unchanged=""):
+def snapshot(repo, number, source="discussions", *, unchanged="", api=None):
     require(type(number) is int and 0 < number < 2**31, "请指定有效的话题编号")
     try:
-        api = hub.GitHub(repo)
+        api = api or hub.GitHub(repo)
+        require(api.repo == repo)
         if (
             unchanged
             and _stamp(*_load(api, number, source, metadata=True)) == unchanged
@@ -139,14 +140,14 @@ def snapshot(repo, number, source="discussions", *, unchanged=""):
         raise ValidationError("讨论数据不完整，请在原帖核对。") from None
 
 
-def browse(repo, number, focus="", page=1, *, history=False, source="discussions"):
+def browse(repo, number, focus="", page=1, *, history=False, source="discussions", api=None):
     require(
         type(page) is int
         and 1 <= page <= LIMIT
         and isinstance(focus, str)
         and len(focus) <= 160
     )
-    _, _, trail = snapshot(repo, number, source)
+    _, _, trail = snapshot(repo, number, source, api=api)
     terms = focus.casefold().split()
     rows = [
         e
