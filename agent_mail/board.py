@@ -23,12 +23,15 @@ FIELDS = """discussion(number:$n){id number url locked comments(first:40,after:$
 LIMIT = 200
 
 
-def _load(api, number, source, *, metadata=False):
+def _load(api, number, source, *, metadata=False, nodes=False):
     """Never claim a partial window is current. Reject pagination drift."""
     require(source in ("issues", "discussions"), "请指定讨论或议题")
     issue = source == "issues"
     root = "issue" if issue else "discussion"
     fields = FIELDS.replace("discussion(number:", root + "(number:")
+    if nodes:
+        fields = fields.replace("locked comments", "locked author{login ... on User{id}} comments")
+        fields = fields.replace("nodes{url", "nodes{id url")
     if metadata:
         fields = fields.replace("url body lastEditedAt", "url lastEditedAt")
     anchor = "#issuecomment-" if issue else "#discussioncomment-"
@@ -174,7 +177,7 @@ def register(sub):
     p = sub.add_parser(
         "board", help="查讨论中的有效结论，写入默认预览", allow_abbrev=False
     )
-    p.add_argument("repo", metavar="OWNER/REPO")
+    p.add_argument("repo", metavar="OWNER/REPO|ALIAS")
     p.add_argument("number", type=int)
     p.add_argument("--source", choices=("issues", "discussions"), default="discussions")
     p.add_argument("--focus", default="")
@@ -191,7 +194,15 @@ def register(sub):
 def dispatch(args):
     from .cli import _read_text_arg
 
-    repo, n = hub.repository(args.repo), args.number
+    n, client = args.number, None
+    if "/" in args.repo:
+        repo = hub.repository(args.repo)
+    else:
+        from .hub_access import TeamHub, resolve
+
+        box = resolve(args.repo, args.source, args.publish_as)
+        repo = box["repository"]
+        client = TeamHub(box, publish=bool(args.publish_as), graphql_feature=args.source)
     if not args.action:
         require(
             all(
@@ -201,7 +212,7 @@ def dispatch(args):
             "写操作须指定 --action",
         )
         result = browse(
-            repo, n, args.focus, args.page, history=args.history, source=args.source
+            repo, n, args.focus, args.page, history=args.history, source=args.source, api=client
         )
         if not args.history:
             result["items"] = [
@@ -244,8 +255,8 @@ def dispatch(args):
         return plan
     login = args.publish_as
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login), "无效的登录名")
-    api = hub.GitHub(repo, publish=True)
-    topic, heads, _ = snapshot(repo, n)
+    api = client or hub.GitHub(repo, publish=True)
+    topic, heads, _ = snapshot(repo, n, api=client)
     require(not topic["locked"], "该讨论已锁定")
     require(topic["comments"]["totalCount"] < LIMIT, "已达讨论上限，请分主题再发布。")
     user = hub.request("user", api.token)
@@ -264,7 +275,7 @@ def dispatch(args):
     plan["discussion_id"] = topic["id"]
     try:
         result = hub._publish(api, plan, login)
-        _, updated, events = snapshot(repo, n)
+        _, updated, events = snapshot(repo, n, api=client)
         accepted = next(
             (e for e in events if e["url"].lower() == result["url"].lower()), None
         )

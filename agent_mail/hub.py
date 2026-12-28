@@ -86,13 +86,18 @@ class GitHub:
     def graphql(self, query, variables, *, writing=False):
         require(self.token, "讨论读取需要 AMAIL_HUB_REPO 与 AMAIL_HUB_TOKEN，也可直接打开 GitHub。")
         result = request("graphql", self.token, dict(query=query, variables=variables), writing=writing)
-        if not writing and isinstance(result, dict) and isinstance(result.get("errors"), list):
-            types = [e.get("type") for e in result["errors"] if isinstance(e, dict)]
-            if "RATE_LIMITED" in types:
-                raise ValidationError("GitHub 限流，稍后再查看。")
-            if "FORBIDDEN" in types:
-                feature = getattr(self, "graphql_feature", "discussions").title()
-                raise PermissionDenied(f"GitHub 拒绝读取，请检查当前凭据的 {feature} 读取权限和组织授权。")
+        if isinstance(result, dict) and isinstance(result.get("errors"), list):
+            data = result.get("data")
+            if not writing or not isinstance(data, dict) or not any(data.values()):
+                types = [e.get("type") for e in result["errors"] if isinstance(e, dict)]
+                if "RATE_LIMITED" in types:
+                    raise ValidationError("GitHub 限流，稍后再查看。")
+                if "FORBIDDEN" in types:
+                    feature = getattr(self, "graphql_feature", "discussions").title()
+                    action = "写入" if writing else "读取"
+                    raise PermissionDenied(
+                        f"GitHub 拒绝{action}，请检查当前凭据的 {feature} {action}权限和组织授权。"
+                    )
         require(isinstance(result, dict) and not result.get("errors") and result.get("data"),
                 UNCERTAIN if writing else "请核对仓库是否启用 Discussions 及访问权限。")
         return result["data"]
