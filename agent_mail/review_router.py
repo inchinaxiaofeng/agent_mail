@@ -97,7 +97,7 @@ def registration(store, msg, row):
 def available(item):
     state = item["state"]
     return (state in ("open", "failed", "later", "due") or
-            (state == "assigned" and item["has_result"]) or
+            (state in ("assigned", "followed") and item["has_result"]) or
             (state == "handled" and bool(item["reply"])))
 
 

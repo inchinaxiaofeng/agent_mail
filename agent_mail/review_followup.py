@@ -127,6 +127,28 @@ def approve(store, item, msg, events, path, body):
     return {"state": ACTIVE}
 
 
+def reconsider(store, msg, path, item, event, note):
+    """Only re-evaluate the same signed evidence. Never re-enter send/accept."""
+    previous = event["task"]
+    plan = previous["plan"]
+    mb.require(event["state"] == DONE and previous["phase"] == "done"
+               and plan["source"] == msg.id and previous.get("seen")
+               and previous.get("verified"), "请先核对原跟进任务")
+    _binding(store, msg, plan)
+    answers = _answers(store, previous)
+    ids = [answer.id for answer in answers or ()]
+    mb.require(set(previous["seen"]) <= set(ids), "原回信已变化，请刷新后核对")
+    # Use a new prompt identity, even when the owner repeats the same note.
+    # Do not copy old quotes, verdicts, send payloads or outbound permissions.
+    track = {k: v for k, v in plan.items() if k not in ("subject", "body")}
+    track["mode"] = "track"
+    task = dict(plan=track, key=_hash([previous["key"], item["version"], note]),
+                question=previous["question"], accepted=previous["accepted"],
+                approved=time.time(), verified=True, seen=[], evidence=ids, rework=note)
+    _save(store, path, task, "take", "已打回原负责会话复核，不会重发邮件")
+    return {"state": ACTIVE}
+
+
 def _save(store, path, task, phase, note, delay=0, **updates):
     task.update(phase=phase, **updates)
     task["due"] = time.time() + delay if phase not in ("done", "stop", "blocked") else None
@@ -222,6 +244,7 @@ def _prompt(store, task):
             '输出 {"pass":true,"summary":"简短结论，说明依据","quotes":["回信中支持结论的连续原文"]}。'
             "每项条件都必须有引用，不能把邮件送达当作任务完成。"
             + (COLD if p["cold"] else "") + "\n验收条件：" + p["criteria"]
+            + ("\n本人要求再核对：" + task["rework"] if task.get("rework") else "")
             + "\n允许的回信编号：" + ",".join(ids)
             + f'\namail --mailbox {store.mailbox["alias"]} thread {task["question"]} --as {p["identity"]}')
 
@@ -408,7 +431,18 @@ def run(stop):
             LOG.exception("Local follow-up queue unavailable")
 
 
-def detail(events):
+def detail(events, store=None, msg=None):
+    if events and events[-1].get("confirmed"):
+        events = events[:-1]
     task = events[-1].get("task") if events else None
-    if task:
-        return {**task, "plan": {k:v for k,v in task["plan"].items() if k != "grant"}}
+    if not task:
+        return None
+    result = {**task, "plan": {k:v for k,v in task["plan"].items() if k != "grant"}}
+    if store and msg and task.get("question"):
+        # Show the actual question, especially when it belongs to a different
+        # conversation. Do not use the parent mail's subject as a substitute.
+        view = td.VerifiedInbox(store, task["plan"]["identity"])
+        pair = view.messages.get(task["question"])
+        if pair and pair[0].from_agent == task["plan"]["identity"] and pair[0].to == [msg.from_agent]:
+            result.update(question_subject=pair[0].subject, linked=pair[0].thread_id == msg.thread_id)
+    return result

@@ -184,6 +184,8 @@
 .review-feedback-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .review-feedback-bar strong { margin-right: auto; font-size: 14px; }
 .review-feedback-bar a { text-decoration: none; }
+.review-follow-report { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.review-follow-report:not(:last-child) { border-bottom: 1px solid var(--border-strong); padding-bottom: 10px; }
 .review-projects { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
 .review-project {
   padding-top: 8px;

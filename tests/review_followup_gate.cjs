@@ -17,6 +17,13 @@ runInNewContext(readFileSync("macos/FloatingPanel/identity.js","utf8"),
       {body:"outbound"},{to:receiver},{command:"noop"},{work:"true"},{session:null}])await assert.rejects(submit(d));
   assert.equal(sent,0);
   await submit({});await submit({mode:"send",subject:"new",body:"approved"});assert.equal(sent,2);
-  window.amFixture=true;await assert.rejects(submit({}),/Read-only/);assert.equal(sent,2);
+  const rework = d => window.fetch(path,{method:"POST",body:JSON.stringify({action:"review-confirm",
+    identity:actor,receiver,store_id:"team",id:"mid",version:"v",decision:"open",note:"recheck",rework:true,...d})});
+  for (const d of [{identity:receiver},{decision:"handled"},{note:"  "},{note:"x".repeat(301)},
+      {body:"outbound"},{rework:"true"},{work:true},{to:receiver}]) await assert.rejects(rework(d));
+  assert.equal(sent,2);
+  await rework({});
+  assert.equal(sent,3);
+  window.amFixture=true;await assert.rejects(submit({}),/Read-only/);await assert.rejects(rework({}),/Read-only/);assert.equal(sent,3);
   console.log("PASS offline Float follow-up owner, grant, mode, private-field isolation, read-only fixture");
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -35,7 +35,11 @@
           payload.mode === 'send' && typeof payload.subject === 'string' && typeof payload.body === 'string'))) &&
         Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version',
           'confirm','criteria','session','anchor','grant','mode','cold','subject','body'].includes(k));
-      const review = follow || route || ['review-preview','review-ignore','review-later','review-reopen','review-confirm',
+      const decision = payload.action === 'review-confirm' && ['handled','open'].includes(payload.decision) &&
+        typeof payload.note === 'string' && payload.note.trim() && payload.note.length <= 300 &&
+        (!('rework' in payload) || (payload.rework === true && payload.decision === 'open')) &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version','decision','note','rework'].includes(k));
+      const review = follow || route || decision || ['review-preview','review-ignore','review-later','review-reopen',
         'review-assign','review-cover','review-reply'].includes(payload.action) && (payload.action !== 'review-reply' ||
           (payload.confirm === true && payload.from_agent === payload.receiver &&
            payload.reply_to === payload.id && !payload.cc));
@@ -94,7 +98,7 @@
           const rows = data.internal_reviews.concat(boxes.flatMap(box =>
             box.team && !box.observe && box.me?.startsWith("human@") ? box.reviews || [] : []));
           window.webkit.messageHandlers.agentMailFloat.postMessage({
-            reviews:rows.length, confirmations:rows.filter(r => r.state === 'assigned' && r.has_result === true).length
+            reviews:rows.length, confirmations:rows.filter(r => ['assigned','followed'].includes(r.state) && r.has_result === true).length
           });
         }
       }

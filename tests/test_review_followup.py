@@ -7,7 +7,7 @@ from unittest.mock import patch
 from agent_mail import team_delivery as td, review_followup as f, web_reviews as w
 from agent_mail.store import ValidationError
 from tests import test_review_handoff as handoff
-from tests.test_review_actions import fields, reply
+from tests.test_review_actions import fields, reply, wait
 from tests.test_team_live import ME, PEER
 
 
@@ -69,6 +69,121 @@ class Follow(unittest.TestCase):
         self.assertEqual(self.entry()[0]["state"], "followed")
         self.assertEqual(self.step()["phase"], "done")
         self.assertEqual(len(self.turns), 3)
+
+    def finish(self, **kwargs):
+        self.live.web(**self.order(**kwargs))
+        task = self.step()
+        if task["phase"] == "send":
+            task = self.step()
+        self.live.ask(self.evidence, kind="status", expects=False, parent=task["question"])
+        self.assertTrue(self.step()["evidence"])
+        self.assertEqual(self.step()["phase"], "done")
+        return self.entry()[0]
+
+    def test_verdict_needs_owner_even_after_reply_and_restart(self):
+        self.live.web(**dict(reply(self.entry()[0]), body="已收到"))
+        row = self.finish()
+        active, history = w.lists(self.store)
+        self.assertIn(row, active)
+        self.assertNotIn(row, history)
+        self.assertTrue(row["has_result"])
+        self.assertFalse(row["confirmed"])
+        self.assertNotIn(self.mid, w.resolved_ids(self.store, ME, [self.entry()[1]]))
+        before = self.entry()[2].read_bytes()
+        self.assertEqual(self.step()["phase"], "done")
+        self.assertEqual(before, self.entry()[2].read_bytes())
+        preview = self.live.web(action="review-preview", **fields(row))
+        self.assertEqual(preview["follow"]["question_subject"], "Topic")
+        self.assertFalse(preview["follow"]["linked"])
+        self.assertNotIn("grant", preview["follow"]["plan"])
+        for action in ("review-done", "review-ignore", "review-later", "review-stop-follow"):
+            with self.assertRaises(ValidationError):
+                self.live.web(action=action, note="不应隐藏结果", minutes=5, confirm=True, **fields(row))
+        accept = dict(fields(row), action="review-confirm", decision="handled", note="已核对回复")
+        self.live.web(**accept)
+        with self.assertRaises(ValidationError):
+            self.live.web(**accept)
+        done = self.entry()[0]
+        self.assertTrue(done["confirmed"])
+        self.assertFalse(done["has_result"])
+        self.assertIn(done, w.lists(self.store)[1])
+        self.assertIn(self.mid, w.resolved_ids(self.store, ME, [self.entry()[1]]))
+        self.assertEqual(self.live.web(action="review-preview", **fields(done))["follow"], preview["follow"])
+        self.assertEqual(len(self.turns), 2)
+
+    def test_rework_uses_same_evidence_not_the_send_grant(self):
+        row = self.finish(mode="send", subject="首次问题", body="本人仅批准一次")
+        original = self.entry()[3][-1]["task"]
+        retry = dict(fields(row), action="review-confirm", decision="open", note="复核每页的用时")
+        for extras in ({}, {"rework": 1}, {"rework": True, "body": "不发送"},
+                       {"rework": True, "session": "other"}, {"rework": True, "note": ""}):
+            with self.assertRaises(ValidationError):
+                self.live.web(**dict(retry, **extras))
+        self.live.web(**retry, rework=True)
+        self.assertEqual(self.entry()[0]["state"], "following")
+        self.assertFalse(self.entry()[0]["has_result"])
+        with self.assertRaises(ValidationError):
+            self.live.web(**retry, rework=True)
+        with patch.object(f, "_send", side_effect=AssertionError) as send:
+            task = self.step()
+            self.assertEqual(task["phase"], "done")
+            self.assertEqual(task["plan"]["mode"], "track")
+            self.assertNotIn("body", task["plan"])
+            self.assertNotEqual(original["key"], task["key"])
+            self.assertEqual(original["question"], task["question"])
+            self.assertIn("复核每页的用时", self.turns[-1])
+            self.assertEqual(self.step()["phase"], "done")
+            send.assert_not_called()
+        self.assertTrue(self.entry()[0]["has_result"])
+        self.assertEqual(len(self.turns), 3)
+        self.assertEqual(len([m for m in self.store._iter_messages() if m.subject == "首次问题"]), 1)
+
+    def test_followup_and_router_feedback_can_be_checked_separately(self):
+        from .test_review_router import Route
+
+        owner = self.fake
+        self.live.web(**reply(self.entry()[0]))
+        with patch.object(td, "_codex_turn") as router:
+            self.plan = '{"projects":[1,2],"reason":"both"}'
+            self.prompts = []
+            router.side_effect = lambda *a, **kw: Route.dispatch(self, *a, **kw)
+            from agent_mail import review_projects as projects
+            choices = [dict(id=k, label=k, path="/" + k) for k in ("Island", "Mail")]
+            self.enterContext(patch.object(projects, "projects", return_value=choices))
+            self.enterContext(patch.object(projects, "run",
+                               side_effect=lambda *a, **kw: Route.project(self, *a, **kw)))
+            self.live.web(action="review-route", instruction="查两个项目", confirm=True,
+                          session="hub", work=False, **fields(self.entry()[0]))
+            first = wait(self.store)
+        self.assertTrue(first["has_result"])
+        self.live.web(**self.order())
+        self.live.web(action="review-stop-follow", confirm=True, **fields(self.entry()[0]))
+        self.assertTrue(self.entry()[0]["has_result"])
+        row = self.finish()
+        self.assertTrue(row["has_result"])
+        detail = self.live.web(action="review-preview", **fields(row))
+        self.assertFalse(detail["follow"]["linked"])
+        self.assertEqual(len(detail["feedback"]["projects"]), 2)
+        self.assertEqual(detail["router"]["session"], "hub")
+        self.assertNotIn("已核实", detail["router"]["context"])
+        with patch.object(td, "_codex_turn", side_effect=lambda *a, **kw: Route.dispatch(self, *a, **kw)):
+            self.live.web(action="review-route", instruction="补查回归条件", confirm=True,
+                          session="hub", work=False, **fields(row))
+            latest = wait(self.store)
+        self.assertTrue(latest["has_result"])
+        self.assertEqual(latest["state"], "assigned")
+        self.assertEqual(owner.call_count, 2)
+        self.assertEqual(len(self.prompts), 6)
+        self.assertIn("补查回归条件", self.prompts[-1])
+        self.assertEqual(latest["reply"], first["reply"])
+
+    def test_rework_denied_if_original_owner_revoked(self):
+        row = self.finish()
+        self.core.unregister("answers")
+        with self.assertRaises(ValidationError):
+            self.live.web(action="review-confirm", decision="open", note="请再核实", rework=True, **fields(row))
+        self.assertTrue(self.entry()[0]["has_result"])
+        self.assertEqual(len(self.turns), 2)
 
     def test_approved_new_question_once(self):
         data = self.order(mode="send",subject="唯一测试标题",body="只发这一封")

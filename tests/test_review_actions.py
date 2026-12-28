@@ -236,6 +236,39 @@ class Internal(unittest.TestCase, _LiveWebServerMixin):
             self.post(data)
         self.assertEqual(self.item()["state"], "open")
 
+    def test_return_delivers_owner_note_to_same_session_once(self):
+        prompts = []
+
+        def turn(sid, workspace, prompt, ready, *, receipt):
+            self.assertEqual(sid, "worker")
+            self.assertTrue(ready())
+            prompts.append(prompt)
+            receipt.update(turn_id=str(len(prompts)), final_text="已核实第%d轮" % len(prompts))
+            return "completed"
+
+        with patch.object(td, "_codex_turn", side_effect=turn):
+            self.post(assign(self.store))
+            row = wait(self.store)
+            self.assertTrue(self.post(dict(fields(row), action="review-preview"))["can_rework"])
+            self.store.mark_messages("codex", [self.mid], read=True, archive=True)
+            row = self.item()
+            self.assertTrue(row["has_result"])
+            redo = dict(fields(row), action="review-confirm", decision="open",
+                        note="请再查验分支", rework=True)
+            self.post(redo)
+            with self.assertRaises(ValidationError):
+                self.post(redo)
+            result = wait(self.store)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("请再查验分支", prompts[-1])
+            self.assertTrue(result["has_result"])
+            self.assertEqual(result["target"], row["target"])
+            self.assertEqual(self.post(dict(fields(result), action="review-preview"))
+                             ["feedback"]["summary"], "已核实第2轮")
+            with patch.object(td, "_codex_turn", return_value="waiting"):
+                self.post(dict(redo, **fields(result)))
+                self.assertEqual(wait(self.store)["state"], "failed")
+
     def test_dispatch_busy_completed_and_confirmed(self):
         data = assign(self.store)
         with patch.object(td, "_codex_turn", return_value="waiting"):

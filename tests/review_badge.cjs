@@ -23,6 +23,7 @@ async function exercise(browser, float) {
     subject:"收件与提交状态", turn_id:feedback.turn_id };
   const changes = [];
   let handed = false, router = null, dispatch = null;
+  const detail = {};
   const longRequest = [
     "请检查这两个项目的 Windows 兼容性改动，汇总测试结果和合并建议。",
     "1. GlassIsland\n重点核对团队收件范围、验签与已有接收器的协作。",
@@ -34,7 +35,8 @@ async function exercise(browser, float) {
   if (float) {
     await page.addInitScript(css => {
       window.__amCSS = css;
-      window.webkit = {messageHandlers:{agentMailFloat:{postMessage({action}) {
+      window.webkit = {messageHandlers:{agentMailFloat:{postMessage({action,confirmations}) {
+        if (confirmations !== undefined) window.reviewConfirmations = confirmations;
         if (action === "expand") window.amSetFolded(false);
       }}}};
     }, readFileSync(join(panel, "panel.css"), "utf8"));
@@ -71,13 +73,13 @@ async function exercise(browser, float) {
             transfer.version = "routing-advanced";
             return route.fulfill({status:409, json:{error:"项目已启动，进度已更新"}});
           }
-          const result = transfer.has_result || transfer.replyIssue || ["handled","covered"].includes(transfer.state);
+          const result = transfer.has_result || transfer.replyIssue || ["handled","covered","following"].includes(transfer.state);
           const events = dispatch ? [dispatch] : [];
           if (!dispatch || transfer.state !== "assigning") events.push({state:transfer.state, at:Date.now()/1000, target});
           if (transfer.replyIssue) Object.assign(events.at(-1), {during_route:true, note:"回复未确认"});
           return route.fulfill({json:{state: transfer.state, router,
             targets:[{label:"既有会话", token:"manual", session:target}],
-            body:router ? longRequest : "桌面收件提醒正常吗？", feedback:result ? feedback : null, events}});
+            body:router ? longRequest : "桌面收件提醒正常吗？", feedback:result ? feedback : null, events, ...detail}});
         }
         changes.push(post);
         if (post.action === "review-route") {
@@ -86,7 +88,14 @@ async function exercise(browser, float) {
           Object.assign(transfer, {state:"assigning", turn_id:null, routed:true, has_result:false, version:"routing", target:post.session});
           return route.fulfill({json:{state:transfer.state}});
         }
+        if (post.action === "review-follow" || post.rework) {
+          transfer.state = post.action === "review-follow" || detail.follow ? "following" : "assigning";
+          transfer.has_result = false;
+          transfer.follow_note = "正在复核原问题";
+          return route.fulfill({json:{state:transfer.state}});
+        }
         assert.equal(post.action, "review-confirm");
+        transfer.confirmed = transfer.state === "followed" && post.decision === "handled";
         transfer.state = post.decision;
         transfer.has_result = false;
         return route.fulfill({json:{state:transfer.state}});
@@ -387,7 +396,7 @@ async function exercise(browser, float) {
   assert.match(await badge.getAttribute("title"), /待确认 1 封/);
   await $(".toast-close").evaluateAll(buttons => buttons.forEach(b => b.click()));
   await snap(surface+"-route-result");
-  await $("#review-route").filter({hasText:"追加要求交给 Router"}).click();
+  await $("#review-route").filter({hasText:"打回 Router 继续处理"}).click();
   assert.match(await $("#review-route-hint").innerText(), /结合上次结论/);
   assert.equal(await $("#review-route-context").textContent(), router.context);
   assert.equal(await $("#review-input").inputValue(), "");
@@ -455,9 +464,146 @@ async function exercise(browser, float) {
   assert(await $("#review-confirm").isVisible());
   assert.equal(changes.length, 5);
   assert(changes.slice(2).every(x => x.action === "review-route"));
+  await checkFollowup({page, $, surface, badge, snap, worker, changes, transfer, detail, feedback, router, target, again});
   assert.deepEqual(errors, []);
   await page.close();
   console.log("PASS", float ? "Float" : "Web", "review entry, live result, owner isolation, editable draft, confirmed history, Router dispatch, progress and summary");
+}
+
+async function checkFollowup({page, $, surface, badge, snap, worker, changes, transfer, detail, feedback, router, target, again}) {
+  const question = {subject:"联测 · 空闲唤醒", linked:false, anchor:"q1", grant:"token",
+    project:"Desktop", session:target, created:new Date().toISOString()};
+  const dismiss = () => $(".toast-close").evaluateAll(buttons => buttons.forEach(b => b.click()));
+  // A manual session can receive an explicit rework. The old return-only
+  // action above still omits that grant.
+  delete feedback.projects;
+  transfer.routed = false;
+  transfer.target = feedback.session = target;
+  detail.can_rework = true;
+  detail.owners = [question,{...question,linked:true,anchor:"same-thread"}];
+  await again("assigned");
+  assert(await $("#review-confirm:first-child + #review-rework").isVisible());
+  await $("#review-follow").click();
+  assert.equal(await $("#review-owner").inputValue(), "same-thread");
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-rework").click();
+  await $("#review-input").fill("核对原信的最后一项。");
+  await $("#review-submit").click();
+  await $("#review-list").waitFor();
+  assert.equal(changes.at(-1).action,"review-confirm");
+  assert.equal(changes.at(-1).rework,true);
+  await worker.click();
+  transfer.routed = true;
+  transfer.target = feedback.session = router.session;
+  detail.owners = [question];
+  feedback.projects = [{label:"Agent Mail", session:target, summary:"已核对文件锁。"}];
+  feedback.summary = "原交办已核对 Windows 兼容性。";
+  router.context = feedback.summary;
+  await again("assigned");
+  assert(await $("#review-confirm:first-child + #review-route").isVisible());
+  await dismiss();
+  await $("#review-follow").click();
+  assert.equal(await $("#review-owner").inputValue(), "");
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-owner").selectOption(question.anchor);
+  assert.match(await $("#review-editor").innerText(), /不同对话/);
+  assert(await $("#review-submit").isEnabled());
+  await snap(surface+"-follow-owner");
+  await $("#review-submit").click();
+  await worker.filter({hasText:/查看进度/}).waitFor();
+  assert.equal(changes.at(-1).action,"review-follow");
+  assert.equal(changes.at(-1).mode,"track");
+  assert.equal(changes.at(-1).anchor,question.anchor);
+  assert(!("body" in changes.at(-1)));
+  detail.owners = [];
+  const task = detail.follow = {phase:"watch", question_subject:question.subject, linked:false,
+    question:question.anchor, seen:[], plan:{session:target, identity:transfer.identity, peer:transfer.from,
+      criteria:"核实空闲时是否自动唤醒。"}};
+  await worker.click();
+  await $("#review-check-follow").waitFor();
+  assert.match(await $("#review-feedback").innerText(), /原交办 · Router 汇总/);
+  assert.equal(await $("#review-confirm").count(),0);
+  const finish = (version, conclusion) => {
+    Object.assign(transfer,{state:"followed", version, has_result:true, turn_id:null, follow_note:conclusion});
+    Object.assign(task,{phase:"done", conclusion, quotes:["回复中的 <img> 纯文本"], seen:["answer-1"]});
+    detail.can_rework = true;
+  };
+  finish("follow-1","跟进问题已核对，无重复唤醒。");
+  await $("#review-confirm").waitFor();
+  await $(".toast").getByText(/已返回跟进结论/).waitFor();
+  assert.match(await badge.getAttribute("title"),/待确认 1 封/);
+  assert.equal(await $("#review-alert").getAttribute("data-confirm-count"),"1");
+  if (surface === "float") assert.equal(await page.evaluate(() => window.reviewConfirmations),1);
+  await $("#review-back").click();
+  assert.equal(await $(".review-item").first().getAttribute("data-id"),transfer.id);
+  assert.match(await $(".review-item").first().innerText(),/待确认 · 原会话/);
+  assert(!(await $("#review-list").innerText()).includes(task.conclusion));
+  await snap(surface+"-follow-ready");
+  await worker.filter({hasText:"查看结果"}).click();
+  await $("#review-rework").waitFor();
+  assert(await $("#review-confirm:first-child + #review-route + #review-rework").isVisible());
+  assert.equal(await $("#review-reply").count(),0);
+  const report = $(".review-follow-report");
+  assert((await report.innerText()).includes(task.conclusion));
+  assert((await report.innerText()).includes("不同对话 · "+question.subject));
+  assert((await $("#review-feedback").innerText()).includes(feedback.summary));
+  assert.equal(await $("#review-feedback img").count(),0);
+  assert(await $("#review-detail").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await dismiss();
+  await snap(surface+"-follow-result");
+  await $("#review-route").filter({hasText:"打回 Router 继续处理"}).click();
+  assert(!await $("#review-route-work").isChecked());
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-rework").click();
+  assert.match(await $("#review-editor").innerText(),/不同对话.*不会自动发信/);
+  assert.equal(await $("#review-input").getAttribute("maxlength"),"300");
+  await $("#review-input").fill("   ");
+  assert(await $("#review-submit").isDisabled());
+  const note = "请补充空闲时长和自动唤醒的直接依据。";
+  await $("#review-input").fill(note);
+  await snap(surface+"-follow-rework");
+  await $("#review-submit").click();
+  await worker.filter({hasText:"查看进度"}).waitFor();
+  assert.deepEqual(changes.at(-1),{action:"review-confirm",decision:"open",rework:true,note,version:"follow-1",
+    id:transfer.id,identity:"human@alice",receiver:transfer.identity,store_id:transfer.store_id});
+  assert.equal(await $("#review-alert").getAttribute("data-confirm-count"),"0");
+  finish("follow-2","经补充核对，空闲 80 秒后自动唤醒，未重复。");
+  await $("#review-refresh").click();
+  await worker.filter({hasText:"查看结果"}).click();
+  await $(".toast").getByText(/已返回跟进结论/).waitFor();
+  assert((await report.innerText()).includes(task.conclusion));
+  await $("#review-confirm").click();
+  await $("#review-submit").click();
+  await $("#review-history[aria-pressed=true]").waitFor();
+  assert.equal(changes.at(-1).decision,"handled");
+  assert.equal(changes.at(-1).rework,undefined);
+  assert.equal(await $("#review-alert").getAttribute("data-confirm-count"),"0");
+  assert.match(await $("#review-list").innerText(),/已确认完成/);
+  await worker.click();
+  await $("#review-feedback").waitFor();
+  assert((await report.innerText()).includes(task.conclusion));
+  assert((await $("#review-feedback").innerText()).includes(feedback.summary));
+  assert.equal(await $("#review-actions button").count(),0);
+  assert.equal(changes.length,9);
+  await dismiss();
+  await snap(surface+"-follow-history");
+  // A different verdict is returned to the Router, not the follow-up owner.
+  await $("#review-back").click();
+  transfer.confirmed = false;
+  finish("follow-3","另一个待核对的跟进结论");
+  await $("#review-refresh").click();
+  await $("#review-active").filter({hasText:/待处理 3/}).click();
+  await worker.click();
+  await $("#review-route").click();
+  await $("#review-input").fill("补充项目内实际核查依据");
+  await $("#review-submit").click();
+  await worker.filter({hasText:"查看进度"}).waitFor();
+  assert.equal(changes.length,10);
+  assert.deepEqual(changes.at(-1), {action:"review-route", instruction:"补充项目内实际核查依据",
+    work:false, confirm:true, version:"follow-3", session:router.session, store_id:transfer.store_id,
+    id:transfer.id, identity:"human@alice",receiver:transfer.identity});
+  console.log("PASS",surface,"follow-up explicit source, results, badges, rework, confirmation and history");
 }
 
 (async () => {
