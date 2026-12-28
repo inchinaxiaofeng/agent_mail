@@ -71,9 +71,10 @@ async function exercise(browser, float) {
             transfer.version = "routing-advanced";
             return route.fulfill({status:409, json:{error:"项目已启动，进度已更新"}});
           }
-          const result = transfer.has_result || ["handled","covered"].includes(transfer.state);
+          const result = transfer.has_result || transfer.replyIssue || ["handled","covered"].includes(transfer.state);
           const events = dispatch ? [dispatch] : [];
           if (!dispatch || transfer.state !== "assigning") events.push({state:transfer.state, at:Date.now()/1000, target});
+          if (transfer.replyIssue) Object.assign(events.at(-1), {during_route:true, note:"回复未确认"});
           return route.fulfill({json:{state: transfer.state, router,
             targets:[{label:"既有会话", token:"manual", session:target}],
             body:router ? longRequest : "桌面收件提醒正常吗？", feedback:result ? feedback : null, events}});
@@ -415,6 +416,14 @@ async function exercise(browser, float) {
     await worker.click();
     await $("#review-thread:enabled").waitFor();
   };
+  transfer.replyIssue = true;
+  await again("failed");
+  assert.match(await $("#review-feedback").innerText(), /Router 汇总/);
+  assert.match(await $("#review-progress").innerText(), /回复未确认/);
+  await $("#review-reply").click();
+  assert.equal(await $("#review-input").inputValue(), "");
+  delete transfer.replyIssue;
+  await again("assigned");
   await $("#review-route").click();
   await $("#review-input").fill("核对上次风险");
   await $("#review-submit").click();

@@ -422,7 +422,11 @@ function deliveryControls(mail, {
     const feedback = result.feedback;
     const returned = state === "assigned" && ready(row) && feedback?.summary &&
       feedback.session === row.target && feedback.turn_id === row.turn_id;
-    if (returned || (["handled", "covered"].includes(state) && feedback?.summary)) {
+    // Keep the verified project report visible while the owner resolves a
+    // separate reply failure. Never reuse that report as an outgoing draft.
+    const replyIssue = ["failed", "pending", "uncertain"].includes(state) &&
+      result.events?.at(-1)?.during_route && Array.isArray(feedback?.projects);
+    if (returned || ((replyIssue || ["handled", "covered"].includes(state)) && feedback?.summary)) {
       showFeedback(feedback, row.routed || Array.isArray(feedback.projects));
     }
     if (state === "assigning") watchTransfer(scope, row);
