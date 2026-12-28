@@ -482,7 +482,7 @@ def _reply(store, item, msg, path, body):
                 "expects_reply": False,
             }
             if store.mailbox:
-                sent = store._send_locked(**args)
+                sent = store._enqueue_locked(**args)
             else:
                 sent = store.send_message(**args)
         except Exception as exc:  # noqa: BLE001 - persist uncertainty across adapters

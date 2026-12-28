@@ -2,7 +2,7 @@ name: Team mail background delivery
 on:
   push:
     branches: [dev, "codex/windows-mail-wake"]
-    paths: ["agent_mail/**", "install.py", "install.cmd", "tests/test_team*.py", "tests/test_windows*.py", ".github/workflows/team-wake.yml"]
+    paths: ["agent_mail/**", "install.py", "install.cmd", "tests/test_team*.py", "tests/test_publish*.py", "tests/test_windows*.py", ".github/workflows/team-wake.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +34,13 @@ jobs:
           "AMAIL_TEST_CODEX_BIN=$($binary.FullName)" >> $env:GITHUB_ENV
       - name: Check background sync, real Windows shortcut and session delivery
         run: python -X utf8 -m unittest -v tests.test_team_runtime tests.test_team_service tests.test_windows_routing tests.test_windows_transport tests.test_windows_integration
+      - name: Check per-message approval and second-device signing with a local Git remote
+        run: >-
+          python -X utf8 -m unittest -v tests.test_publish_guard
+          tests.test_team_live.Live.test_revoke_while_waiting_never_publishes_live_reply
+          tests.test_team_live.Live.test_registered_account_mount_without_key_stays_read_only
+          tests.test_team_live.Live.test_registered_account_mount_keeps_unrelated_local_key
+          tests.test_team_live.Live.test_missing_registered_key_cannot_be_replaced_by_sending
       - name: Check the installation command from the Windows quick start
         if: runner.os == 'Windows'
         shell: pwsh

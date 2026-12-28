@@ -317,14 +317,14 @@ def prepare(box, store, msg):
         )
         if msg.to[0].startswith("#"):
             msg.refs = [MEMBER + a for a in groups[msg.to[0][1:]]["members"]]
-    pub = sign(box["store_id"], msg)
     anchor = store.tmp_dir / "verified.json"
-    if anchor.exists():
-        pins = json.loads(anchor.read_text()).get("keys", {})
-        check(
-            pins.get(user, pub) == pub,
-            "This device does not have the registered account key",
-        )
+    pins = json.loads(anchor.read_text()).get("keys", {}) if anchor.exists() else {}
+    # Only a first profile announcement may provision a key.
+    pub = sign(box["store_id"], msg, create_key=user not in pins and user not in users)
+    check(
+        pins.get(user, pub) == pub,
+        "This device does not have the registered account key",
+    )
     from .frontmatter import dump_frontmatter
 
     check(

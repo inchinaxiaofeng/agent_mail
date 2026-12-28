@@ -55,6 +55,8 @@ amail team mount studio owner/new-mail --repository-id "$RID" --username alice -
 
 1.7.3 起优先按[安装引导](INSTALL.md)安装自动收信。接入邮箱后，脚本自动发现新仓。`amail team service status` 分别列出登录自启、运行状态、每仓上次同步时间和已配置的 Codex 身份。
 
+已登记的账号接入另一台设备时，客户端会核对已有密钥。缺少原密钥或密钥与登记记录不匹配时保持只读，不生成替代密钥。可以继续用持有原密钥的设备发信。
+
 团队邮箱按本机同仓合批推送并回读核对。配置 GitHub 令牌时首封等 2 秒，未配置时等 10 秒。收到 `pending` 时保留原 ID，待后台恢复或用 `amail team refresh studio`，不要重发。关闭自动同步后仍可手动刷新，主动发信仍按相同窗口推送。
 
 桌面自动收信服务和手动指定的 `amail team daemon --live studio` 都会按[令牌配置调整查信间隔](TEAM_DELIVERY.md#团队邮箱的写入周期)。无需开启模型自动问答。仓库没有变化且无待发时只查远端分支头。已启用事件中继的设备也可以走签名 Webhook。

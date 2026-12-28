@@ -188,10 +188,10 @@ def mount(
                 if a["name"] != "human" and a["enabled"]
             ]
             if not observe:
-                from .team_signing import account_key
+                from .team_signing import has_registered_key
 
                 anchor = json.loads((store.tmp_dir / "verified.json").read_text())
-                observe = account_key(username)[1] != anchor["keys"][username]
+                observe = not has_registered_key(username, anchor["keys"][username])
         mb.validate_members(me, peers, enabled)
         if result["pending"]:
             queue = json.loads((store.tmp_dir / "outbox.json").read_text())

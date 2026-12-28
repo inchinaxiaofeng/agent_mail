@@ -1,5 +1,6 @@
 """Team outbox timing. All mutations use the existing per-store sync lock."""
 
+from copy import deepcopy
 import hashlib
 import json
 import subprocess
@@ -7,6 +8,7 @@ import time
 
 from . import mailboxes as mb
 from .exchange import Exchange, VisibilityRateLimit, digest
+from .frontmatter import dump_frontmatter
 from .github_auth import token_configured
 from .store import AgentMailError, ValidationError
 from .sync import _sync_lock
@@ -16,10 +18,14 @@ TOKEN_WINDOW = 2
 CLOCK = "outbox-window.json"
 
 
-def start(store):
+def _window(store):
+    return min(WINDOW, TOKEN_WINDOW) if token_configured(store.mailbox) else WINDOW
+
+
+def start(store, *, ready=False):
     # Set before first queue write. A crash leaves the signed intent recoverable.
     # Only new batches get the shorter window. Retry and existing deadlines stand.
-    window = min(WINDOW, TOKEN_WINDOW) if token_configured(store.mailbox) else WINDOW
+    window = 0 if ready else _window(store)
     store._atomic_write_json(
         store.tmp_dir / CLOCK, {"due": time.time() + window, "failures": 0}
     )
@@ -85,8 +91,68 @@ def _wait(seconds):
         time.sleep(seconds)
 
 
-def finish(store, msg):
-    """Preserve synchronous v1.6 receipts. Other senders can join while we wait."""
+def _blob(raw):
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
+class Draft(dict):
+    """A one-shot, in-memory team ticket. Never recoverable by a different writer."""
+
+    def __init__(self, store, message, ack):
+        candidate = deepcopy(message)
+        mb.validate_outgoing(store, candidate)
+        raw = dump_frontmatter(candidate.to_frontmatter(), candidate.body).encode()
+        self.store = store
+        self.due = time.time() + _window(store)
+        self.expected = _blob(raw)
+        self._requests = iter(((message, ack),))
+        super().__init__(mb.tag(store.mailbox, candidate.to_dict()), delivery="buffered",
+                         due=self.due, queued_file=store._message_path(candidate).name,
+                         queued_blob=self.expected)
+
+    # A copied handle shares the same approval. Never persist a resumable draft.
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("Send tickets cannot be serialized")
+
+
+def _approve(store, draft, guard):
+    # Wait without holding sync.lock. Until approval there is no immutable message,
+    # ACK, send intent or queue entry for another sender or the daemon to publish.
+    mb.require(draft.store is store, "Wrong store for send ticket")
+    request = next(draft._requests, None)
+    mb.require(request is not None, "Send ticket already used")
+    msg, ack = request
+    _wait(draft.due - time.time())
+    with _sync_lock(store.home):
+        try:
+            mb.recover_intent(store)
+            mb.validate_outgoing(store, msg)
+            raw = dump_frontmatter(msg.to_frontmatter(), msg.body).encode()
+            mb.require(_blob(raw) == draft.expected, "Delivery scope changed")
+            if guard is not None:
+                decision = guard()
+                mb.require(decision is None or decision is True, "Delivery not approved")
+        except Exception:
+            # A callback error is a refusal, never a retryable transport failure.
+            # Do not copy exception text (possibly private) to the public receipt.
+            return dict(mb.tag(store.mailbox, msg.to_dict()), delivery="rejected",
+                        error="Delivery not approved")
+        saved = store._save_message(msg, ack)
+        return store._deliver_saved(saved, ready=True)
+
+
+def finish(store, msg, *, before_publish=None):
+    """Approve a staged send once, or verify delivery of an already authorized send."""
+    if isinstance(msg, Draft):
+        msg = _approve(store, msg, before_publish)
+    elif before_publish is not None:
+        raise ValidationError("A publish check needs a staged team send")
     if msg.get("delivery") != "buffered":
         return msg
     box = store.mailbox
@@ -131,7 +197,7 @@ def ticket(store, msg, record):
     mb.require(mid == msg["id"], "Mismatched send intent")
     raw = path.read_bytes()
     mb.require(digest(raw) == expected, "Pending message changed")
-    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    blob = _blob(raw)
     return dict(
         mb.tag(store.mailbox, msg),
         delivery="buffered",

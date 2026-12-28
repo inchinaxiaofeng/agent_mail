@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_mail import mailbox_api
+from agent_mail import live_platform, mailbox_api
 from agent_mail import mailboxes as mb
 from agent_mail import team, team_client
 from agent_mail import team_delivery as td
@@ -22,6 +22,12 @@ from agent_mail.store import MailStore, ValidationError
 from tests.test_web import _LiveWebServerMixin
 
 ME, PEER = "codex@alice", "human@alice"
+
+
+def _profile(root):
+    # Path.home() uses USERPROFILE on Windows. Never use the real account's key.
+    live_platform.private_directory(root)
+    return {"HOME": str(root), "USERPROFILE": str(root)}
 
 
 class Live(unittest.TestCase, _LiveWebServerMixin):
@@ -41,7 +47,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             ex.url = str(remote)
 
         for change in [
-            patch.dict(os.environ, HOME=str(self.root / "one"), AGENT_MAIL_HOME="", AMAIL_TOKEN_WORK=""),
+            patch.dict(os.environ, _profile(self.root / "one"), AGENT_MAIL_HOME="", AMAIL_TOKEN_WORK=""),
             patch.object(Exchange, "__init__", local),
             patch("agent_mail.exchange.private"),
             patch.object(team_client, "github_user", return_value="alice"),
@@ -360,6 +366,24 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             self.assertEqual(model.call_count, 3)
         self.assertFalse(any(m.from_agent == ME for m in self.store._iter_messages()))
 
+    def test_revoke_while_waiting_never_publishes_live_reply(self):
+        mid = self.ask("Review this?")
+        ex = Exchange(self.box, self.store)
+        before = ex.head()
+
+        def cancel(_seconds):
+            with td._database() as db, db:
+                db.execute("DELETE FROM receivers")
+
+        with (patch.object(live, "_model", return_value="Too late"),
+              patch("agent_mail.publish._wait", side_effect=cancel) as wait):
+            self.assertEqual(self.drain(), ["review"])
+            wait.assert_called_once()
+        self.assertEqual(mb.sync(self.box)["published"], 0)
+        self.assertEqual(ex.head(), before)
+        self.assertFalse(self.store.read_message(mid, agent_id=ME)["is_replied"])
+        self.assertFalse((self.store.tmp_dir / "send-intent.json").exists())
+
     def test_cancel_and_duplicate(self):
         q = self.ask("Review this?")
 
@@ -470,11 +494,49 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
         self.assertFalse(team_client._due(self.box, ["other"], now + 20))
         self.assertTrue(team_client._due(self.box, ["work"], now + 181))
 
+    def test_registered_account_mount_without_key_stays_read_only(self):
+        with patch.dict(os.environ, _profile(self.root / "two")):
+            key = mb.config().parent / "signing" / "alice.pem"
+            self.assertFalse(key.exists())
+            result = team_client.mount("new", "owner/repo", 1, "alice", self.box["store_id"])
+            self.assertTrue(mb.get("new")["observe"])
+            self.assertEqual(result["delivery"], "read-only")
+            self.assertIsNone(result["introduction"])
+            self.assertFalse(key.exists())
+
+    def test_registered_account_mount_keeps_unrelated_local_key(self):
+        from agent_mail import team_signing
+
+        with patch.dict(os.environ, _profile(self.root / "two")):
+            key, public = team_signing.account_key("alice")
+            result = team_client.mount("new", "owner/repo", 1, "alice", self.box["store_id"])
+            self.assertTrue(result["observe"])
+            self.assertEqual(team_signing.account_key("alice"), (key, public))
+
+    def test_missing_registered_key_cannot_be_replaced_by_sending(self):
+        from agent_mail import room_git
+
+        key = mb.config().parent / "signing" / "alice.pem"
+        saved = key.rename(key.with_suffix(".saved"))
+        before = list(self.store.messages_dir.iterdir())
+        with self.assertRaisesRegex(ValidationError, "registered account key"):
+            self.store.send_message(ME, PEER, "No key", "Do not queue")
+        self.assertFalse(key.exists())
+        self.assertCountEqual(self.store.messages_dir.iterdir(), before)
+        with self.assertRaisesRegex(ValidationError, "registered account key"):
+            room_git.signed(
+                self.box, "https://github.com/owner/repo/issues/7#issuecomment-1",
+                ME, "/amail codex@alice\nAny update?",
+            )
+        self.assertFalse(key.exists())
+        saved.rename(key)
+        self.assertEqual(self.store.send_message(ME, PEER, "Restored", "OK")["delivery"], "verified")
+
     def test_two_accounts_signed_fetch_and_reply(self):
         sid = self.box["store_id"]
-        other = str(self.root / "two")
+        other = _profile(self.root / "two")
         with (
-            patch.dict(os.environ, HOME=other),
+            patch.dict(os.environ, other),
             patch.object(team_client, "github_user", return_value="bob"),
         ):
             team_client.mount(
@@ -483,7 +545,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             sender = mb.open_box(mb.get("outside"))
         mb.sync(self.box, pull_only=True)
         self.register("codex@bob")
-        with patch.dict(os.environ, HOME=other):
+        with patch.dict(os.environ, other):
             q = sender.send_message(
                 "codex@bob", [ME], "What is 2+3?", "2+3?", msg_type="question", expects_reply=True
             )
@@ -492,7 +554,7 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             self.assertEqual(team_client.refresh("work")["route_states"], {"replied": 1})
             self.assertEqual(team_client.refresh("work")["routes"], 0)
             generate.assert_called_once()
-        with patch.dict(os.environ, HOME=other):
+        with patch.dict(os.environ, other):
             mb.sync(mb.get("outside"), pull_only=True)
             inbox = td.VerifiedInbox(sender, "codex@bob")
             replies = [m for m, _ in inbox.messages.values() if m.reply_to == q["id"]]

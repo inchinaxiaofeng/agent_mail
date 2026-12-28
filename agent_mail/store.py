@@ -1047,6 +1047,8 @@ class MailStore:
         refs: Optional[Union[str, Sequence[str]]] = None,
         target_session: Optional[str] = None,
         ack_reply_to: bool = False,
+        *,
+        _defer: bool = False,
     ) -> Dict[str, Any]:
         """Write an immutable append-only message into messages/."""
         if not self.mailbox:
@@ -1137,11 +1139,18 @@ class MailStore:
         )
 
         from .mailboxes import validate_outgoing
+        if _defer:
+            from .publish import Draft
+            return Draft(self, msg, ack_reply_to)
         validate_outgoing(self, msg)
-        safe_from = sanitize_token(clean_from)
-        safe_type = sanitize_token(msg_type)
-        filename = f"{msg.id}_{safe_from}_{safe_type}.md"
-        target = self.messages_dir / filename
+        return self._save_message(msg, ack_reply_to)
+
+    def _message_path(self, msg):
+        return self.messages_dir / f"{msg.id}_{sanitize_token(msg.from_agent)}_{sanitize_token(msg.type)}.md"
+
+    def _save_message(self, msg, ack_reply_to):
+        clean_from, resolved_reply_to = msg.from_agent, msg.reply_to
+        target = self._message_path(msg)
         self._write_message(target, dump_frontmatter(msg.to_frontmatter(), msg.body))
         result = msg.to_dict(include_body=True)
         if ack_reply_to and resolved_reply_to:
@@ -1664,12 +1673,15 @@ class MailStore:
 class ExternalStore(MailStore):
     """Only created after registry resolution by the mailbox entry points."""
 
-    def send_message(self, *args, **kwargs):
+    def send_message(self, *args, before_publish=None, **kwargs):
         from .sync import _sync_lock
         from .publish import finish
         with _sync_lock(self.home):
-            result = self._send_locked(*args, **kwargs)
-        return finish(self, result)
+            if before_publish is None:
+                result = self._enqueue_locked(*args, **kwargs)
+            else:
+                result = self._send_locked(*args, **kwargs)
+        return finish(self, result, before_publish=before_publish)
 
     def _write_message(self, target: Path, content: str) -> None:
         from .exchange import digest
@@ -1684,11 +1696,20 @@ class ExternalStore(MailStore):
         super()._write_message(target, content)
 
     def _send_locked(self, *args, **kwargs):
-        """Caller holds the external store sync lock, including any last-minute checks."""
-        from .mailboxes import deliver, recover_intent
+        """Stage a team send for finish(). No recoverable writes before approval."""
+        from . import mailboxes as mb
+        mb.require(mb.team(self.mailbox), "Publish checks require a team mailbox")
+        return super().send_message(*args, _defer=True, **kwargs)
+
+    def _enqueue_locked(self, *args, **kwargs):
+        """Already authorized. Preserve durable outbox recovery across restarts."""
+        from .mailboxes import recover_intent
         recover_intent(self)
-        msg = super().send_message(*args, **kwargs)
+        return self._deliver_saved(super().send_message(*args, **kwargs))
+
+    def _deliver_saved(self, msg, *, ready=False):
+        from .mailboxes import deliver
         # CLI only. Bind before publication, including a later retry of this ID.
         if getattr(self, "on_saved", None):
             self.on_saved(self.mailbox, msg)
-        return deliver(self, msg)
+        return deliver(self, msg, ready=ready)

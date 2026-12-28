@@ -462,8 +462,9 @@ def respond(box, cfg, event):
     if _normal(answer) == question:
         return "quiet"
 
-    # Recheck after inference while serialized with manual and background writers.
-    with _sync_lock(store.home):
+    # Check after inference and again at the end of the collection window.
+    # Both checks run under sync.lock. The draft itself must not count as a reply.
+    def check_scope():
         with _database() as db:
             if not _authorized(db, scope, cfg, event) or mb.get(box["alias"]) != box:
                 return "review"
@@ -478,6 +479,12 @@ def respond(box, cfg, event):
             or _superseded(latest, msg)
         ):
             return "review"
+        return None
+
+    with _sync_lock(store.home):
+        status = check_scope()
+        if status:
+            return status
         result = store._send_locked(
             from_agent=identity,
             to=[peer],
@@ -487,5 +494,14 @@ def respond(box, cfg, event):
             reply_to=mid,
             expects_reply=False,
         )
+
+    def approve():
+        nonlocal status
+        status = check_scope()
+        return status is None
+
     from .publish import finish
-    return "replied" if finish(store, result)["delivery"] == "verified" else "pending-sync"
+    receipt = finish(store, result, before_publish=approve)
+    if receipt["delivery"] == "rejected":
+        return status or "review"
+    return "replied" if receipt["delivery"] == "verified" else "pending-sync"

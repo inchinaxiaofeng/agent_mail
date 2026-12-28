@@ -186,7 +186,7 @@ def _send(store, msg, path, task):
             _bind(store, plan, sent["id"])
 
         sender.on_saved = saved
-        sent = sender._send_locked(from_agent=plan["identity"], to=[plan["peer"]],
+        sent = sender._enqueue_locked(from_agent=plan["identity"], to=[plan["peer"]],
                                    subject=plan["subject"], body=plan["body"],
                                    msg_type="question", expects_reply=True)
         _save(store, path, task, "watch", "新题已入队，等待核实远端投递", question=sent["id"])

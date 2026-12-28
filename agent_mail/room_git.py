@@ -125,7 +125,7 @@ def signed(box, url, target, body, sender=None):
     )
     question(body, target, sender)
     trusted = sender_key(box, sender, target)
-    key, pub = signing.account_key(sender.split("@")[1])
+    key, pub = signing.account_key(sender.split("@")[1], create=False)
     mb.require(pub == trusted, "Team signing key mismatch")
     r = {
         "sender": sender,

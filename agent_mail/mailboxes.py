@@ -330,7 +330,7 @@ def read_intent(store):
     return mid, path, record["digest"]
 
 
-def recover_intent(store):
+def recover_intent(store, *, ready=False):
     """Complete an interrupted outbox write under sync.lock. Never adopt orphan files."""
     from .exchange import digest
 
@@ -346,21 +346,21 @@ def recover_intent(store):
         if not pending and team(store.mailbox):
             from .publish import start
 
-            start(store)
+            start(store, ready=ready)
         pending[mid] = expected
         store._atomic_write_json(queue, pending)
     # If the process died before publishing the message file, there is nothing to enqueue.
     (store.tmp_dir / "send-intent.json").unlink()
 
 
-def deliver(store, msg):
+def deliver(store, msg, *, ready=False):
     box = store.mailbox
     try:
         from .exchange import Exchange
 
         require(get(box["alias"]) == box, "Mailbox changed")
         record = read_intent(store)
-        recover_intent(store)
+        recover_intent(store, ready=ready)
         if team(box):
             from .publish import ticket
 

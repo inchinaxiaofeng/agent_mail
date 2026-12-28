@@ -49,16 +49,28 @@ def openssl(*args):
     return res.stdout
 
 
-def account_key(owner):
+def _key_path(owner):
     from .mailboxes import config
-    from .sync import _sync_lock
 
     check(address("human@" + owner), "Invalid owner")
-    root = config().parent / "signing"
-    key = root / (owner + ".pem")
+    return config().parent / "signing" / (owner + ".pem")
+
+
+def has_registered_key(owner, public):
+    """A second device can observe without provisioning a new identity."""
+    return os.path.lexists(_key_path(owner)) and account_key(owner, create=False)[1] == public
+
+
+def account_key(owner, *, create=True):
+    from .sync import _sync_lock
+
+    key = _key_path(owner)
+    root = key.parent
+    if not create:
+        check(key.is_file(), "Use the device holding the registered account key")
     private_directory(root)
     with _sync_lock(root):
-        if not key.exists():
+        if create and not key.exists():
             data = openssl("genpkey", "-algorithm", "Ed25519")
             with os.fdopen(
                 os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
@@ -111,8 +123,8 @@ def sign_bytes(key, raw):
         return openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", data)
 
 
-def sign(sid, m):
-    key, pub = account_key(m.from_agent.split("@")[1])
+def sign(sid, m, *, create_key=True):
+    key, pub = account_key(m.from_agent.split("@")[1], create=create_key)
     m.refs.append(PUBLIC + pub)
     m.body = m.body.replace("\r\n", "\n").replace("\r", "\n")
     sig = sign_bytes(key, payload(sid, m, m.refs))
