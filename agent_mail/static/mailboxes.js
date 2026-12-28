@@ -50,8 +50,13 @@ function createMailboxes(api, onSelect, onMount) {
     refresh() {
       // A waking panel can start an overview poll while Glass Island opens
       // reviews. Wait for the winning request before drawing either view.
-      const update = api("/api/mailboxes").then(data =>
-        update === latestRefresh ? mb.applyMailboxes(data) : latestRefresh);
+      const update = api("/api/mailboxes").then(
+        data => update === latestRefresh ? mb.applyMailboxes(data) : latestRefresh,
+        err => {
+          if (update !== latestRefresh) return latestRefresh;
+          throw err;
+        }
+      );
       latestRefresh = update;
       return update;
     },

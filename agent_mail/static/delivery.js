@@ -270,7 +270,11 @@ function deliveryControls(mail, {
   const label = state => states[state] || states.open;
   const timeLabel = at => formatExactTime(new Date(at * 1000).toISOString());
 
+  // Invalidate pending list and decision callbacks on navigation. A refresh
+  // must not replace a newer detail or the draft the user started there.
+  let reviewEpoch = 0;
   function clearReview() {
+    reviewEpoch++;
     clearTimeout(watching);
     watching = null;
     $("review-feedback").replaceChildren();
@@ -409,17 +413,18 @@ function deliveryControls(mail, {
         return;
       }
       clearReview();
+      const epoch = reviewEpoch;
       $("review-thread").disabled = true;
       try {
         await reload();
-        if ($("modal-reviews").hidden) return;
+        if (epoch !== reviewEpoch || $("modal-reviews").hidden) return;
         tab = done.state === "snoozed" ? "snoozed" :
           ["ignored", "handled", "covered"].includes(done.state) ? "history" : "active";
         reviews();
         $("review-hint").textContent = done.remind_at ? "将于 " + timeLabel(done.remind_at) + " 重新提醒" :
           label(done.state) + (done.reply ? " · " + done.reply : "");
       } catch {
-        error("review", "操作已登记，请刷新核对结果，勿重复提交。");
+        if (epoch === reviewEpoch) error("review", "操作已登记，请刷新核对结果，勿重复提交。");
       }
     }
 
@@ -617,7 +622,13 @@ function deliveryControls(mail, {
   $("team-reviews").onclick = () => open("modal-reviews", reviews, true);
   $("review-back").onclick = reviews;
   $("review-refresh").onclick = async () => {
-    try { await reload(); reviews(); } catch { error("review","刷新失败，请重试。"); }
+    const epoch = reviewEpoch;
+    try {
+      await reload();
+      if (epoch === reviewEpoch && !$("modal-reviews").hidden && $("review-detail").hidden && !pending) reviews();
+    } catch {
+      if (epoch === reviewEpoch) error("review","刷新失败，请重试。");
+    }
   };
   return { refresh, close };
 }

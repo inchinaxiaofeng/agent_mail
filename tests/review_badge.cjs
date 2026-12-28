@@ -23,7 +23,7 @@ async function exercise(browser, float) {
     subject:"收件与提交状态", turn_id:feedback.turn_id };
   const changes = [];
   let handed = false;
-  let count = 6, deadline = 0;
+  let count = 6, deadline = 0, holdRefresh;
   if (float) {
     await page.addInitScript(css => {
       window.__amCSS = css;
@@ -33,11 +33,12 @@ async function exercise(browser, float) {
     }, readFileSync(join(panel, "panel.css"), "utf8"));
     await page.addInitScript({ path: join(panel, "identity.js") });
   }
-  await page.route("**/*", route => {
+  await page.route("**/*", async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
     if (path === "/") return route.fulfill({ path: join(web, "index.html") });
     if (/^\/static\/(?:vendor\/)?[\w.-]+$/.test(path)) return route.fulfill({ path: join(web, path.slice(8)) });
     if (path === "/api/mailboxes" && req.method() === "GET") {
+      if (holdRefresh) await holdRefresh;
       team.reviews = Array.from({length: count}, (_,i) => ({...row, id: String(i)}));
       if (handed) {
         const archived = ["handled","covered"].includes(transfer.state);
@@ -98,6 +99,14 @@ async function exercise(browser, float) {
     assert.match(await badge.getAttribute("title"), new RegExp("待审 " + n + " 封"));
   };
   await expectCount(6);
+  // A superseded failure follows the latest request. A real outage is visible.
+  assert.equal(await page.evaluate(async () => {
+    const fail = () => Promise.reject(new Error("unavailable"));
+    const calls = [fail, () => Promise.resolve({boxes:[]}), fail];
+    const boxes = createMailboxes(() => calls.shift()());
+    await Promise.all([boxes.refresh(), boxes.refresh()]);
+    return boxes.refresh().then(() => "unexpected success", err => err.message);
+  }), "unavailable");
   // The host asks for reviews at the same time that a waking panel polls.
   // Both replies contain the new count, but the earlier ticket resolves first.
   await page.waitForLoadState("networkidle");
@@ -197,6 +206,14 @@ async function exercise(browser, float) {
   }
   await badge.click();
   await page.setViewportSize({width:float ? 390 : 1120,height:800});
+  // A list refresh can still be in flight when the user starts editing.
+  let resume;
+  holdRefresh = new Promise(resolve => { resume = resolve; });
+  await Promise.all([
+    page.waitForRequest(r => r.method() === "GET" && new URL(r.url()).pathname === "/api/mailboxes"),
+    $("#review-refresh").click(),
+  ]);
+  await page.evaluate(() => window.dispatchEvent(new Event("am-open-reviews")));
   await $(".review-open").first().click();
   await $("#review-confirm").waitFor();
   await snap(float ? "float-result" : "web-result");
@@ -205,6 +222,10 @@ async function exercise(browser, float) {
   assert.equal(await $("#review-input").inputValue(), feedback.draft);
   assert(await $("#review-input").isEditable());
   await $("#review-input").fill("改过的草稿");
+  holdRefresh = null;
+  resume();
+  await page.waitForLoadState("networkidle");
+  assert(await $("#review-input").isVisible(), "late list refresh discarded a reply draft");
   await page.evaluate(() => window.dispatchEvent(new Event("am-open-reviews")));
   await page.waitForLoadState("networkidle");
   assert.equal(await $("#review-input").inputValue(), "改过的草稿");
@@ -251,11 +272,22 @@ async function exercise(browser, float) {
   await $(".review-open").first().click();
   await $("#review-return").click();
   await $("#review-input").fill("仍需核对");
-  await $("#review-submit").click();
+  // The decision has been saved but its follow-up refresh is slow.
+  holdRefresh = new Promise(resolve => { resume = resolve; });
+  await Promise.all([
+    page.waitForRequest(r => r.method() === "GET" && new URL(r.url()).pathname === "/api/mailboxes"),
+    $("#review-submit").click(),
+  ]);
+  await $("#review-back").click();
   await $('.review-item[data-id="worker"] .review-open').click();
   await $("#review-reply").click();
   assert(await $("#review-feedback").isHidden());
   assert.equal(await $("#review-input").inputValue(), "");
+  await $("#review-input").fill("新回复");
+  holdRefresh = null;
+  resume();
+  await page.waitForLoadState("networkidle");
+  assert.equal(await $("#review-input").inputValue(), "新回复");
   assert.deepEqual(changes.map(x=>x.decision), ["handled","open"]);
   await page.keyboard.press("Escape");
   assert.equal(await $("#review-feedback").textContent(), "");

@@ -10,6 +10,8 @@
 
 **[macOS 功能清单与 Windows 自查](#macos-功能清单与-windows-自查)**　分组核对 48 项功能，可用 PowerShell 统计通过数。
 
+**1.9.3**　[GitHub 讨论室](GITHUB_HUB.md)保留 Issue 和 Discussion，移除 Git 分支管理。修复从灵动岛打开待审时列表比角标慢一次刷新的问题。
+
 **1.9.2**　修复[普通团队广播和群信](TEAM_DELIVERY.md#团队广播和群信)被重复要求授权的问题。已启用的桌面 Agent 自行判断是否单独回复原发件人。
 
 **1.9.1**　[Codex 和 agy 桌面总台](TEAM_DELIVERY.md#同时使用-codex-和-agy)可分别登记、查看绑定和跟进原会话回信。修复直接绑定已有 agy 会话时漏掉普通广播的问题。[macOS Float](macos/README.md) 在「未读」旁新增归档入口。
