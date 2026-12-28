@@ -9,9 +9,15 @@ temp = Path(sys.argv[1])
 import os
 os.environ['HOME']=str(temp.resolve())
 os.environ.pop('AGENT_MAIL_HOME',None)
-from agent_mail.mailboxes import bind
+from agent_mail import Message, dump_frontmatter, generate_id, utc_now_iso
+from agent_mail.mailboxes import bind, open_box
 bind('chelsea','owner/sample',123,'human',['partner'])
-bind('de','owner/team',124,'human@alice',['cc@alice','cc@bob'],local_agents=['cc@alice'])
+team = open_box(bind('de','owner/team',124,'human@alice',['cc@alice','cc@bob'],local_agents=['cc@alice']))
+# Synthetic local inbox row. Both identities see the same broadcast, but the
+# menu bar and the island should count it only once. No sync or GitHub access.
+mid = generate_id()
+news = Message(mid, "note", "cc@bob", ["all@all"], "团队公告", "临时样例", utc_now_iso(), "fixture", mid)
+(team.messages_dir / f"{mid}_cc-bob_note.md").write_text(dump_frontmatter(news.to_frontmatter(), news.body))
 store = MailStore()
 store.init()
 for sender, typ, title, text in [

@@ -386,7 +386,14 @@ class ExternalBoxes internal constructor(
             }
             "send" -> {
                 require(pending(p)==null) { "先同步待发邮件" }
-                val to=args.field("to")
+                // Only a newly composed team letter accepts the shorthand.
+                // Pending envelopes, replies and signed history keep their original addresses.
+                if (p.team) require(args["cc"] in listOf(null, JsonNull, JsonPrimitive(""), JsonArray(emptyList()))) {
+                    "团队邮件不支持抄送"
+                }
+                val requested=args.field("to")
+                val to=if (p.team && args.field("reply_to").isEmpty() && requested.trim()=="@all")
+                    "all@all" else requested
                 val me=identity(p,args)
                 require(args.field("from_agent")==me && to in contacts(p,me))
                 if(p.team) require(directory(p).canWrite(me,seed(p)))

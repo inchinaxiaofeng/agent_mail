@@ -251,7 +251,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_send = sub.add_parser("send", parents=[common], help="Send a message")
     p_send.add_argument("--from", dest="from_agent", help="Sender agent ID (or AGENT_MAIL_AGENT)")
     p_send.add_argument("--confirm", action="store_true", help="Sync and verify the original ID, return a short receipt")
-    p_send.add_argument("--to", action="append", required=True, help="Recipients (agent ID, 'all', or '@plan:<id>')")
+    p_send.add_argument("--to", action="append", required=True,
+                        help="Recipient, @plan:<id>, or @all (internal: all, team: all@all)")
     p_send.add_argument("--cc", action="append", default=[], help="CC recipients")
     p_send.add_argument("--subject", required=True, help="Message subject")
     p_send.add_argument("--body", default="", help="Markdown message body")

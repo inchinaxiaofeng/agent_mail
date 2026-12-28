@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 import webbrowser
@@ -328,11 +329,13 @@ def _enrich_claim(claim: Dict[str, Any], now: Optional[datetime] = None) -> Dict
 
 
 def _inherit_reply_recipients(parent: Message, from_agent: str) -> List[str]:
+    if parent.from_agent == "@all":
+        raise ValidationError("Invalid reply address. Choose a recipient explicitly.")
     recipients: List[str] = []
     seen: Set[str] = set()
     for candidate in [parent.from_agent, *parent.to]:
         cleaned = (candidate or "").strip()
-        if not cleaned or cleaned == from_agent or cleaned in seen:
+        if not cleaned or cleaned in (from_agent, "@all") or cleaned in seen:
             continue
         seen.add(cleaned)
         recipients.append(cleaned)
@@ -808,6 +811,8 @@ class AgentMailWebServer(ThreadingHTTPServer):
         self.store = store
         self.default_agent = (default_agent or "").strip() or DEFAULT_AGENT
         self.api = AgentMailWebAPI(store=store, default_agent=self.default_agent)
+        self._unread_lock = threading.Lock()
+        self._unread_cache: Optional[Tuple[str, float, int]] = None
         self.static_dir = (
             static_dir.resolve()
             if static_dir is not None
@@ -815,6 +820,34 @@ class AgentMailWebServer(ThreadingHTTPServer):
         )
         self.quiet = quiet
         super().__init__(server_address, AgentMailRequestHandler)
+
+    def owner_unread(self) -> int:
+        """The Float badge counts one owner per store, independent of the selected persona."""
+        from . import mailboxes as mb
+        from .mailbox_api import revision
+
+        def count(store, owner):
+            read, _, archived = store._load_merged_cursor(owner)
+            plans = store._plan_ids_for_agent(owner)
+            return sum(
+                msg.id not in read and msg.id not in archived and _is_addressed_to(msg, owner, plans)
+                for msg in store._iter_messages()
+            )
+
+        # Avoid scanning mail on every idle heartbeat. As in the web UI, bound
+        # the lifetime even if an in-place edit escaped the directory stamps.
+        with self._unread_lock:
+            stamp = revision(self.store)
+            cached = self._unread_cache
+            if cached and cached[0] == stamp and time.monotonic() < cached[1]:
+                return cached[2]
+            total = count(self.store, "human")
+            if self.store.home == (Path.home() / ".agent_mail").resolve():
+                for box in mb.entries().values():
+                    if box["enabled"]:
+                        total += count(mb.open_box(box), box["me"])
+            self._unread_cache = (stamp, time.monotonic() + 60, total)
+            return total
 
 
 class AgentMailRequestHandler(BaseHTTPRequestHandler):
@@ -1235,6 +1268,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                     self.headers.get("Origin","http://"+host)!="http://"+host or
                     (method=="POST" and self.headers.get("X-Amail")!="mailboxes")):
                     raise _HTTPError(403, "Local browser only")
+                if method == "GET" and _query_bool(qs, "unread"):
+                    self._send_json(200, {"unread": self.web_server.owner_unread()})
+                    return
                 body = self._read_json_body() if method=="POST" else {}
                 if body.get("action") in CONTROL_ACTIONS and self.headers.get("Origin") != "http://" + host:
                     raise _HTTPError(403, "Local browser only")

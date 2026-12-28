@@ -224,7 +224,7 @@ Frontmatter 字段：
 `to` 与 `cc` 字段支持三种寻址方式，可混合使用：
 
 1. **点对点直达**：`<agent_id>`（如 `cc`、`codex`、`agy`），也可附加可选会话后缀 `<agent_id>#<session_id>`（如 `agy#ppa`）以同时指定本机 Session Router 的 L1 目标会话。
-2. **全局广播**：`all` 或 `*`（所有 Agent 均可收到）
+2. **全局广播**：`all` 或 `*`（所有 Agent 均可收到）。从 1.7.1 起，新写内部邮件时，收件人或抄送中的独立地址 `@all` 在写入前转为 `all`。团队邮箱使用[独立的广播地址](MULTI_MAILBOX.md#收件范围)。
 3. **计划组播**：`@plan:<plan_id>`（自动匹配该计划**有效 `participants`** 中的所有 Agent，含后续通过 `plan update --add-participants` 加入的成员）
 
 ### 收件箱归属规则

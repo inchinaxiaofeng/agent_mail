@@ -91,6 +91,45 @@ class ExternalTeamSyncTest {
         action("list","view" to "inbox","identity" to who,store=store)
             .getValue("messages").jsonArray.map { it.jsonObject }.filter { !it.getValue("directory").jsonPrimitive.boolean }
 
+    @Test fun broadcastAliasIsSignedOnceAndKeepsRepliesScoped()=runTest {
+        val root=Files.createTempDirectory("amail_broadcast_fixture").toFile()
+        try {
+            val alice=client(root.resolve("alice"))
+            val bob=client(root.resolve("bob"))
+            alice.join("alice")
+            bob.join("bob")
+            val from="cc@alice"
+            for (bad in listOf("", "@ALL", "@allx", "cc@bob,@all")) {
+                assertTrue(runCatching { alice.send(from,bad) }.isFailure)
+            }
+            assertEquals(2,first.writes)
+            val sent=alice.action("send","identity" to from,"from_agent" to from,
+                "to" to " @all ","subject" to "Review","body" to "Test @all","expects_reply" to "true")
+            assertEquals("verified",sent.getValue("delivery").jsonPrimitive.content)
+            assertEquals(3,first.writes)
+            assertTrue(bob.backgroundSync())
+            val message=bob.inbox("human@bob").single()
+            val id=message.getValue("id").jsonPrimitive.content
+            assertEquals("all@all",message.getValue("to").jsonArray.single().jsonPrimitive.content)
+            assertEquals("Test @all",message.getValue("body_preview").jsonPrimitive.content)
+            assertTrue(message.getValue("expects_reply").jsonPrimitive.boolean)
+            assertTrue(alice.inbox(from).isEmpty())
+            suspend fun attention(who:String)=bob.action("list","view" to "attention","identity" to who)
+                .getValue("messages").jsonArray.map { it.jsonObject.getValue("id").jsonPrimitive.content }
+            assertEquals(listOf(id),attention("human@bob"))
+            assertEquals(listOf(id),attention("cc@bob"))
+            assertTrue(runCatching { bob.send("human@bob","@all",id) }.isFailure)
+            assertTrue(runCatching {
+                bob.action("send","identity" to "human@bob","from_agent" to "human@bob",
+                    "to" to from,"cc" to "@all","reply_to" to id,"subject" to "Test","body" to "Test")
+            }.isFailure)
+            assertEquals("verified",bob.send("human@bob",from,id))
+            assertTrue(attention("human@bob").isEmpty())
+            assertEquals(listOf(id),attention("cc@bob"))
+            assertEquals(4,first.writes)
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun signedJoinSyncRecoveryAndIsolation()=runTest {
         val root=Files.createTempDirectory("amail_team_fixture").toFile()
         try {

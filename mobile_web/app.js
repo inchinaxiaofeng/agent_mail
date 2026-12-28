@@ -205,10 +205,10 @@
 
   const state = {
     bootstrapped: false,
-    appVersion: "1.7.0",
+    appVersion: "1.7.1",
     bundleSource: "builtin",
     bundleSha: "",
-    bundleVersion: "1.7.0",
+    bundleVersion: "1.7.1",
     ota: defaultOta(),
     otaBanner: null,
     settings: defaultSettings(),
@@ -497,6 +497,10 @@
       .split(/[\s,;]+/)
       .map((x) => x.trim())
       .filter(Boolean);
+  }
+
+  function internalRecipients(raw) {
+    return uniqueList(parseCsvList(raw).map(value => value === "@all" ? "all" : value));
   }
 
   function uniqueList(arr) {
@@ -1892,7 +1896,7 @@
       '<div class="top-bar-subtitle">App v' +
       escapeHtml(state.appVersion) +
       " · UI " +
-      escapeHtml(state.bundleVersion || "1.7.0") +
+      escapeHtml(state.bundleVersion || "1.7.1") +
       " (" +
       (isOta ? "OTA" : "Built-in") +
       ")</div>" +
@@ -1911,7 +1915,7 @@
       "</div>" +
       '<div class="settings-kv-grid">' +
       '<div class="kv-item"><span class="kv-label">Bundle Version</span><span class="kv-value">' +
-      escapeHtml(state.bundleVersion || "1.7.0") +
+      escapeHtml(state.bundleVersion || "1.7.1") +
       "</span></div>" +
       '<div class="kv-item"><span class="kv-label">Bundle SHA</span><span class="kv-value mono">' +
       escapeHtml(state.bundleSha ? shortSha(state.bundleSha) : "built-in") +
@@ -2164,7 +2168,8 @@
       if (targets.length === 0 && latest.planId) {
         targets = ["@plan:" + latest.planId];
       }
-      if (targets.length === 0) targets = ["all"];
+      // An inherited address must never turn a reply into a broadcast.
+      if (!mail.external) targets = targets.filter(t => !["all", "*", "@all"].includes(t.trim()));
 
       state.replyDrafts[threadId] = {
         body: "",
@@ -2443,7 +2448,7 @@
       '<div class="reply-meta-row">' +
       '<button type="button" class="reply-to-summary" data-toggle-reply-to>' +
       "<strong>To:</strong>&nbsp;<span>" +
-      escapeHtml(draft.toText || "all") +
+      escapeHtml(draft.toText || "请选择收件人") +
       "</span></button>" +
       '<button type="button" class="reply-toggle-pill' +
       (draft.expectsReply ? " active" : "") +
@@ -2665,6 +2670,21 @@
   // --------------------------------------------------------------------------
   // Bottom Sheets: Compose, New Plan, Post Plan Update
   // --------------------------------------------------------------------------
+  function teamRecipient(value) {
+    const address = value.trim();
+    return address === "@all" ? "all@all" : address;
+  }
+
+  function updateTeamRecipient(s) {
+    const to = teamRecipient(s.to);
+    const label = mail.target(to);
+    document.getElementById("teamRecipient").textContent = "收件地址 · " + (label || "请选择");
+    document.getElementById("broadcastHint").hidden = label === to || !s.box.peers.includes(to);
+    for (const chip of document.querySelectorAll("[data-toggle-compose-to]")) {
+      chip.classList.toggle("active", chip.dataset.toggleComposeTo === to);
+    }
+  }
+
   function openComposeSheet(prefill) {
     if (mail.id === "all") return showToast("请先选择邮箱");
     if(mail.external && mail.box.readonly)return showToast("本机无匹配的签名密钥");
@@ -2672,8 +2692,9 @@
     state.activeSheet = {
       type: "compose",
       box: mail.external ? mail.box : null,
-      to: opts.to || "",
-      cc: opts.cc || "",
+      // Do not silently reinterpret shorthand in a restored draft or a prefilled contact.
+      to: parseCsvList(opts.to).includes("@all") ? "" : opts.to || "",
+      cc: parseCsvList(opts.cc).includes("@all") ? "" : opts.cc || "",
       msgType: opts.msgType || "note",
       priority: opts.priority || "normal",
       planId: opts.planId || "",
@@ -2753,7 +2774,7 @@
         "</div>" +
         '<div class="sheet-body">' +
         '<div class="field-group">' +
-        (s.box?.team?'<span class="field-label">收件地址 · '+escapeHtml(s.to?mail.target(s.to):"请选择")+'</span>':
+        (s.box?.team?'<span class="field-label" id="teamRecipient" aria-live="polite"></span>':
           '<span class="field-label">Quick Recipients</span>') +
         '<div class="pill-grid">' +
         recipientChips
@@ -2774,7 +2795,9 @@
         '<label class="field-label" for="cmpTo">To</label>' +
         '<input id="cmpTo" type="text" class="text-input" data-sheet-field="to" value="' +
         escapeHtml(s.to) +
-        '" placeholder="agy, cc, @plan:id" autocomplete="off" autocapitalize="none">' +
+        '" placeholder="' + (s.box?.team ? "完整地址或 @all" : "agy, cc, @plan:id, @all") +
+        '" autocomplete="off" autocapitalize="none" spellcheck="false">' +
+        (s.box?.team ? '<small class="mb-scope-note" id="broadcastHint" hidden>广播不会自动唤醒 Agent。要求回复时，收件人可在待处理列表中直接回复原发件人。</small>' : "") +
         "</div>" +
         '<div class="field-group">' +
         '<label class="field-label" for="cmpCc">Cc (optional)</label>' +
@@ -2863,6 +2886,7 @@
         (s.submitting ? "Sending…" : s.box ? "以 "+escapeHtml(s.box.me)+" 发送到 "+escapeHtml(mail.name(s.box.store_id))+" · 全仓可见" : ICONS.send + " Send Message") +
         "</button>" +
         "</div>";
+      if (s.box?.team) updateTeamRecipient(s);
       return;
     }
 
@@ -3278,7 +3302,11 @@
     const body = String(draft.body || "").trim();
     if (!body) return;
 
-    const toList = uniqueList(parseCsvList(draft.toText));
+    const toList = parseCsvList(draft.toText);
+    if (toList.includes("@all")) {
+      showToast("回复不能使用 @all，请指定收件人", "error");
+      return;
+    }
     if (toList.length === 0) {
       showToast("Please specify at least one recipient", "error");
       return;
@@ -3307,7 +3335,7 @@
         return;
       }
       const res = await bridge.call("sendMessage", {
-        to: toList,
+        to: uniqueList(toList),
         cc: [],
         subject: subject,
         body: body,
@@ -3341,8 +3369,8 @@
   async function submitComposeSheet() {
     const s = state.activeSheet;
     if (!s || s.type !== "compose" || s.submitting) return;
-    const toList = uniqueList(parseCsvList(s.to));
-    const ccList = uniqueList(parseCsvList(s.cc));
+    const toList = s.box ? parseCsvList(s.to) : internalRecipients(s.to);
+    const ccList = s.box ? [] : internalRecipients(s.cc);
     const subject = String(s.subject || "").trim();
     const body = String(s.body || "").trim();
 
@@ -3360,7 +3388,8 @@
 
     try {
       if (s.box) {
-        await mail.send(s.box,s.to,subject,body,s.msgType,s.expectsReply,null);
+        const to = s.box.team ? teamRecipient(s.to) : s.to;
+        await mail.send(s.box,to,subject,body,s.msgType,s.expectsReply,null);
         s.submitting=false;
         s.body=s.subject="";
         closeSheet();
@@ -4238,7 +4267,7 @@
         );
         draft.toText = target.value;
         const summary = document.querySelector(".reply-to-summary span");
-        if (summary) summary.textContent = draft.toText || "all";
+        if (summary) summary.textContent = draft.toText || "请选择收件人";
         return;
       }
 
@@ -4254,6 +4283,7 @@
       const sheetField = target.getAttribute("data-sheet-field");
       if (sheetField && state.activeSheet) {
         state.activeSheet[sheetField] = target.value;
+        if (sheetField === "to" && state.activeSheet.box?.team) updateTeamRecipient(state.activeSheet);
         if (state.activeSheet.type === "newPlan" && sheetField === "title") {
           const idInput = document.getElementById("npId");
           if (idInput && !state.activeSheet.planId) {

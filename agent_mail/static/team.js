@@ -10,7 +10,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   const isOwner = () => ctx && ctx.me === ctx.owner && ctx.me.startsWith("human@");
   const canEdit = () => isOwner() && !ctx.observe;
   const statusLabels = { online: "在线", offline: "离线", unknown: "状态未知" };
-  const broadcastLabels = { "all@all": "全仓广播", "human@all": "所有人", "agents@all": "所有 Agent" };
+  const broadcastLabels = { "all@all": "全仓广播（人和 Agent）", "human@all": "仅人类用户", "agents@all": "仅 Agent" };
 
   function element(tag, cls, text) {
     const el = document.createElement(tag);
@@ -77,7 +77,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       const group = box.groups?.find(g => groupName(g.name) === target);
       const scope = group ? target + " · " + group.members.length + " 个地址" : addressLabel(target);
       note.classList.toggle("team-wide", bulk);
-      note.textContent = [box.repository, scope, "全仓可见"].filter(Boolean).join(" · ");
+      note.textContent = [box.repository, scope, "全仓可见", bulk && "不唤醒 Agent，回复仅发给发件人"].filter(Boolean).join(" · ");
       $("btn-compose-submit").textContent = bulk ? "群发到 " + target : "发送到 " + box.name;
     };
     const options = value => {
@@ -416,5 +416,5 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     } catch (_) { /* Keep the original text when a card is unavailable. */ }
     return "";
   }
-  return { refresh, renderTargets, canReply, directorySummary, mount: () => open("mount"), busy: () => pending };
+  return { refresh, renderTargets, groupTarget, canReply, directorySummary, mount: () => open("mount"), busy: () => pending };
 }

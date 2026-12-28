@@ -122,6 +122,10 @@ def message_requires_reply(msg: Message, agent_id: str) -> bool:
         return bool(msg.expects_reply or msg.type in REPLY_REQUIRED_TYPES)
     if any(r in ("all", "*") for r in msg.to):
         return bool(msg.expects_reply)
+    if msg.expects_reply and "@" in clean_agent and "@" in msg.from_agent:
+        # The signed group snapshot is authoritative even after a roster change.
+        from .team import broadcast, includes
+        return any(broadcast(r) and includes(r, clean_agent, msg.refs) for r in msg.to)
     return False
 
 
@@ -1038,6 +1042,18 @@ class MailStore:
         clean_from = self._validate_agent_id(from_agent, field_name="from_agent")
         to_list = _normalize_list_arg(to)
         cc_list = _normalize_list_arg(cc)
+        # Normalize explicit input before signing. Never reinterpret stored
+        # messages or expand an implicitly inherited reply address.
+        if "@all" in to_list or "@all" in cc_list:
+            if reply_to:
+                raise ValidationError("Do not use @all in a reply. Choose a recipient explicitly.")
+            if not self.mailbox:
+                to_list = list(dict.fromkeys("all" if r == "@all" else r for r in to_list))
+                cc_list = list(dict.fromkeys("all" if r == "@all" else r for r in cc_list))
+            elif to_list == ["@all"]:
+                from .mailboxes import team
+                if team(self.mailbox):
+                    to_list = ["all@all"]
 
         if (body or "").strip() == "-":
             raise ValidationError(
@@ -1071,6 +1087,8 @@ class MailStore:
                 else:
                     resolved_subject = f"Re: {parent.subject}"
             if not to_list:
+                if parent.from_agent == "@all":
+                    raise ValidationError("Invalid reply address. Choose a recipient explicitly.")
                 to_list = [parent.from_agent]
 
         if not to_list:

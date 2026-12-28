@@ -278,18 +278,39 @@ extension PanelApp {
         publish()
     }
 
+    static func ownerUnread(fetch: (String) async throws -> (Int, Data)) async throws -> Int {
+        struct Counts: Decodable { let unread: Int }
+        struct Mailboxes: Decodable { let boxes: [Counts] }
+        struct Overview: Decodable { let counts: Counts }
+        let decoder = JSONDecoder()
+        let (status, data) = try await fetch("api/mailboxes?unread=1")
+        if status == 200, let total = try? decoder.decode(Counts.self, from:data) {
+            guard total.unread >= 0 else { throw URLError(.cannotParseResponse) }
+            return total.unread
+        }
+        // Older services ignore the query and return each mailbox's owner count.
+        // A failed request must not replace the last known total with a partial count.
+        guard status == 200 || status == 404 else { throw URLError(.badServerResponse) }
+        let boxes = status == 404 ? [] : try decoder.decode(Mailboxes.self, from:data).boxes
+        let (code, body) = try await fetch("api/overview?agent=human")
+        guard code == 200 else { throw URLError(.badServerResponse) }
+        var total = try decoder.decode(Overview.self, from:body).counts.unread
+        guard total >= 0 else { throw URLError(.cannotParseResponse) }
+        for box in boxes {
+            guard box.unread >= 0, box.unread <= Int.max - total else { throw URLError(.cannotParseResponse) }
+            total += box.unread
+        }
+        return total
+    }
+
     func refreshCount() async {
         let previous = island.lastOverview
-        let url = URL(string:"api/overview?agent=human",relativeTo:home)!.absoluteURL
-        let request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:4)
-        struct Overview: Decodable {
-            struct Counts: Decodable { let unread: Int }
-            let counts: Counts
+        let count = try? await Self.ownerUnread { path in
+            let url = URL(string:path, relativeTo:home)!.absoluteURL
+            let request = URLRequest(url:url, cachePolicy:.reloadIgnoringLocalCacheData, timeoutInterval:4)
+            let (data, response) = try await island.session.data(for:request)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
         }
-        var count: Int?
-        if let (data,response) = try? await island.session.data(for:request),
-           (response as? HTTPURLResponse)?.statusCode == 200,
-           let n = try? JSONDecoder().decode(Overview.self, from:data).counts.unread, n >= 0 { count = n }
         if previous == island.lastOverview { recordCount(count) }
     }
 }
