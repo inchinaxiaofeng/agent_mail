@@ -40,6 +40,8 @@ jobs:
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne "github-hosted") { throw "Disposable profile required" }
           if (Test-Path "$HOME/.config/agent-mail/mailboxes.json") { throw "Profile already in use" }
+          python -m pip uninstall --yes agent-mail
+          if ($LASTEXITCODE -ne 0) { throw "Could not clear the test installation" }
           try {
             & .\install.cmd
             if ($LASTEXITCODE -ne 0) { throw "Installer failed" }

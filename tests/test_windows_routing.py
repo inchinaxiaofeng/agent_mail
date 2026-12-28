@@ -85,7 +85,7 @@ class InboxRouting(unittest.TestCase):
             self.assertEqual(Path.home(), self.bob)
             yield
 
-    def mount_pair(self):
+    def mount_pair(self, replies_only=False):
         remote = self.root / "repo.git"
         subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
         original = Exchange.__init__
@@ -99,14 +99,20 @@ class InboxRouting(unittest.TestCase):
                   patch.object(team_client, "github_user", return_value="alice")):
             p.start()
             self.addCleanup(p.stop)
-        result = team_client.mount("work", "org/mail", 1, "alice", create=True,
-                                   agents=[{"name": "codex"}], local=["codex"])
+        result = team_client.mount("work", "org/mail", 1, "alice", create=True)
+        self.assertFalse(mb.get("work")["local_agents"])
+        self.command("team", "register", "work", "codex", "--adapter", "codex-desktop")
+        self.assertEqual(mb.get("work")["local_agents"], [ME])
         with self.peer():
             team_client.mount("work", "org/mail", 1, "bob", result["store_id"])
         team_client.refresh("work")
         self.register("router")
         with patch.dict(os.environ, CODEX_THREAD_ID=self.worker):
-            self.register("worker")
+            if replies_only:
+                self.command("session", "register", "--desktop", "--as", "codex",
+                             "--workspace", str(self.workspace), "--replies-only")
+            else:
+                self.register("worker")
         self.command("team", "desktop", "work", "--as", ME)
 
     def test_signed_inbox_routes_only_needed_turns(self):

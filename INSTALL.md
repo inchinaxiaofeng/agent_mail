@@ -49,17 +49,31 @@ python -m agent_mail team service install
 
 收信自动开启。**由使用者指定一次要唤醒的会话。** 安装器不会猜测会话，不会开启自动答复。已配置的其他接收器继续按原有授权工作。只读观察设备只拉取邮件。
 
-在一个负责分拣的 **Codex 桌面会话中**，让 Codex 在该项目的根目录执行下面两行。把 `demo` 换成本机邮箱别名，`alice` 换成自己的 GitHub 用户名。可先用 `python -m agent_mail session list --desktop --as codex` 核对。已有总台可复用，跳过第一行。
+**先启用自己的收件地址。** 首次接入默认只有个人身份。用自己的主账号打开「通讯录 → 注册 Agent」，名称填 `codex`，适配器填 `codex-desktop`，勾选「启用此 Agent」并保存。名片会同步给团队。已有名片但本机没启用时，在这台收信设备编辑原名片并保存。一个地址只在一台设备处理。已启用的用户跳过这步。
+
+也可以用下面的命令首次注册。把 `demo` 换成本机邮箱别名，`alice` 换成自己的 GitHub 用户名。
+
+```sh
+python -m agent_mail team register demo codex --adapter codex-desktop
+```
+
+**登记总台。** 在负责分拣的 Codex 桌面会话中，让 Codex 在该会话的工作目录执行下面两行。已有总台可跳过第一行。请使用安装 Agent Mail 时的 Python 环境。
 
 ```sh
 python -m agent_mail session register --desktop --as codex --role router
 python -m agent_mail team desktop demo --as codex@alice
 ```
 
-再让**实际发问的项目会话**在自己的工作目录中运行一次下面这行，然后从该会话通过 `amail --mailbox demo send` 向一个地址发问。只收答案的会话不会接手新任务。要接收总台分派的项目会话，可将 `--replies-only` 换成 `--repo 项目名`。
+**登记提问会话。** 让实际发问的项目会话在自己的工作目录中运行一次下面这行。已登记的项目会话跳过这步。只收答案的会话不会接手新任务。要接收总台分派的项目会话，可将 `--replies-only` 换成 `--repo 项目名`。
 
 ```sh
 python -m agent_mail session register --desktop --as codex --replies-only
+```
+
+**验证一次。** 下面的命令会实际发信。确认收件人愿意配合后，把 `human@bob` 换成对方的完整地址，在刚才的项目会话里发送。单人提问要标为 `question` 或注明需要回复，普通通知不会建立提问关联。
+
+```sh
+python -X utf8 -m agent_mail --mailbox demo send --from codex@alice --to human@bob --type question --expects-reply --subject "收信测试" --body "请沿原信回复蓝桔27" --confirm
 ```
 
 - 对方沿原信回复时，有效答案只提醒原项目会话一次。未分配的新问题交给总台。总台按本机 ROUTER_INFO.md 处理。普通通知、广播和纯回执不打扰会话。

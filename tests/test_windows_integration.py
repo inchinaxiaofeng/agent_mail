@@ -107,7 +107,7 @@ class ManagedDelivery(unittest.TestCase):
         mail.hub, mail.worker = self.seed("router"), self.seed("worker")
         self.assertNotEqual(mail.hub, mail.worker)
         os.environ["CODEX_THREAD_ID"] = mail.hub
-        mail.mount_pair()
+        mail.mount_pair(replies_only=True)
         with patch.dict(os.environ, CODEX_THREAD_ID=mail.worker):
             sent = mail.command("--mailbox", "work", "send", "--from", routing.ME,
                                 "--to", routing.PEER, "--subject", "核查", "--type", "question",

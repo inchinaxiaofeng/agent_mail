@@ -85,6 +85,28 @@ class BackgroundSync(unittest.TestCase):
             route.assert_not_called()
             room.assert_not_called()
 
+    def test_pausing_while_fetching_prevents_queued_wake(self):
+        box = dict(alias="work", repository="org/repo", enabled=True, me="human@alice",
+                   autosync=True, store_id="A" * 26, observe=False)
+        done = False
+        def wait(*args, **kwargs):
+            nonlocal done
+            done = True
+
+        def fetching(alias):
+            box["autosync"] = False
+            return {"received": 1}
+
+        with patch.object(client.mb, "entries", side_effect=lambda: {"work": box.copy()}), \
+                patch.object(client.mb, "open_box"), patch.object(client, "_delay", return_value=0), \
+                patch.object(client.Exchange, "retry_at", return_value=0), \
+                patch.object(client, "_refresh_remote", side_effect=fetching) as remote, \
+                patch.object(client, "_route_verified") as route, patch("builtins.print"), \
+                patch.object(client, "_wait_live", wait):
+            client.run(auto=True, stopping=lambda: done)
+            remote.assert_called_once_with("work")
+            route.assert_not_called()
+
     def test_status_separates_binding_from_sync(self):
         box = dict(alias="team", store_id="B"*26, enabled=True, autosync=True,
                    codex_router={"identity": "codex@alice", "router": "private"})

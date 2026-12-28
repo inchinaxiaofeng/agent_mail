@@ -428,9 +428,16 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
     backoff = _SyncBackoff()
     local_backoff = _SyncBackoff()
 
+    def scheduled(box):
+        # A queued fetch or delivery may outlive the original selection.
+        return (box.get("autosync") and mb.team(box)
+                and not (stopping and stopping()))
+
     def route(alias):
         try:
             box = mb.get(alias)
+            if box.get("observe") or not scheduled(box):
+                return None
             result = dict(mailbox=alias, local_only=True, **_route_verified(box, mb.open_box(box)))
             local_backoff.recovered(alias)
             if alias in live and result["route_states"].get("replied"):
@@ -444,6 +451,8 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
         box = None
         try:
             box = mb.get(alias)
+            if not scheduled(box):
+                return None
             retry = Exchange(box, mb.open_box(box)).retry_at()
             now = time.time()
             if retry > now:
@@ -534,6 +543,7 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                     results.append(route(alias))
                 else:
                     routing[alias] = workers.submit(route, alias)
+            results = [r for r in results if r is not None]
             if live:
                 results = [r for r in results if r.get("error") or r.get("room_error") or r.get("received") or r.get("published")
                            or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
