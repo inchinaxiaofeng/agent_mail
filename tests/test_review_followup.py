@@ -37,7 +37,7 @@ class Follow(unittest.TestCase):
         data = self.live.web(action="review-preview", **fields(i))
         q = data["owners"][0]
         return dict(dict(fields(i), action="review-follow", mode="track", criteria="需要正确答案",
-                         cold=True, confirm=True, anchor=q["anchor"], grant=q["grant"],
+                         confirm=True, anchor=q["anchor"], grant=q["grant"],
                          session=q["session"]), **kwargs)
 
     def step(self):
@@ -58,7 +58,7 @@ class Follow(unittest.TestCase):
         self.live.ask("OK", kind="status", expects=False, parent=self.q)
         self.live.ask(self.evidence, kind="status", expects=False)
         self.assertEqual(self.step()["phase"], "watch")
-        self.assertEqual(len(self.turns), 1)
+        self.assertFalse(self.turns)
         bad = self.live.ask("waiting / router，已回信", kind="status", expects=False, parent=self.q)
         self.assertEqual(self.step()["evidence"], [bad])
         self.assertEqual(self.step()["phase"], "watch")
@@ -68,7 +68,7 @@ class Follow(unittest.TestCase):
         self.assertEqual(self.step()["phase"], "done")
         self.assertEqual(self.entry()[0]["state"], "followed")
         self.assertEqual(self.step()["phase"], "done")
-        self.assertEqual(len(self.turns), 3)
+        self.assertEqual(len(self.turns), 2)
 
     def finish(self, **kwargs):
         self.live.web(**self.order(**kwargs))
@@ -109,7 +109,7 @@ class Follow(unittest.TestCase):
         self.assertIn(done, w.lists(self.store)[1])
         self.assertIn(self.mid, w.resolved_ids(self.store, ME, [self.entry()[1]]))
         self.assertEqual(self.live.web(action="review-preview", **fields(done))["follow"], preview["follow"])
-        self.assertEqual(len(self.turns), 2)
+        self.assertEqual(len(self.turns), 1)
 
     def test_rework_uses_same_evidence_not_the_send_grant(self):
         row = self.finish(mode="send", subject="首次问题", body="本人仅批准一次")
@@ -144,7 +144,7 @@ class Follow(unittest.TestCase):
         owner = self.fake
         self.live.web(**reply(self.entry()[0]))
         with patch.object(td, "_codex_turn") as router:
-            self.plan = '{"projects":[1,2],"reason":"both"}'
+            self.plan = '{"tasks":[{"project":1,"session":"new"},{"project":2,"session":"new"}],"reason":"both"}'
             self.prompts = []
             router.side_effect = lambda *a, **kw: Route.dispatch(self, *a, **kw)
             from agent_mail import review_projects as projects
@@ -172,7 +172,7 @@ class Follow(unittest.TestCase):
             latest = wait(self.store)
         self.assertTrue(latest["has_result"])
         self.assertEqual(latest["state"], "assigned")
-        self.assertEqual(owner.call_count, 2)
+        self.assertEqual(owner.call_count, 1)
         self.assertEqual(len(self.prompts), 6)
         self.assertIn("补查回归条件", self.prompts[-1])
         self.assertEqual(latest["reply"], first["reply"])
@@ -183,7 +183,7 @@ class Follow(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.live.web(action="review-confirm", decision="open", note="请再核实", rework=True, **fields(row))
         self.assertTrue(self.entry()[0]["has_result"])
-        self.assertEqual(len(self.turns), 2)
+        self.assertEqual(len(self.turns), 1)
 
     def test_approved_new_question_once(self):
         data = self.order(mode="send",subject="唯一测试标题",body="只发这一封")
@@ -198,6 +198,8 @@ class Follow(unittest.TestCase):
 
     def test_busy_and_cancel(self):
         self.live.web(**self.order())
+        self.live.ask(self.evidence, kind="status", expects=False, parent=self.q)
+        self.assertEqual(self.step()["phase"], "take")
         with patch.object(td, "_codex_turn", return_value="waiting"):
             self.assertEqual(self.step()["phase"], "take")
         self.assertEqual(len(list(f._due({}))),0)
@@ -206,7 +208,7 @@ class Follow(unittest.TestCase):
         self.assertFalse(self.turns)
 
     def test_receipt_loss(self):
-        self.live.web(**self.order())
+        self.live.web(**self.order(mode="send", subject="新问题", body="仅一次"))
         def timeout(sid, root, prompt, reserve, *, receipt):
             reserve()
             raise TimeoutError
@@ -229,15 +231,15 @@ class Follow(unittest.TestCase):
         self.step()
         self.assertFalse(self.turns)
 
-    def test_negative_cold_evidence_even_if_model_says_pass(self):
-        from types import SimpleNamespace
-        for text in ["总台空闲，没自动唤醒，未手动同步，无重复",
-                     "原总台空闲，自动唤醒，未手动同步，无重复提醒，但重复投递两次",
-                     "空闲但未自动唤醒，未手动，无重复", "非空闲，自动出现，未手动，无重复",
-                     "空闲，自动唤醒失败，未手动，无重复", "空闲，自动唤醒，手动同步，有重复"]:
-            result = json.dumps({"pass":True,"quotes":[text],"summary":"已验证"})
-            task = dict(evidence=["a"],plan={"cold":True})
-            self.assertFalse(f._verdict(result, task, [SimpleNamespace(id="a",body=text)])[0])
+    def test_legacy_condition_preserved_without_keyword_matching(self):
+        self.live.web(**self.order(cold=True))
+        self.assertIn(f.COLD, self.entry()[3][-1]["task"]["plan"]["criteria"])
+        self.evidence = "Idle desktop woke automatically once without manual action or duplicates."
+        self.live.ask(self.evidence, kind="status", expects=False, parent=self.q)
+        self.assertEqual(self.step()["phase"], "take")
+        self.assertEqual(self.step()["phase"], "done")
+        self.assertEqual(len(self.turns), 1)
+        self.assertIn(f.COLD, self.turns[0])
 
     def test_lost_outbox_receipt_recover_only_same_question(self):
         self.live.web(**self.order(mode="send",subject="掉线测试",body="一次"))
@@ -254,7 +256,5 @@ class Follow(unittest.TestCase):
         path = self.entry()[2]
         self.assertEqual([p for _,p in f._due({})],[path])
         f.advance(self.store,path)
-        self.assertEqual([p for _,p in f._due({})],[path])
-        f.advance(self.store,path)
         self.assertFalse(list(f._due({})))
-        self.assertEqual(len(self.turns),1)
+        self.assertFalse(self.turns)

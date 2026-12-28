@@ -350,6 +350,7 @@ async function exercise(browser, float) {
   await $("#review-route").click();
   assert.equal(await $("#review-input").getAttribute("maxlength"), "2000");
   assert.equal(await $("#review-route-hint").getAttribute("title"), router.session);
+  assert.match(await $("#review-route-hint").innerText(), /直接答复.*复用/);
   assert.match(await $("#review-route-limits").innerText(), /默认只读.*不会自动回信/);
   await $("#review-input").fill("   \n ");
   assert(await $("#review-submit").isDisabled());
@@ -425,6 +426,15 @@ async function exercise(browser, float) {
     await worker.click();
     await $("#review-thread:enabled").waitFor();
   };
+  const previous = {...feedback};
+  Object.assign(feedback, {projects:[], summary:"**直接回答**\n<img> 仅供本机查看"});
+  await again("assigned");
+  assert.match(await $("#review-feedback").innerText(), /Router 答复/);
+  assert.equal(await $("#review-feedback img").count(), 0);
+  assert.equal(await $("#review-feedback .review-summary strong").innerText(), "直接回答");
+  assert.equal(await $(".review-project-link").count(), 0);
+  await $("#review-route").filter({hasText:"打回 Router 继续处理"}).waitFor();
+  Object.assign(feedback, previous);
   transfer.replyIssue = true;
   await again("failed");
   assert.match(await $("#review-feedback").innerText(), /Router 汇总/);
@@ -503,6 +513,7 @@ async function checkFollowup({page, $, surface, badge, snap, worker, changes, tr
   assert(await $("#review-confirm:first-child + #review-route").isVisible());
   await dismiss();
   await $("#review-follow").click();
+  assert.equal(await $("#review-cold").count(), 0);
   assert.equal(await $("#review-owner").inputValue(), "");
   assert(await $("#review-submit").isDisabled());
   await $("#review-owner").selectOption(question.anchor);

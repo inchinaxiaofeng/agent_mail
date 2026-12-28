@@ -695,6 +695,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include stale/expired sessions",
     )
 
+    project_sessions = session_sub.add_parser(
+        "project", parents=[common], help="List local Desktop conversations in one Codex project"
+    )
+    project_sessions.add_argument("name", help="Exact project name or ID")
+
     p_sess_hb = session_sub.add_parser(
         "heartbeat", parents=[common], help="Refresh a session heartbeat"
     )
@@ -1647,6 +1652,14 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "session":
         router = MailRouter(store)
         subcmd = args.session_command
+        if subcmd == "project":
+            from . import review_projects
+            matches = [p for p in review_projects.projects() if args.name in (p["id"], p["label"])]
+            if len(matches) != 1:
+                raise ValidationError("Please specify a unique Codex project")
+            _emit_json([dict(session=t["sid"], title=t["title"], busy=not t["last"])
+                        for t in review_projects.sessions(matches[0]) if t["title"]])
+            return 0
         if subcmd == "register" and args.replies_only and not args.desktop:
             raise ValidationError("--replies-only requires --desktop")
         if subcmd == "list" and args.message and not args.desktop:
