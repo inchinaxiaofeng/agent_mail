@@ -21,10 +21,20 @@ amail hub ALIAS discussions 7 --action comment --body-file -
 amail hub ALIAS issues 42
 ```
 
-- `access` 核对 GitHub 登录名、仓库名和数字 ID、私有状态和默认分支。它分别试读一条 Issue 列表记录和一条 Discussion 的编号及标题，返回 `readable`、`disabled` 或 `forbidden`。不输出帖子，不发测试评论，不推断写权限。限流和网络故障单独报错。
+- `access` 核对 GitHub 登录名、仓库名和数字 ID、私有状态和默认分支。它分别试读一条 Issue 列表记录和一条 Discussion 的编号及标题，返回 `readable`、`disabled` 或 `forbidden`。本机关闭的功能直接返回 `off`。不输出帖子，不发测试评论，不推断写权限。限流和网络故障单独报错。
 - 别名仅在本次 CLI 请求中选用该邮箱的 [GitHub API 凭据](MULTI_MAILBOX.md)。若 `AMAIL_HUB_REPO` 已指定同一仓库，优先且只用专用 Hub 凭据。缺失或拒绝时即停止。不会试用其他账号、打开浏览器或轮询。
 - 邮件 Git 同步和仓库元数据检查可以正常工作，同时 GitHub 仍会拒绝讨论访问。需要看帖时，检查该仓库的 Discussions 读取权限和组织审批。要发帖才需要相应写权限。Issues 权限单独检查。只用邮件的成员无需改动。
 - 评论命令默认只在本机预览。获准发布后才加 `--publish-as LOGIN`。登录名必须与绑定身份、实际 GitHub 账号一致，旁观邮箱不能写。后台发现与命令行 `board` 仍使用原有授权。
+
+## 设置本机协作权限
+
+首次接入团队邮箱可勾选「接入后配置 GitHub 讨论和议题权限」。已有邮箱切到本人的 human 身份，打开「通讯录 → GitHub 协作权限」。只收发邮件可以跳过。设置前沿用已有授权，打开面板不会请求 GitHub。
+
+分别为 Discussions 和 Issues 选择关闭、只读或读取和发布。旁观设备只提供关闭和只读。点击「检查并保存」时只试读所选列表。全部可读才替换本机选择，失败时保留原设置。关闭两项不会读取钥匙串或请求 GitHub。保存范围包括本机邮箱别名、网页与浮窗匹配此仓的浏览和结论视图。直接指定仓库名的独立 CLI 授权、后台订阅和 Git 收发沿用原规则。撤销令牌或仓库访问权需要在 GitHub 操作。
+
+- 已有令牌缺少权限时，可自行调整该令牌的仓库授权，完成组织审批后再检查。页面的[新令牌链接](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)只预填所属组织或账号、名称和所选权限。请在 GitHub 选中目标仓库。
+- 替换令牌时，使用面板按选择生成的本机命令。例如只读讨论，在 macOS 运行 `env -u GITHUB_TOKEN amail mailbox auth ALIAS --keychain --discussions read` 并在终端隐藏输入。其他系统在安全环境提供 `GITHUB_TOKEN` 后运行 `amail mailbox auth ALIAS --discussions read`，使用邮箱的进程也需提供该变量。
+- 指定任一功能后，省略的功能会在本机关闭。命令核对绑定账号、仓库和所选列表读取权限，再保存凭据来源与选择。选择 `write` 只允许本机发起显式授权的发布，不会试发或授予 GitHub 权限。写权限仍待实际发布时核验。
 
 ## 在本机网页和浮窗里复用
 

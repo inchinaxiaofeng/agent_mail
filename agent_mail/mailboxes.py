@@ -190,10 +190,11 @@ def save(boxes):
     os.replace(tmp, p)
 
 
-def update(alias, **fields):
+def update(alias, *, expected=None, **fields):
     with _sync_lock(config().parent):
         boxes = entries()
         require(alias in boxes, "Unknown mailbox")
+        require(expected is None or boxes[alias] == expected, "邮箱设置已变更，请重新核对")
         boxes[alias].update(fields)
         save(boxes)
         return boxes[alias]

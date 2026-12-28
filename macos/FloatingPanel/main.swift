@@ -270,7 +270,19 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        // Keep the inbox loaded. Open only an explicit thread link in Codex.
+        // Keep the inbox loaded. Only a user click in the local settings UI may
+        // open the GitHub token page. Restrict prefilled grants to these two features.
+        if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+           action.sourceFrame.request.url == home, let url = action.request.url,
+           url.host == "github.com", url.absoluteString.count <= 320,
+           url.absoluteString.range(of: #"^https://github\.com/settings/personal-access-tokens(/new\?target_name=[A-Za-z0-9-]{1,39}&name=AgentMail-[a-z][a-z0-9_-]{0,39}(&(discussions|issues)=(read|write)){1,2})?$"#,
+                                    options: .regularExpression) != nil {
+            decisionHandler(.cancel)
+            #if !TEST
+            NSWorkspace.shared.open(url)
+            #endif
+            return
+        }
         if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
            action.sourceFrame.request.url == home, let url = action.request.url,
            let id = UUID(uuidString: url.lastPathComponent),
