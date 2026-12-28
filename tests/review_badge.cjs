@@ -22,7 +22,14 @@ async function exercise(browser, float) {
   const transfer = { ...row, id:"worker", state:"assigning", target, created_at:"2021-01-01T00:00:00Z",
     subject:"收件与提交状态", turn_id:feedback.turn_id };
   const changes = [];
-  let handed = false;
+  let handed = false, router = null, dispatch = null;
+  const longRequest = [
+    "请检查这两个项目的 Windows 兼容性改动，汇总测试结果和合并建议。",
+    "1. GlassIsland\n重点核对团队收件范围、验签与已有接收器的协作。",
+    "2. Agent Mail\n重点核对文件锁、签名与合批发送前的复核。",
+    "附录 · 需验证的场景",
+    ...Array.from({length:30}, (_,i) => "用例 " + (i+1) + "  ·  同一目录并发打开多个邮箱"),
+  ].join("\n\n");
   let count = 6, deadline = 0, holdRefresh;
   if (float) {
     await page.addInitScript(css => {
@@ -60,11 +67,25 @@ async function exercise(browser, float) {
         assert.equal(post.identity, owner);
         assert.equal(post.receiver, agent);
         if (post.action === "review-preview") {
-          const result = transfer.has_result || ["handled","covered"].includes(transfer.state);
-          return route.fulfill({json:{state: transfer.state, body:"桌面收件提醒正常吗？",
-            feedback:result ? feedback : null, events:[{state:transfer.state, at:Date.now()/1000, target}]}});
+          if (!float && transfer.version === "routing" && changes.length === 3) {
+            transfer.version = "routing-advanced";
+            return route.fulfill({status:409, json:{error:"项目已启动，进度已更新"}});
+          }
+          const result = transfer.has_result || transfer.replyIssue || ["handled","covered"].includes(transfer.state);
+          const events = dispatch ? [dispatch] : [];
+          if (!dispatch || transfer.state !== "assigning") events.push({state:transfer.state, at:Date.now()/1000, target});
+          if (transfer.replyIssue) Object.assign(events.at(-1), {during_route:true, note:"回复未确认"});
+          return route.fulfill({json:{state: transfer.state, router,
+            targets:[{label:"既有会话", token:"manual", session:target}],
+            body:router ? longRequest : "桌面收件提醒正常吗？", feedback:result ? feedback : null, events}});
         }
         changes.push(post);
+        if (post.action === "review-route") {
+          dispatch = {state:"assigning", at:Date.now()/1000, target:post.session,
+            instruction:post.instruction, work:post.work, progress:"Router 正在选择项目"};
+          Object.assign(transfer, {state:"assigning", turn_id:null, routed:true, has_result:false, version:"routing", target:post.session});
+          return route.fulfill({json:{state:transfer.state}});
+        }
         assert.equal(post.action, "review-confirm");
         transfer.state = post.decision;
         transfer.has_result = false;
@@ -80,6 +101,7 @@ async function exercise(browser, float) {
   const size = async (width, height = 680) => {
     await page.setViewportSize({ width, height });
     if (float) await page.evaluate(w => window.amSetEnlarged(w > 390), width);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
     assert(await badge.isVisible());
     assert(await badge.evaluate(b => {
       const r = b.getBoundingClientRect();
@@ -282,6 +304,7 @@ async function exercise(browser, float) {
   await $('.review-item[data-id="worker"] .review-open').click();
   await $("#review-reply").click();
   assert(await $("#review-feedback").isHidden());
+  assert.equal(await $("#review-route").count(), 0);
   assert.equal(await $("#review-input").inputValue(), "");
   await $("#review-input").fill("新回复");
   holdRefresh = null;
@@ -291,15 +314,155 @@ async function exercise(browser, float) {
   assert.deepEqual(changes.map(x=>x.decision), ["handled","open"]);
   await page.keyboard.press("Escape");
   assert.equal(await $("#review-feedback").textContent(), "");
+
+  // Human instructions must stay internal. Use each surface to exercise one permission level.
+  const surface = float ? "float" : "web", work = float;
+  await page.evaluate(theme => document.documentElement.dataset.theme = theme, float ? "light" : "dark");
+  router = {session:"invalid", label:"本机 Codex Router"};
+  Object.assign(transfer, {subject:"请审核两个项目的 Windows 兼容性改动", version:"ready", turn_id:null, target:null});
+  await $(".toast-close").evaluateAll(buttons => buttons.forEach(b => b.click()));
+  const worker = $('.review-item[data-id="worker"] .review-open');
+  await badge.click();
+  await $("#review-refresh").click();
+  await worker.click();
+  await $("#review-assign").waitFor();
+  assert.equal(await $("#review-route").count(), 0);
+  await $("#review-back").click();
+  router.session = "00000000-0000-0000-0000-000000000002";
+  await worker.click();
+  await $("#review-route.btn-primary:first-child").waitFor();
+  assert.equal(await $("#review-reply.btn-primary").count(), 0);
+  assert((await $("#review-reply").innerText()).includes(transfer.from));
+  await snap(surface+"-route-actions");
+  await $("#review-assign").click();
+  await $("#review-input").selectOption("manual");
+  assert(await $("#review-submit").isEnabled());
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-route").click();
+  assert.equal(await $("#review-input").getAttribute("maxlength"), "2000");
+  assert.equal(await $("#review-route-hint").getAttribute("title"), router.session);
+  assert.match(await $("#review-route-limits").innerText(), /默认只读.*不会自动回信/);
+  await $("#review-input").fill("   \n ");
+  assert(await $("#review-submit").isDisabled());
+  await $("#review-input").fill("只给 Router 的内容");
+  await $("#review-route-work").check();
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-reply").click();
+  assert.equal(await $("#review-input").inputValue(), "");
+  await $("#review-editor").getByText("取消").click();
+  await $("#review-route").click();
+  assert(!await $("#review-route-work").isChecked());
+  const instruction = "按项目分别核对这两个 PR。\n" + (work ? "修复项目内的问题，汇总风险。" : "请列出风险和合并建议。");
+  await $("#review-input").fill(" " + instruction + " ");
+  if (work) await $("#review-route-work").check();
+  if (float) assert(await page.evaluate(() => window.amHasDraft()));
+  assert(await $("#review-detail").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await snap(surface+"-route-form");
+  await $("#review-submit").click();
+  await worker.filter({hasText:/查看进度/}).waitFor();
+  assert.equal(changes.length, 3);
+  assert.deepEqual(changes.at(-1), {id:transfer.id, store_id:"team", identity:owner, receiver:agent,
+    version:"ready", action:"review-route", session:router.session, instruction, work, confirm:true});
+  await worker.click();
+  await $("#review-progress").filter({hasText:/正在选择项目/}).waitFor();
+  assert((await $(".review-instruction").textContent()).includes(instruction));
+  assert((await $(".review-instruction").textContent()).includes(work ? "允许项目内修改文件" : "只读"));
+  assert.equal(await $("#review-route").count(), 0);
+  const projects = [{label:"Agent Mail", session:target}, {label:"GlassIsland", session:"javascript:alert(1)"}];
+  dispatch.projects = projects;
+  dispatch.progress = "已分给两个项目，正在等待汇总";
+  transfer.version = "started";
+  await $("#review-progress").filter({hasText:/等待汇总/}).waitFor();
+  assert.equal(await $(".review-project-link").getAttribute("href"), "codex://threads/"+target);
+  await snap(surface+"-route-progress");
+  Object.assign(feedback, {session:router.session, summary:"两项检查已完成，建议补充 Windows 联测后再合并。", projects:[
+    {...projects[0], summary:"文件锁行为已核对。"}, {...projects[1], summary:"建议补测多人收件。"}]});
+  router.context = "上次要求\n"+instruction+"\n上次结论\n"+feedback.summary;
+  Object.assign(transfer, {state:"assigned", version:"ready-result", turn_id:feedback.turn_id, has_result:true});
+  await $("#review-confirm").waitFor();
+  assert.match(await $("#review-feedback").innerText(), /Router 汇总/);
+  assert.equal(await $(".review-project").count(), 2);
+  assert.equal(await $(".review-project-link").getAttribute("href"), "codex://threads/"+target);
+  assert.equal(await $(".review-session").getAttribute("href"), "codex://threads/"+router.session);
+  assert.match(await badge.getAttribute("title"), /待确认 1 封/);
+  await $(".toast-close").evaluateAll(buttons => buttons.forEach(b => b.click()));
+  await snap(surface+"-route-result");
+  await $("#review-route").filter({hasText:"追加要求交给 Router"}).click();
+  assert.match(await $("#review-route-hint").innerText(), /结合上次结论/);
+  assert.equal(await $("#review-route-context").textContent(), router.context);
+  assert.equal(await $("#review-input").inputValue(), "");
+  assert(!await $("#review-route-work").isChecked());
+  assert(await $("#review-submit").isDisabled());
+  await snap(surface+"-route-more");
+  await $("#review-editor").getByText("取消").click();
+  assert(await $("#review-return").isVisible());
+  await $("#review-reply").click();
+  assert.equal(await $("#review-input").inputValue(), "");
+  await $("#review-back").click();
+  feedback.projects[1] = {label:"<img onerror=alert(1)>", session:target+"/extra", summary:"<img> "+"x".repeat(1000)};
+  dispatch.instruction = "<img> " + "z".repeat(1900);
+  await worker.click();
+  await $("#review-log summary").click();
+  assert.equal(await $("#review-detail img").count(), 0);
+  assert.equal(await $(".review-project-link").count(), 1);
+  assert.equal(await $(".review-project .review-summary").last().textContent(), feedback.projects[1].summary);
+  assert(await $("#review-detail").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  assert.equal(changes.length, 3);
+  const again = async (state, history = false) => {
+    await $("#review-back").click();
+    Object.assign(transfer, {state, has_result:state==="assigned", turn_id:feedback.turn_id, version:"new-"+state});
+    await $("#review-refresh").click();
+    if (history) await $("#review-history").click();
+    await worker.click();
+    await $("#review-thread:enabled").waitFor();
+  };
+  transfer.replyIssue = true;
+  await again("failed");
+  assert.match(await $("#review-feedback").innerText(), /Router 汇总/);
+  assert.match(await $("#review-progress").innerText(), /回复未确认/);
+  await $("#review-reply").click();
+  assert.equal(await $("#review-input").inputValue(), "");
+  delete transfer.replyIssue;
+  await again("assigned");
+  await $("#review-route").click();
+  await $("#review-input").fill("核对上次风险");
+  await $("#review-submit").click();
+  await worker.filter({hasText:/查看进度/}).click();
+  assert.equal(changes.at(-1).instruction, "核对上次风险");
+  assert(!("context" in changes.at(-1)));
+  dispatch.projects = projects;
+  dispatch.work = true;
+  await again("uncertain");
+  assert.equal(await $("#review-route").count(), 0);
+  assert.equal(await $(".review-project-link").getAttribute("href"), "codex://threads/"+target);
+  await again("failed");
+  await $("#review-route").click();
+  assert.equal(await $("#review-input").inputValue(), dispatch.instruction);
+  assert(!await $("#review-route-work").isChecked());
+  transfer.reply = "sent-before";
+  router.context = "内部参考 <img>";
+  await again("handled", true);
+  assert.match(await $("#review-meta").innerText(), /已回复/);
+  assert.equal(await $("#review-reply").count(), 0);
+  await $("#review-route").filter({hasText:"另交 Router 跟进"}).click();
+  assert.equal(await $("#review-route-context img").count(), 0);
+  assert.equal(await $("#review-input").inputValue(), "");
+  await $("#review-input").fill("追踪先前已回复的来信");
+  await $("#review-submit").click();
+  await worker.filter({hasText:/查看进度/}).click();
+  await again("assigned");
+  assert.equal(await $("#review-reply").count(), 0);
+  assert(await $("#review-confirm").isVisible());
+  assert.equal(changes.length, 5);
+  assert(changes.slice(2).every(x => x.action === "review-route"));
   assert.deepEqual(errors, []);
   await page.close();
-  console.log("PASS", float ? "Float" : "Web", "review entry, live result, owner isolation, editable draft, confirmed history");
+  console.log("PASS", float ? "Float" : "Web", "review entry, live result, owner isolation, editable draft, confirmed history, Router dispatch, progress and summary");
 }
 
 (async () => {
   const browser = await chromium.launch();
   try {
-    await exercise(browser, false);
-    await exercise(browser, true);
+    await Promise.all([exercise(browser, false), exercise(browser, true)]);
   } finally { await browser.close(); }
 })().catch(e => {console.error(e); process.exitCode=1;});

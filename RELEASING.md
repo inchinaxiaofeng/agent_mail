@@ -20,6 +20,8 @@ adapter=skills/agent-mail/scripts/agy_autopilot_gate.py
 unzip -p "$wheel_dir"/agent_mail-*.whl "$adapter" | cmp - "$adapter"
 ```
 
+   升级前在独立环境安装候选 wheel，确认包含 `agent_mail.review_router`、`agent_mail.review_projects`、`agent_mail.review_followup` 和网页资源。执行 `python -m unittest tests.test_review_router tests.test_review_projects tests.test_review_followup` 并核对 `node tests/review_followup_gate.cjs`。升级后用已有的交办和跟进记录核对待审状态、会话链接和原问题编号，避免重复提交。
+
 4. 在源码根目录运行以下命令。签名 APK 放在源码仓外，文件名与标签对应。先写好 `releases/$tag.md`，让签名包校验值与发布说明随源代码一起评审。
 
 ```bash

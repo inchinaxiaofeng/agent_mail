@@ -1476,12 +1476,18 @@ def serve(
         timer.daemon = True
         timer.start()
 
+    stop = threading.Event()
+    if (server.store.home == (Path.home() / ".agent_mail").resolve()
+            and host in ("localhost", "127.0.0.1", "::1") and default_agent == "human"):
+        from . import review_followup
+        threading.Thread(target=review_followup.run, args=(stop,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         if not quiet:
             print("\nShutting down agent_mail Web UI.")
     finally:
+        stop.set()
         server.server_close()
     return 0
 

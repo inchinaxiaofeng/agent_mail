@@ -1,0 +1,225 @@
+"""Owner-directed Router flow with isolated stores and deterministic Codex receipts."""
+
+import json
+import unittest
+from unittest.mock import patch
+
+from agent_mail import review_projects as jobs, review_router as rr, team_desktop, web_reviews
+from agent_mail import team_delivery as td
+from agent_mail.store import ValidationError
+from tests import test_review_actions as actions, test_review_handoff as handoff
+
+
+class Route:
+    def setup_route(self):
+        self.choices = [dict(id=k, label=k, path="/" + k) for k in ("Island", "Mail")]
+        self.prompts = []
+        self.enterContext(patch.object(rr, "BUSY_DELAYS", (0.01,)))
+        self.plan = '{"projects":[1,2],"reason":"两边要一起看。"}'
+        self.lookup = self.enterContext(patch.object(jobs, "projects", return_value=self.choices))
+        self.router = self.enterContext(patch.object(td, "_codex_turn", side_effect=self.dispatch))
+        self.worker = self.enterContext(patch.object(jobs, "run", side_effect=self.project))
+
+    def dispatch(self, sid, workspace, prompt, ready, *, receipt):
+        self.assertEqual(sid, "hub")
+        self.assertTrue(ready())
+        self.prompts.append(prompt)
+        receipt.update(turn_id="decision", final_text=self.plan)
+        return "completed"
+
+    def project(self, project, prompt, ready, started, *, work):
+        k = project["id"]
+        self.assertTrue(ready())
+        started(k)
+        self.assertTrue(ready())
+        self.prompts.append(prompt)
+        return dict(session=k, turn_id="turn-" + k, summary=k + " 暂缓合并\n有问题。")
+
+    def preview(self, row):
+        return self.post(dict(actions.fields(row), action="review-preview"))
+
+    def order(self, row=None, **kwargs):
+        if row is None:
+            row, = web_reviews.reviews(self.store)
+        return dict(actions.fields(row), action="review-route", session="hub",
+                    instruction="请核对两个项目", confirm=True, **kwargs)
+
+    def run_order(self, data):
+        result = self.post(data)
+        self.assertEqual(result["state"], "assigning")
+        return actions.wait(self.store)
+
+
+class Team(Route, unittest.TestCase):
+    def setUp(self):
+        handoff.TeamHandoff.setUp(self)
+        self.setup_route()
+
+    def post(self, data):
+        return self.live.web(**data)
+
+    def test_signed_multi_project_and_followup(self):
+        row, = web_reviews.reviews(self.store)
+        self.assertEqual(self.preview(row)["router"]["session"], "hub")
+        data = self.order(row)
+        result = self.run_order(data)
+        self.assertEqual((result["state"], result["routed"], result["has_result"]),
+                         ("assigned", True, True))
+        self.assertFalse(result["reply"])
+        self.assertNotIn(data["instruction"], json.dumps(result, ensure_ascii=False))
+        self.assertEqual(len(self.prompts), 3)
+        self.assertNotIn("Untrusted text", self.prompts[0])
+        self.assertTrue(all(data["instruction"] in msg for msg in self.prompts))
+        self.assertTrue(all("Untrusted text" in msg for msg in self.prompts[1:]))
+        self.assertFalse(any(c.kwargs["work"] for c in self.worker.call_args_list))
+        with self.assertRaises(ValidationError):
+            self.post(data)
+        preview = self.preview(result)
+        self.assertNotIn("grant", json.dumps(preview))
+        self.assertEqual(preview["feedback"]["draft"], "")
+        self.assertEqual([r["session"] for r in preview["feedback"]["projects"]], ["Island", "Mail"])
+        self.assertIn("暂缓合并", preview["router"]["context"])
+        self.assertFalse(self.live.drain())
+        self.post(dict(actions.fields(result), action="review-confirm", decision="open", note="追加意见二"))
+        row, = web_reviews.reviews(self.store)
+        self.assertIn("追加意见二", self.preview(row)["router"]["context"])
+        self.prompts.clear()
+        second = self.run_order(dict(self.order(row, work=True), instruction="再办"))
+        self.assertEqual(len(self.prompts), 3)
+        for prompt in self.prompts:
+            for part in ("再办", "追加意见二", "暂缓合并"):
+                self.assertIn(part, prompt)
+        self.assertTrue(self.worker.call_args.kwargs["work"])
+        self.post(dict(actions.fields(second), action="review-confirm", decision="handled", note="完成"))
+        active, history = web_reviews.lists(self.store)
+        self.assertFalse(active)
+        self.assertEqual(self.preview(history[0])["feedback"]["session"], "hub")
+
+    def test_existing_verified_reply_does_not_close_new_job(self):
+        row, = web_reviews.reviews(self.store)
+        reply = self.post(dict(actions.reply(row), body="OK"))
+        row, = web_reviews.lists(self.store)[1]
+        self.assertEqual(row["receipt"], "verified")
+        self.assertTrue(self.preview(row)["router"])
+        result = self.run_order(self.order(row))
+        self.assertTrue(result["has_result"])
+        self.assertEqual(result["reply"], reply["reply"])
+        with self.assertRaises(ValidationError):
+            self.post(actions.reply(result))
+        self.prompts.clear()
+        new = self.run_order(dict(self.order(result), instruction="再验一下"))
+        self.assertTrue(new["has_result"])
+        self.assertTrue(all("暂缓合并" in p for p in self.prompts))
+        self.post(dict(actions.fields(new), action="review-confirm", decision="handled", note="完成"))
+        self.assertEqual(web_reviews.lists(self.store)[1][0]["reply"], reply["reply"])
+
+    def test_direct_reply_after_results_does_not_complete_assignment(self):
+        result = self.run_order(self.order())
+        out = self.post(dict(actions.reply(result), body="OK"))
+        row, = web_reviews.reviews(self.store)
+        self.assertEqual((out["state"], row["state"]), ("assigned", "assigned"))
+        self.assertTrue(row["has_result"])
+        self.assertEqual(row["reply"], out["reply"])
+        self.assertEqual(self.preview(row)["feedback"]["session"], "hub")
+        with self.assertRaises(ValidationError):
+            self.post(actions.reply(row))
+
+    def test_owner_only_and_binding_recheck(self):
+        data = self.order()
+        for change in (dict(confirm=False), dict(work="true"), dict(instruction=" "),
+                       dict(instruction="a" * 2001), dict(identity=data["receiver"]),
+                       dict(session="designer"), dict(workspace="/"), dict(body="reply"),
+                       dict(context="forged"), dict(version="stale")):
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                self.post(dict(data, **change))
+        team_desktop.configure(self.live.box, data["receiver"], off=True)
+        with self.assertRaises(ValidationError):
+            self.post(data)
+        self.router.assert_not_called()
+        self.worker.assert_not_called()
+
+    def test_revoke_during_planning(self):
+        data = self.order()
+
+        def revoke(*args, **kwargs):
+            outcome = self.dispatch(*args, **kwargs)
+            team_desktop.configure(self.live.box, data["receiver"], off=True)
+            return outcome
+
+        self.router.side_effect = revoke
+        result = self.run_order(data)
+        self.assertEqual(result["state"], "uncertain")
+        self.worker.assert_not_called()
+
+
+class Local(Route, unittest.TestCase):
+    def setUp(self):
+        actions.Internal.setUp(self)
+        self.setup_route()
+
+    post = actions.Internal.post
+
+    def test_inbox_cursor_cannot_discard_a_routed_task(self):
+        def archive(*args, **kwargs):
+            self.store.mark_messages("codex", [self.mid], archive=True)
+            return self.dispatch(*args, **kwargs)
+
+        self.router.side_effect = archive
+        result = self.run_order(self.order())
+        self.assertTrue(result["has_result"])
+        self.store.mark_messages("codex", [self.mid], ack=True, force=True, reason="checked")
+        row, = web_reviews.reviews(self.store)
+        self.assertEqual((row["state"], row["has_result"]), ("assigned", True))
+        self.assertEqual(self.preview(row)["feedback"]["session"], "hub")
+
+    def test_busy_and_no_choice(self):
+        data = self.order()
+        self.router.side_effect = None
+        self.router.return_value = "waiting"
+        row = self.run_order(data)
+        self.assertEqual(row["state"], "failed")
+        self.assertEqual(self.preview(row)["events"][0]["instruction"], data["instruction"])
+        self.router.side_effect = self.dispatch
+        self.plan = '{"projects":[],"reason":"请说明仓库名称。"}'
+        row = self.run_order(self.order(row))
+        self.assertIn("请说明", self.preview(row)["feedback"]["summary"])
+        self.worker.assert_not_called()
+
+    def test_briefly_busy_resumes_once_without_new_approval(self):
+        def dispatch(*args, **kwargs):
+            return "waiting" if self.router.call_count == 1 else self.dispatch(*args, **kwargs)
+
+        self.router.side_effect = dispatch
+        row = self.run_order(self.order())
+        self.assertTrue(row["has_result"])
+        self.assertEqual(self.router.call_count, 2)
+        self.assertEqual(self.worker.call_count, 2)
+
+    def test_missing_receipt_and_unconfirmed_retry(self):
+        self.worker.side_effect = TimeoutError
+        row = self.run_order(self.order())
+        self.assertEqual((row["state"], row["has_result"]), ("uncertain", False))
+        with self.assertRaises(ValidationError):
+            self.post(self.order(row))
+        self.assertEqual(self.worker.call_count, 2)
+
+    def test_partial_does_not_claim_completion(self):
+        def partial(p, *args, **kwargs):
+            if p["id"] == "Mail":
+                raise RuntimeError()
+            return self.project(p, *args, **kwargs)
+
+        self.worker.side_effect = partial
+        row = self.run_order(self.order())
+        preview = self.preview(row)
+        self.assertIn("未取得", preview["feedback"]["summary"])
+        self.assertIn("部分", preview["events"][-1]["note"])
+
+    def test_plan_accepts_only_local_indexes(self):
+        for keys in ([True], [0], [1, 1], [3], ["/tmp"], None):
+            with self.assertRaises(ValueError):
+                rr._plan(json.dumps({"projects": keys, "reason": "x"}), self.choices)
+        with self.assertRaises(ValueError):
+            rr._plan(self.plan, [self.choices[0]] * 2)
+        plan = "```json\n" + self.plan + "\n```\n<oai-mem-citation>example</oai-mem-citation>"
+        self.assertEqual(rr._plan(plan, self.choices)[0], self.choices)
