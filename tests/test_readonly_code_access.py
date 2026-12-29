@@ -143,7 +143,8 @@ class WorkerAndRouterPromptGuardrailsTest(unittest.TestCase):
         router_prompt = agy_gate.build_router_prompt(msg, {"router": "hub-sid"}, "agy", self.home)
         self.assertNotIn("允许只读查阅当前工作区", router_prompt)
         self.assertNotIn("允许只读查阅当前绑定工作区", router_prompt)
-        self.assertIn("只负责分拣与转派归属", router_prompt)
+        self.assertIn("总台分流与处理", router_prompt)
+        self.assertIn("不要硬凑给不相关会话", router_prompt)
 
     def test_team_live_redline_unchanged(self):
         self.assertIn("禁用工具、链接访问、执行、承诺和隐私披露", team_live.INSTRUCTIONS)

@@ -984,7 +984,8 @@ class AutopilotGateTests(unittest.TestCase):
         self.assertEqual(len(sent_calls), 1)
         self.assertEqual(sent_calls[0][0], "conv-router")
         router_prompt = sent_calls[0][1]
-        self.assertIn("严禁直接回答业务/技术问题", router_prompt)
+        self.assertIn("总台分流与处理", router_prompt)
+        self.assertIn("不要硬凑给不相关会话", router_prompt)
         self.assertIn(f"amail session delegate --as agy --message {m_fresh['id']} --to <session_id>", router_prompt)
         self.assertIn("conv-dte", router_prompt)
         # Explicit target was deferred, never silently redirected
@@ -1532,18 +1533,31 @@ class AutopilotGateTests(unittest.TestCase):
         self.assertEqual(res_err["exit_code"], 1)
 
     def test_build_router_prompt_forbids_forced_misdelegation(self) -> None:
-        prompt = gate.build_router_prompt(
-            {"id": "01MANKWA2GWJHW1ZS0FG7S7710", "thread_id": "01MANKWA2GWJHW1ZS0FG7S7710"},
-            {"router": "conv-router", "sessions": {}},
-            "agy",
-            self.store.home,
-            desktop_sessions={
-                "conv-router": {"role": "router", "project": "inbox", "keywords": []},
-                "conv-w1": {"role": "worker", "project": "auto-chip", "keywords": ["auto-chip"]},
-            },
-        )
-        self.assertIn("严禁强行 `delegate` 给其他无关会话", prompt)
-        self.assertIn("待分拣邮件 ID、主题与缺口并停止", prompt)
+        with patch.object(
+            gate.local_reply_policy,
+            "prompt_clause",
+            return_value="本机审批底线：见 ~/.config/agent-mail/reply_policy.md（repo=demo-repo）",
+        ) as mock_clause:
+            prompt = gate.build_router_prompt(
+                {
+                    "id": "01MANKWA2GWJHW1ZS0FG7S7710",
+                    "thread_id": "01MANKWA2GWJHW1ZS0FG7S7710",
+                    "repo": "demo-repo",
+                },
+                {"router": "conv-router", "sessions": {}},
+                "agy",
+                self.store.home,
+                desktop_sessions={
+                    "conv-router": {"role": "router", "project": "inbox", "keywords": []},
+                    "conv-w1": {"role": "worker", "project": "auto-chip", "keywords": ["auto-chip"]},
+                },
+            )
+        mock_clause.assert_called_once_with(repo="demo-repo")
+        self.assertIn("不要硬凑给不相关会话", prompt)
+        self.assertIn("直接处理并用", prompt)
+        self.assertIn("reply 01MANKWA2GWJHW1ZS0FG7S7710 --from agy --type status --body-file -", prompt)
+        self.assertIn("agentapi new-conversation", prompt)
+        self.assertIn("reply_policy.md", prompt)
 
 
 if __name__ == "__main__":
