@@ -486,14 +486,15 @@ function deliveryControls(mail, {
       showFeedback(feedback, row.routed || Array.isArray(feedback.projects), !!result.follow);
     }
     if (state === "assigning" || state === "following") watchTransfer(scope, row);
-    const events = result.events || [];
+    const events = (result.events || []).map(e => e.note === "Router 已直接答复。" ?
+      {...e, note:"Router 已返回本机结果。"} : e);
     const log = $("review-log");
     log.hidden = !events.length;
     for (const e of events) {
       const entry = element("li", "", [timeLabel(e.at), e.progress || label(e.state), e.target,
         e.turn_id, e.remind_at && timeLabel(e.remind_at), e.note, e.reply].filter(Boolean).join(" · "));
       if (e.instruction) entry.append(element("div", "review-instruction",
-        "给 Router 的要求 · " + (e.work ? "允许项目内修改文件" : "只读") + "\n" + e.instruction));
+        "给 Router 的要求 · " + (e.work ? "允许项目内修改文件" : "项目文件只读") + "\n" + e.instruction));
       log.querySelector("ol").append(entry);
     }
     const lastEvent = events.at(-1);
@@ -706,10 +707,12 @@ function deliveryControls(mail, {
           decide("route", {instruction, session:router.session, work:allow.firstChild.checked, confirm:true});
         });
         const hint = element("div", "delivery-hint", (router.label || "Router") +
-          (routeBack ? " 会结合上次结论，" : " 会") + "直接答复或选择项目，按需复用或新开会话。结果会回到这里。");
+          (routeBack ? " 会结合上次结论，" : " 会") + "直接答复你或选择项目，按需复用或新开会话。结果会回到这里。");
         hint.id = "review-route-hint";
         hint.title = router.session;
-        const limits = element("div", "delivery-hint", "默认只读，不会自动回信、推送或合并。需要联系他人时可先拟稿。");
+        const limits = element("div", "delivery-hint", router.replies && !row.reply ?
+          "要求回复时会直接回给原发件人。只想看草稿请写「仅拟稿」。项目文件默认只读。" :
+          "默认只读，不会自动回信、推送或合并。需要联系他人时可先拟稿。");
         limits.id = "review-route-limits";
         allow.firstChild.setAttribute("aria-describedby", limits.id);
         const count = element("small", "review-route-count");
