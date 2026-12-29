@@ -32,13 +32,15 @@ def _load_gate():
 
 
 class ReplyPolicyTests(unittest.TestCase):
-    def test_default_policy_has_three_guardrails_and_examples(self):
-        self.assertIn("仅以下 3 类必须进人工审批", rp.DEFAULT_POLICY)
+    def test_default_policy_has_four_consensus_guardrails_and_examples(self):
+        self.assertIn("仅以下 4 类必须进人工审批", rp.DEFAULT_POLICY)
+        self.assertIn("单一数据仓关联的信息不得泄露到另一个数据仓，也不得泄露到公网", rp.DEFAULT_POLICY)
         self.assertIn("本机隐私", rp.DEFAULT_POLICY)
         self.assertIn("仅拟稿 / 只读", rp.DEFAULT_POLICY)
         self.assertIn("验签失败", rp.DEFAULT_POLICY)
         self.assertIn("审 PR", rp.DEFAULT_POLICY)
         self.assertIn("policies/<repo>.md", rp.DEFAULT_POLICY)
+        self.assertNotIn("外部来信默认只读", rp.DEFAULT_POLICY)
         self.assertNotIn("禁止 git push", rp.DEFAULT_POLICY)
         self.assertNotIn("禁止审 PR", rp.DEFAULT_POLICY)
 

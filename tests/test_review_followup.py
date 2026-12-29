@@ -258,3 +258,27 @@ class Follow(unittest.TestCase):
         f.advance(self.store,path)
         self.assertFalse(list(f._due({})))
         self.assertFalse(self.turns)
+
+    def test_closed_loop_reject_replies_on_same_thread_and_checks_guards(self):
+        row = self.entry()[0]
+        preview = self.live.web(action="review-preview", **fields(row))
+        self.assertEqual(preview["rejection"], w.REJECTION)
+        bad_body = dict(reply(row), resolution="reject", body="随意改写")
+        with self.assertRaises(ValidationError):
+            self.live.web(**bad_body)
+        unconfirmed = dict(reply(row), resolution="reject", body=w.REJECTION, confirm=False)
+        with self.assertRaises(ValidationError):
+            self.live.web(**unconfirmed)
+        wrong_sender = dict(reply(row), resolution="reject", body=w.REJECTION, from_agent=PEER)
+        with self.assertRaises(ValidationError):
+            self.live.web(**wrong_sender)
+        sent = self.live.web(**dict(reply(row), resolution="reject", body=w.REJECTION))
+        self.assertEqual(sent["state"], "handled")
+        self.assertEqual(sent["receipt"], "verified")
+        replies = [m for m in self.store._iter_messages() if m.reply_to == self.mid]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0].from_agent, ME)
+        self.assertEqual(replies[0].to, [PEER])
+        self.assertEqual(replies[0].thread_id, self.entry()[1].thread_id)
+        self.assertEqual(replies[0].body.strip(), w.REJECTION)
+        self.assertFalse(w.reviews(self.store))

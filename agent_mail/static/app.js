@@ -4121,6 +4121,10 @@
           state.mailView === "attention" && mail.id === "internal" && !state.selectedMsgId && !hasMailFilters()) {
         await openThread(first.thread_id, first.id, { markRead: false, preview: true });
       }
+      const sp = new URLSearchParams(location.search);
+      if (sp.get("open") === "policy" && $("btn-policy-open")) {
+        await openPolicyModal((sp.get("repo") || "").trim());
+      }
     } catch (err) {
       showToast(`连接 Amail 失败 · ${err.message}`, "error", 6000);
     }

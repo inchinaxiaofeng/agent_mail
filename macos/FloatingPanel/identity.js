@@ -78,6 +78,9 @@
                 (box.observe ? ['off','read'] : ['off','read','write']).includes(payload.levels[k]))) ||
             (owner && payload.action === 'autosync') ||
             (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :
+        url.pathname === '/api/policy' ?
+        (['save','reset'].includes(payload.action) &&
+          Object.keys(payload).every(k => ['action','repo','content'].includes(k))) :
         url.pathname === '/api/messages' ? payload.from_agent === 'human' :
         url.pathname === '/api/messages/state' && payload.agent === 'human';
       if (method !== 'POST' || !allowed) throw Error('请使用本仓已挂载的身份，内部邮件仅支持 human。');

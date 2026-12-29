@@ -66,6 +66,7 @@
     ($('review-alert') || $('btn-reviews')).click();
   };
   $('am-compose').before(reviews);
+  if ($('btn-policy-open')) $('am-zoom').before($('btn-policy-open'));
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
   toolbar.append($('filter-unread-btn'),buttons.archived[0],$('btn-refresh-mail'));

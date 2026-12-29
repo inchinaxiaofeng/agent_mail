@@ -833,7 +833,6 @@ function deliveryControls(mail, {
         from_agent:row.identity, to:row.from, reply_to:row.id});
       const replan = instruction => decide("assign", {planning:true, instruction,
         session:planner.session, confirm:true, work:false});
-      const ignore = () => decide("ignore", {resolution:"ignore", confirm:true});
       const box = $("review-feedback");
       function present(action, text) {
         actions.replaceChildren();
@@ -861,7 +860,6 @@ function deliveryControls(mail, {
           input.value = sending ? text : "";
           form("写回信 · " + address, input, "预览回信", value => present("manual", value.trim()));
         };
-        add("ignore", "忽略", ignore);
         add("approve", "同意", () => {
           if (sending) return send(action === "reply" ? "approve" : "manual", text);
           if (process) return decide("route", {session:planner.session, confirm:true, work:plan.work, instruction:text});
@@ -871,13 +869,13 @@ function deliveryControls(mail, {
         }, true);
         $("review-approve").disabled = process && !planner;
         add("reject", "拒绝", () => send("reject", result.rejection));
-        add("correct", "纠正", () => {
+        add("correct", "建议", () => {
           if (!planner) return result.can_rework ? rework() : manual();
           const input = element("textarea");
           input.rows = 3;
           input.maxLength = 2000;
           input.placeholder = "例如，只回复最小配置和启动命令，控制在 150 字内。";
-          form("怎么改？新方案等你同意后再执行。", input, "重新规划", value => replan(value.trim()));
+          form("给 Agent 的修改建议，重新规划后等你同意再执行。", input, "重新规划", value => replan(value.trim()));
           editor.scrollIntoView({block:"nearest"});
         });
         tools.querySelector("#review-write")?.remove();

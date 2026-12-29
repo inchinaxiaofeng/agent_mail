@@ -184,6 +184,8 @@ html.am-enlarged #am-bar:has(.mb-pick) .mb-pick {max-width:160px}
 #reply-form.mb-external .reply-dock-footer {gap:4px}
 #reply-form.mb-external .reply-as-hint {display:none}
 #am-bar #am-compose {flex-shrink:0}
+#am-bar #btn-policy-open {display:none;padding:0 6px}
+html.am-enlarged #am-bar #btn-policy-open {display:flex}
 
 /* The room covers the mail pane, keeping the island controls accessible. */
 #am-bar ~ #room[open] {

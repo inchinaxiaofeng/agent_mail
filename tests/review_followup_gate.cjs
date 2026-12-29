@@ -24,6 +24,18 @@ runInNewContext(readFileSync("macos/FloatingPanel/identity.js","utf8"),
   assert.equal(sent,2);
   await rework({});
   assert.equal(sent,3);
-  window.amFixture=true;await assert.rejects(submit({}),/Read-only/);await assert.rejects(rework({}),/Read-only/);assert.equal(sent,3);
-  console.log("PASS offline Float follow-up owner, grant, mode, private-field isolation, read-only fixture");
+  const closedLoop = d => window.fetch(path,{method:"POST",body:JSON.stringify({action:"review-reply",
+    identity:actor,receiver,store_id:"team",id:"mid",version:"v",confirm:true,
+    from_agent:receiver,to:"peer@bob",reply_to:"mid",resolution:"approve",body:"同意",...d})});
+  for (const d of [{confirm:false},{from_agent:actor},{reply_to:"other"},{cc:["x@bob"]}])
+    await assert.rejects(closedLoop(d));
+  assert.equal(sent,3);
+  await closedLoop({resolution:"approve",body:"同意回复"});
+  await closedLoop({resolution:"reject",body:"本人已审核并拒绝本次请求。"});
+  await window.fetch(path,{method:"POST",body:JSON.stringify({action:"review-assign",
+    identity:actor,receiver,store_id:"team",id:"mid",version:"v",planning:true,
+    session:"11111111-1111-1111-1111-111111111111",instruction:"按建议重写",work:false,confirm:true})});
+  assert.equal(sent,6);
+  window.amFixture=true;await assert.rejects(submit({}),/Read-only/);await assert.rejects(rework({}),/Read-only/);assert.equal(sent,6);
+  console.log("PASS offline Float follow-up, closed-loop 3-action gate, private-field isolation, read-only fixture");
 })().catch(e=>{console.error(e);process.exitCode=1});

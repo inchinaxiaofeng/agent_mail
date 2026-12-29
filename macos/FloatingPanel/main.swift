@@ -133,6 +133,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         for (name, action) in [("显示 / 隐藏", #selector(toggle)), ("折叠 / 展开", #selector(fold)),
                                ("放大悬浮窗", #selector(toggleEnlarged)),
                                ("移回屏幕边缘", #selector(reset)), ("重新载入", #selector(reloadIfSafe)),
+                               ("审批规则…", #selector(openPolicy)),
                                ("在浏览器中打开", #selector(browser)), ("退出 Agent Mail Float", #selector(quit))] {
             let entry = menu.addItem(withTitle: name, action: action, keyEquivalent: "")
             entry.target = self
@@ -445,6 +446,11 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         present(true)
     }
     @objc func toggle() { present(!island.presented) }
+    @objc func openPolicy() {
+        if let url = URL(string: "?open=policy", relativeTo: home)?.absoluteURL {
+            NSWorkspace.shared.open(url)
+        }
+    }
     @objc func browser() { NSWorkspace.shared.open(home) }
     @objc func quit() { NSApp.terminate(nil) }
 }
