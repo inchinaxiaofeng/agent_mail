@@ -198,7 +198,11 @@ def _router_prompt(item, instruction, projects, box, previous, history, work, ag
     prefix = "--mailbox " + box["alias"] + " " if box else ""
     names = "  ".join(f"{i}. {p['label']}" for i, p in enumerate(projects, 1))
     prior = "\n".join(f"{r['label']}  {r['session']}" for r in history)
-    mode = "仅项目会话可按本次要求改项目内文件。" if work else "本次只读。"
+    mode = (
+        "仅项目会话可按本次要求改项目内文件。"
+        if work
+        else "本次只读，允许项目会话只读查阅当前项目及已配置只读关联目录内的代码与文档，禁止修改文件。"
+    )
     projects_heading = "本机项目" if agent == "codex" else _AGENT_LABELS.get(agent, _AGENT_LABELS["codex"])[1]
     return (
         f"这次交办\n{instruction}\n\n"
@@ -214,8 +218,22 @@ def _router_prompt(item, instruction, projects, box, previous, history, work, ag
     )
 
 
-def _project_prompt(msg, instruction, previous, continuing):
+def _project_prompt(msg, instruction, previous, continuing, *, work=False, ro_roots=()):
     parts = [instruction]
+    if work:
+        note = "允许只读查阅当前项目代码与文档；仅可修改当前项目内本轮明确要求的文件，禁止修改其他目录。"
+        if ro_roots:
+            note += "授权只读关联目录（仅限只读查阅，严禁修改）：" + "、".join(ro_roots) + "。"
+    else:
+        if ro_roots:
+            note = (
+                "本轮只读：允许只读查阅当前项目代码、文档与配置，以及授权只读关联目录（"
+                + "、".join(ro_roots)
+                + "）；禁止修改任何文件或执行写操作。"
+            )
+        else:
+            note = "本轮只读：允许只读查阅当前项目代码、文档与配置；禁止修改任何文件或执行写操作。"
+    parts.append(note)
     if previous and continuing:
         previous = previous.split("上次结论 · ", 1)[0].strip()
     if previous:
@@ -310,6 +328,7 @@ def route(store, item, msg, reg, path, number):
                 progress()
 
         project = {k: p[k] for k in ("id", "label", "path")}
+        ro_roots = jobs.readonly_roots(project["path"], project_id=project["id"])
         dest = p["session"]
         target = None
         try:
@@ -318,7 +337,10 @@ def route(store, item, msg, reg, path, number):
                     if dest == sid:
                         raise agy_desktop.Busy()
                     target = dest
-                prompt = _project_prompt(msg, instruction, reg["context"], dest in history)
+                prompt = _project_prompt(
+                    msg, instruction, reg["context"], dest in history,
+                    work=reg["work"], ro_roots=ro_roots,
+                )
                 result = jobs.run_agy(project, prompt, ready, created, work=reg["work"], target=target)
             else:
                 if dest != "new":
@@ -327,7 +349,10 @@ def route(store, item, msg, reg, path, number):
                             or not (dest in history or candidates[0]["title"])):
                         raise codex_transport.Busy()
                     target = candidates[0]
-                prompt = _project_prompt(msg, instruction, reg["context"], dest in history)
+                prompt = _project_prompt(
+                    msg, instruction, reg["context"], dest in history,
+                    work=reg["work"], ro_roots=ro_roots,
+                )
                 result = jobs.run(project, prompt, ready, created, work=reg["work"], target=target)
             with serial:
                 if (result["session"] != started[key]["session"] or not result["turn_id"]
