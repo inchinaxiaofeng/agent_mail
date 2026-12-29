@@ -663,12 +663,13 @@ class VerifiedInbox(ExternalStore):
         mb.require(not identity or identity in self.local, "Inactive team identity")
 
     def _verified_blob(self, path):
+        from .transport import verify_digest
+
         expected = self.files.get("messages/" + path.name)
         if not expected or path.is_symlink() or not path.is_file():
             return None
         raw = path.read_bytes()
-        actual = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-        return raw if actual == expected else None
+        return raw if verify_digest(raw, expected) else None
 
     def _iter_messages(self, reverse=False):
         ordered = reversed(self.messages) if reverse else self.messages

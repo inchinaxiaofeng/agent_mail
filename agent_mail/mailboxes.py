@@ -75,6 +75,8 @@ def entries():
                 "Bad mailbox policy",
             )
             validate_members(box["me"], box["peers"], box.get("local_agents", []))
+            if "transport" in box and box["transport"] is not None:
+                validate_transport(box["transport"])
             for key in ("store_id", "repository_id", "repository"):
                 value = str(box[key]).lower()
                 require(value not in seen, "duplicate mailbox binding")
@@ -82,6 +84,21 @@ def entries():
         return result
     except (OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValidationError("Invalid local mailbox registry") from exc
+
+
+def validate_transport(cfg):
+    require(isinstance(cfg, dict), "Invalid mailbox transport")
+    kind = cfg.get("kind")
+    require(kind in ("git-bare", "http-sqlite"), "Unsupported mailbox transport")
+    if kind == "http-sqlite":
+        endpoint = cfg.get("endpoint")
+        require(
+            isinstance(endpoint, str)
+            and (endpoint.startswith("http://") or endpoint.startswith("https://")),
+            "Invalid HTTP transport endpoint",
+        )
+        auth_ref = cfg.get("auth_ref")
+        require(auth_ref is None or isinstance(auth_ref, str), "Invalid transport auth_ref")
 
 
 def validate_members(me, peers, local_agents=()):
@@ -132,6 +149,7 @@ def bind(
     local_agents=(),
     *,
     mounting=False,
+    transport=None,
 ):
     require(NAME.fullmatch(alias) and alias not in ("internal", "all"), "Invalid alias")
     require(
@@ -139,6 +157,8 @@ def bind(
         "Invalid GitHub repository",
     )
     validate_members(me, peers, local_agents)
+    if transport is not None:
+        validate_transport(transport)
     sid = store_id or generate_id()
     home = location(sid)
     path = config()
@@ -166,6 +186,8 @@ def bind(
             "peers": peers,
             "enabled": True,
         }
+        if transport is not None:
+            box["transport"] = dict(transport)
         home.mkdir(parents=True, mode=0o700)
         store = ExternalStore(home, node="local")
         store.init()

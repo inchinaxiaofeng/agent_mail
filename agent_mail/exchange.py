@@ -1,4 +1,6 @@
-"""Append-only Git transport. Never check out a peer tree or stage a home directory."""
+"""Append-only mailbox sync engine and Git bare transport."""
+
+from __future__ import annotations
 
 import hashlib
 import http.client
@@ -16,6 +18,13 @@ from .ids import sanitize_token
 from .mailboxes import ID, get, reply_scope, require, senders, team
 from .models import MESSAGE_TYPES, Message
 from .store import ValidationError
+from .transport import (
+    SyncResult,
+    content_digest,
+    get_transport,
+    transport_kind,
+    verify_digest,
+)
 
 META = ".agent_mail.json"
 
@@ -75,13 +84,15 @@ def private(box, *, credential=None):
         ) from None
 
 
-class Exchange:
+class GitBareTransport:
+    """Append-only Git bare repository transport. Never check out a peer tree."""
+
+    digest_scheme = "git-sha1"
+
     def __init__(self, box, store):
         self.box, self.store = box, store
-        self.url = "git@github.com:" + box["repository"] + ".git"
+        self.url = "git@github.com:" + box.get("repository", "") + ".git"
         self.cache = store.tmp_dir / "objects.git"
-        self.queue = store.tmp_dir / "outbox.json"
-        self.anchor = store.tmp_dir / "verified.json"
 
     def retry_at(self):
         # A different credential has its own quota. Never cache a successful privacy check.
@@ -98,6 +109,9 @@ class Exchange:
             raise VisibilityRateLimit(until)
         return until
 
+    def check_backoff(self):
+        return self._check_backoff()
+
     def _check_private(self):
         until = self._check_backoff()
         path = self.cache.parent / "visibility-retry.json"
@@ -110,6 +124,15 @@ class Exchange:
             raise
         if until:
             path.unlink(missing_ok=True)
+
+    def check_access(self):
+        self._check_private()
+
+    def prepare_local(self):
+        require(not self.cache.is_symlink(), "Invalid git cache")
+        self.cache.mkdir(mode=0o700, exist_ok=True)
+        if not (self.cache / "HEAD").exists():
+            self.git("init", "--bare")
 
     def git(self, *args, data=None, binary=False):
         env = {
@@ -149,6 +172,11 @@ class Exchange:
         )
         return proc.stdout if binary else proc.stdout.decode().strip()
 
+    def check_head(self):
+        refs = self.git("ls-remote", self.url, "refs/heads/main").split()
+        require(refs, "Missing main branch")
+        return refs[0]
+
     def head(self, allow_empty=False):
         # A known mailbox must have main. Fetch it directly; an absent ref fails closed.
         if allow_empty and not self.git("ls-remote", self.url, "refs/heads/main"):
@@ -156,6 +184,12 @@ class Exchange:
             return ""
         self.git("fetch", "--no-tags", self.url, "refs/heads/main")
         return self.git("rev-parse", "FETCH_HEAD")
+
+    def fetch_head(self, *, allow_empty=False):
+        return self.head(allow_empty=allow_empty)
+
+    def verify_ancestor(self, prev_head, current_head):
+        self.git("merge-base", "--is-ancestor", prev_head, current_head)
 
     def inspect(self, head):
         files = {}
@@ -195,38 +229,19 @@ class Exchange:
         )
         return files
 
-    def validate(self, path, raw):
-        meta, body = parse_frontmatter(raw.decode())
-        m = Message.from_dict(meta, body)
-        members = [self.box["me"], *self.box["peers"]]
-        require(
-            ID.fullmatch(m.id)
-            and ID.fullmatch(m.thread_id)
-            and m.type in MESSAGE_TYPES
-            and path
-            == f"messages/{m.id}_{sanitize_token(m.from_agent)}_{sanitize_token(m.type)}.md"
-            and len(m.to) == 1
-            and (
-                (
-                    directory.address(m.from_agent)
-                    and (directory.address(m.to[0]) or directory.broadcast(m.to[0]))
-                )
-                if team(self.box)
-                else (m.from_agent in members and m.to[0] in members)
-            )
-            and m.to[0] != m.from_agent
-            and not (
-                m.cc
-                or m.plan_id
-                or ((m.refs or m.target_session) and not team(self.box))
-                or m.touched_files
-                or m.branch
-                or m.commit
-            )
-            and (not m.reply_to or ID.fullmatch(m.reply_to)),
-            "Invalid external message",
-        )
-        return m
+    def fetch_snapshot(self, head, *, prev_head="", prev_files=None):
+        return head, self.inspect(head)
+
+    def fetch_blob(self, path, expected_digest):
+        return self.git("cat-file", "blob", expected_digest, binary=True)
+
+    def cache_quarantined(self, path, expected_digest, raw):
+        # Objects are already persisted in the local bare Git object store.
+        return None
+
+    def fetch_quarantined(self, path, expected_digest):
+        require(not self.cache.is_symlink(), "Invalid git cache")
+        return self.git("cat-file", "blob", expected_digest, binary=True)
 
     def commit(self, base, add):
         self.git("read-tree", *([base] if base else ["--empty"]))
@@ -260,32 +275,102 @@ class Exchange:
             )
         return new
 
+    def bootstrap(self, manifest_raw):
+        return self.commit("", {META: manifest_raw})
+
+    def append(self, base_head, files_to_add):
+        new_head = self.commit(base_head, files_to_add)
+        verified = self.inspect(new_head)
+        added = {}
+        for path, raw in files_to_add.items():
+            expected = self.git("hash-object", "--stdin", data=raw)
+            require(verified.get(path) == expected, "Unverified push")
+            added[path] = expected
+        return new_head, verified
+
+
+class SyncEngine:
+    """Transport-agnostic append-only synchronization, signature verification, and anchor manager."""
+
+    def __init__(self, box, store, transport=None):
+        self.box = box
+        self.store = store
+        self.queue = store.tmp_dir / "outbox.json"
+        self.anchor = store.tmp_dir / "verified.json"
+        self.transport = transport if transport is not None else get_transport(box, store)
+
+    def retry_at(self):
+        return self.transport.retry_at()
+
+    def _check_backoff(self):
+        return self.transport.check_backoff()
+
+    def check_head(self):
+        return self.transport.check_head()
+
+    def fetch_quarantined(self, path, expected_digest):
+        return self.transport.fetch_quarantined(path, expected_digest)
+
+    def validate(self, path, raw):
+        meta, body = parse_frontmatter(raw.decode())
+        m = Message.from_dict(meta, body)
+        members = [self.box["me"], *self.box["peers"]]
+        require(
+            ID.fullmatch(m.id)
+            and ID.fullmatch(m.thread_id)
+            and m.type in MESSAGE_TYPES
+            and path
+            == f"messages/{m.id}_{sanitize_token(m.from_agent)}_{sanitize_token(m.type)}.md"
+            and len(m.to) == 1
+            and (
+                (
+                    directory.address(m.from_agent)
+                    and (directory.address(m.to[0]) or directory.broadcast(m.to[0]))
+                )
+                if team(self.box)
+                else (m.from_agent in members and m.to[0] in members)
+            )
+            and m.to[0] != m.from_agent
+            and not (
+                m.cc
+                or m.plan_id
+                or ((m.refs or m.target_session) and not team(self.box))
+                or m.touched_files
+                or m.branch
+                or m.commit
+            )
+            and (not m.reply_to or ID.fullmatch(m.reply_to)),
+            "Invalid external message",
+        )
+        return m
+
     def run(self, pull_only=False, bootstrap=False):
         pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
         # A writer checks immediately before push in commit(). Read-only syncs
         # check before fetch. Staged SSH data stays private until checked.
         deferred = not pull_only and (bootstrap or bool(pending))
         if deferred:
-            self._check_backoff()
+            self.transport.check_backoff()
         else:
-            self._check_private()
-        require(not self.cache.is_symlink(), "Invalid git cache")
-        self.cache.mkdir(mode=0o700, exist_ok=True)
-        if not (self.cache / "HEAD").exists():
-            self.git("init", "--bare")
-        head = self.head(allow_empty=bootstrap and not self.anchor.exists())
+            self.transport.check_access()
+        self.transport.prepare_local()
+        head = self.transport.fetch_head(allow_empty=bootstrap and not self.anchor.exists())
         prev = json.loads(self.anchor.read_text()) if self.anchor.exists() else {}
         if prev:
             require(head, "Remote history lost")
-            self.git("merge-base", "--is-ancestor", prev["head"], head)
+            self.transport.verify_ancestor(prev["head"], head)
         created = not head
         if created:
             require(
                 bootstrap and not pull_only,
                 "Empty repository. Owner must initialize first",
             )
-            head = self.commit("", {META: self.store.meta_path.read_bytes()})
-        files = self.inspect(head)
+            head = self.transport.bootstrap(self.store.meta_path.read_bytes())
+        head, files = self.transport.fetch_snapshot(
+            head,
+            prev_head=prev.get("head", ""),
+            prev_files=prev.get("files") if prev else None,
+        )
         for p, sha in prev.get("files", {}).items():
             require(files.get(p) == sha, "Published data changed or removed")
         local, incoming, add, ids = {}, {}, {}, {}
@@ -296,15 +381,9 @@ class Exchange:
             if path == META:
                 continue
             if path in local:
-                require(
-                    hashlib.sha1(
-                        b"blob " + str(len(local[path])).encode() + b"\0" + local[path]
-                    ).hexdigest()
-                    == sha,
-                    "Local conflict",
-                )
+                require(verify_digest(local[path], sha), "Local conflict")
             else:
-                incoming[path] = self.git("cat-file", "blob", sha, binary=True)
+                incoming[path] = self.transport.fetch_blob(path, sha)
         # Keep unsigned remote mail out of the local inbox, roster, reply graph
         # and verified-file index. Never downgrade an existing or local file.
         unsigned = {}
@@ -314,6 +393,7 @@ class Exchange:
             m = self.validate(path, raw)
             if team(self.box) and path in incoming and not m.refs and path not in prev.get("files", {}):
                 unsigned[path] = files[path]
+                self.transport.cache_quarantined(path, files[path], raw)
                 continue
             require(m.id not in ids, "Duplicate message ID")
             ids[m.id] = m
@@ -351,20 +431,21 @@ class Exchange:
             )
         require(get(self.box["alias"]) == self.box, "Mailbox changed")
         if add and not pull_only:
-            head = self.commit(head, add)
-            verified = self.inspect(head)
+            head, appended = self.transport.append(head, add)
+            merged = dict(files)
+            merged.update(appended)
             require(
-                all(verified.get(p) == sha for p, sha in files.items())
+                all(merged.get(p) == sha for p, sha in files.items())
                 and all(
-                    verified.get(p) == self.git("hash-object", "--stdin", data=raw)
+                    merged.get(p) == content_digest(raw, scheme=self.transport.digest_scheme)
                     for p, raw in add.items()
                 ),
                 "Unverified push",
             )
-            files = verified
+            files = merged
         elif deferred and not created:
             # A prior push may have succeeded despite a lost acknowledgement.
-            self._check_private()
+            self.transport.check_access()
         for path, sha in unsigned.items():
             # Verified history is still immutable. An unsigned remote may
             # later acquire a real signature; re-evaluate it on the next pull.
@@ -373,8 +454,14 @@ class Exchange:
         for path, raw in incoming.items():
             self.store._atomic_write_text(self.store.home / path, raw.decode())
         self.store._atomic_write_json(
-            self.anchor, {"head": head, "files": files, "keys": keys, "verified_store": self.box["store_id"],
-                          "unsigned": unsigned}
+            self.anchor,
+            {
+                "head": head,
+                "files": files,
+                "keys": keys,
+                "verified_store": self.box["store_id"],
+                "unsigned": unsigned,
+            },
         )
         remaining = (
             {p.split("/")[1][:26]: digest(raw) for p, raw in add.items()}
@@ -382,11 +469,50 @@ class Exchange:
             else {}
         )
         self.store._atomic_write_json(self.queue, remaining)
-        return {
-            "mailbox": self.box["alias"],
-            "head": head,
-            "received": len(incoming),
-            "unsigned": len(unsigned),
-            "published": 0 if pull_only else len(add),
-            "pending": len(remaining),
-        }
+        return SyncResult(
+            mailbox=self.box["alias"],
+            head=head,
+            received=len(incoming),
+            unsigned=len(unsigned),
+            published=0 if pull_only else len(add),
+            pending=len(remaining),
+        ).to_dict()
+
+
+class Exchange(GitBareTransport):
+    """Backwards-compatible facade over SyncEngine + GitBareTransport / HttpSqliteTransport."""
+
+    def __init__(self, box, store):
+        super().__init__(box, store)
+        self.queue = store.tmp_dir / "outbox.json"
+        self.anchor = store.tmp_dir / "verified.json"
+        self._transport = (
+            get_transport(box, store) if transport_kind(box) != "git-bare" else self
+        )
+        self._engine = SyncEngine(box, store, transport=self._transport)
+
+    def retry_at(self):
+        if self._transport is not self:
+            return self._transport.retry_at()
+        return super().retry_at()
+
+    def _check_backoff(self):
+        if self._transport is not self:
+            return self._transport.check_backoff()
+        return super()._check_backoff()
+
+    def check_head(self):
+        if self._transport is not self:
+            return self._transport.check_head()
+        return super().check_head()
+
+    def fetch_quarantined(self, path, expected_digest):
+        if self._transport is not self:
+            return self._transport.fetch_quarantined(path, expected_digest)
+        return super().fetch_quarantined(path, expected_digest)
+
+    def validate(self, path, raw):
+        return self._engine.validate(path, raw)
+
+    def run(self, pull_only=False, bootstrap=False):
+        return self._engine.run(pull_only=pull_only, bootstrap=bootstrap)

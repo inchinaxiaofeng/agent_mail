@@ -263,9 +263,7 @@ def _refresh_remote(alias):
     cooling = pending and publish.retrying(store.tmp_dir, time.time())
     known_profile = False
     if verified and (not pending or cooling) and not (store.tmp_dir / "send-intent.json").exists():
-        refs = transport.git("ls-remote", transport.url, "refs/heads/main").split()
-        mb.require(refs, "Missing main branch")
-        if refs[0] != verified["head"]:
+        if transport.check_head() != verified["head"]:
             out = mb.sync(box, pull_only=True)
         elif verified.get("verified_store") == box["store_id"]:
             # A pinned key requires a verified profile in this append-only history.

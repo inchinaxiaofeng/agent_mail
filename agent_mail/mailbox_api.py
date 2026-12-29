@@ -36,6 +36,7 @@ def revision(store):
 def _quarantine(box, store, *, token=None, q="", msg_type=None):
     """Read only isolated blobs in this store's last successful local snapshot."""
     from .exchange import Exchange
+    from .transport import is_valid_digest
     from .web import _matches_search
 
     ex = Exchange(box, store)
@@ -47,10 +48,10 @@ def _quarantine(box, store, *, token=None, q="", msg_type=None):
     for path, sha in anchor.get("unsigned", {}).items():
         if token is not None and sha != token:
             continue
-        if not re.fullmatch(r"[0-9a-f]{40}", sha) or path in anchor["files"]:
+        if not is_valid_digest(sha) or path in anchor["files"]:
             continue
         try:
-            raw = ex.git("cat-file", "blob", sha, binary=True)
+            raw = ex.fetch_quarantined(path, sha)
             msg = ex.validate(path, raw)
         except (OSError, ValueError, ValidationError):
             # A missing local object must not hide other archived mail.

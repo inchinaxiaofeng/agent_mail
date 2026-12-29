@@ -91,8 +91,11 @@ def _wait(seconds):
         time.sleep(seconds)
 
 
-def _blob(raw):
-    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+def _blob(raw, box=None):
+    from .transport import content_digest, transport_kind
+
+    scheme = "sha256" if transport_kind(box) == "http-sqlite" else "git-sha1"
+    return content_digest(raw, scheme=scheme)
 
 
 class Draft(dict):
@@ -106,7 +109,7 @@ class Draft(dict):
         now = time.time()
         remaining = delay(store.tmp_dir, now)
         self.due = now + (_window(store) if remaining is None else min(remaining, WINDOW))
-        self.expected = _blob(raw)
+        self.expected = _blob(raw, store.mailbox)
         self._requests = iter(((message, ack),))
         super().__init__(mb.tag(store.mailbox, candidate.to_dict()), delivery="buffered",
                          due=self.due, queued_file=store._message_path(candidate).name,
@@ -148,7 +151,7 @@ def _approve(store, draft, guard):
                     continue
                 mb.validate_outgoing(store, msg)
                 raw = dump_frontmatter(msg.to_frontmatter(), msg.body).encode()
-                mb.require(_blob(raw) == draft.expected, "Delivery scope changed")
+                mb.require(_blob(raw, store.mailbox) == draft.expected, "Delivery scope changed")
                 if guard is not None:
                     decision = guard()
                     mb.require(decision is None or decision is True, "Delivery not approved")
@@ -213,7 +216,7 @@ def ticket(store, msg, record):
     mb.require(mid == msg["id"], "Mismatched send intent")
     raw = path.read_bytes()
     mb.require(digest(raw) == expected, "Pending message changed")
-    blob = _blob(raw)
+    blob = _blob(raw, store.mailbox)
     return dict(
         mb.tag(store.mailbox, msg),
         delivery="buffered",
