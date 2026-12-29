@@ -19,6 +19,10 @@ CLOCK = "outbox-window.json"
 
 
 def _window(store):
+    from .transport import transport_kind
+
+    if transport_kind(store.mailbox) == "http-sqlite":
+        return 0
     return min(WINDOW, TOKEN_WINDOW) if token_configured(store.mailbox) else WINDOW
 
 

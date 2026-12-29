@@ -1,6 +1,8 @@
 """Workspace membership, local role management and unattended Git transport."""
 
 import concurrent.futures
+import getpass
+import hashlib
 import json
 import os
 import re
@@ -42,6 +44,31 @@ def github_user():
     )
     mb.require(match, "Could not verify GitHub SSH identity")
     return match[1].lower()
+
+
+def _is_http_url(value):
+    return (
+        isinstance(value, str)
+        and (value.startswith("http://") or value.startswith("https://"))
+        and not value.startswith("https://github.com/")
+    )
+
+
+def _default_username():
+    raw = os.environ.get("USER") or os.environ.get("USERNAME") or getpass.getuser()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.strip().lower()).strip("-")
+    return re.sub(r"-{2,}", "-", cleaned)
+
+
+def _synthetic_repo_id(store_id):
+    return str(int(hashlib.sha256(store_id.encode("utf-8")).hexdigest()[:12], 16))
+
+
+def discover_http(endpoint, store_id, *, token=None):
+    """Read an existing HTTP+SQLite team manifest without creating local state."""
+    from .http_transport import HttpSqliteTransport
+
+    return HttpSqliteTransport.discover(endpoint, store_id, token=token)
 
 
 def discover(repository):
@@ -87,16 +114,26 @@ def mount(
     local=(),
     resume=False,
     observe=False,
+    transport=None,
+    announce=True,
 ):
     username = username.lower()
-    mb.require(
-        team.address("human@" + username) and username == github_user(),
-        "GitHub identity mismatch",
-    )
-    mb.require(
-        bool(create) != bool(store_id),
-        "Specify an existing store ID or create a fresh mailbox",
-    )
+    is_http = isinstance(transport, dict) and transport.get("kind") == "http-sqlite"
+    if is_http:
+        mb.require(team.address("human@" + username), "Invalid team username")
+        mb.require(
+            create or bool(store_id),
+            "Specify --store-id or --bootstrap to create a fresh mailbox",
+        )
+    else:
+        mb.require(
+            team.address("human@" + username) and username == github_user(),
+            "GitHub identity mismatch",
+        )
+        mb.require(
+            bool(create) != bool(store_id),
+            "Specify an existing store ID or create a fresh mailbox",
+        )
     mb.require(not (observe and create), "Read-only clients cannot create workspaces")
     me = "human@" + username
     roster = team.profile(username, [{"name": "human", "type": "human"}, *agents])
@@ -167,7 +204,16 @@ def mount(
         if not enabled:
             enabled = old.get("local_agents", [])
     else:
-        mb.bind(alias, repository, repository_id, me, peers, store_id, mounting=True)
+        mb.bind(
+            alias,
+            repository,
+            repository_id,
+            me,
+            peers,
+            store_id,
+            mounting=True,
+            transport=transport,
+        )
     box = mb.update(
         alias,
         enabled=True,
@@ -207,8 +253,13 @@ def mount(
             observe=observe,
             mounting=False,
         )
-        announcement = team.announce(box) if not observe else {"delivery": "read-only"}
-        mb.update(alias, autosync=True, auto_profile=not observe)
+        should_announce = not observe and bool(announce)
+        announcement = (
+            team.announce(box)
+            if should_announce
+            else {"delivery": "read-only" if observe else "skipped"}
+        )
+        mb.update(alias, autosync=True, auto_profile=should_announce)
     except Exception:
         # Never leave a partially enrolled account writable. Retrying also retains
         # the original sender list for any previously queued messages.
@@ -585,15 +636,31 @@ def cli(sub, common):
         "team", parents=[common], help="Manage account-qualified team mailboxes"
     )
     ops = root.add_subparsers(dest="operation", required=True)
-    ops.add_parser("discover").add_argument("repository")
+    discover_cmd = ops.add_parser("discover")
+    discover_cmd.add_argument(
+        "repository", nargs="?", default=None, help="GitHub owner/repo or HTTP endpoint URL"
+    )
+    discover_cmd.add_argument("--endpoint", default=None, help="HTTP+SQLite server endpoint URL")
+    discover_cmd.add_argument("--store-id", default=None, help="Store ID for HTTP+SQLite endpoint")
+    discover_cmd.add_argument(
+        "--token", default=None, help="Bearer token or env var name (e.g. AMAIL_SERVER_TOKEN)"
+    )
     mount_cmd = ops.add_parser("mount")
     mount_cmd.add_argument("alias")
-    mount_cmd.add_argument("repository")
+    mount_cmd.add_argument(
+        "repository", nargs="?", default=None, help="GitHub owner/repo or HTTP endpoint URL"
+    )
+    mount_cmd.add_argument("--endpoint", default=None, help="HTTP+SQLite server endpoint URL")
+    mount_cmd.add_argument("--store-id", dest="http_store_id", default=None, help="Store ID for HTTP+SQLite endpoint")
+    mount_cmd.add_argument(
+        "--token", default=None, help="Bearer token or env var name (e.g. AMAIL_SERVER_TOKEN)"
+    )
     mount_cmd.add_argument("--repository-id")
     mount_cmd.add_argument("--username")
-    mode = mount_cmd.add_mutually_exclusive_group(required=True)
+    mode = mount_cmd.add_mutually_exclusive_group(required=False)
     mode.add_argument("--create", action="store_true")
     mode.add_argument("--join", dest="store_id")
+    mount_cmd.add_argument("--bootstrap", action="store_true")
     mount_cmd.add_argument("--resume", action="store_true")
     mount_cmd.add_argument("--observe", action="store_true")
     mount_cmd.add_argument(
@@ -666,40 +733,102 @@ def dispatch(args):
         print(json.dumps(result))
         return int(args.action == "install" and not result.get("running"))
     if op == "discover":
-        result = discover(args.repository)
+        endpoint = args.endpoint or (args.repository if _is_http_url(args.repository) else None)
+        if endpoint:
+            mb.require(args.store_id, "Specify --store-id for HTTP endpoint discovery")
+            result = discover_http(endpoint, args.store_id, token=args.token)
+        else:
+            mb.require(args.repository, "Specify a GitHub repository or --endpoint")
+            result = discover(args.repository)
     elif op == "mount":
-        if args.store_id == "auto":
-            found = discover(args.repository)
-            for key in ("username", "repository_id"):
-                mb.require(
-                    getattr(args, key) in (None, found[key]),
-                    "Repository or account mismatch",
-                )
-            args.repository, args.store_id = found["repository"], found["store_id"]
-            args.username, args.repository_id = (
-                found["username"],
-                found["repository_id"],
-            )
-        mb.require(
-            args.username and args.repository_id,
-            "Specify --username and --repository-id or use --join auto",
-        )
+        endpoint = args.endpoint or (args.repository if _is_http_url(args.repository) else None)
         specs = [
             {"name": s.partition("=")[0], "type": s.partition("=")[2]}
             for s in args.agent
         ]
-        result = mount(
-            args.alias,
-            args.repository,
-            args.repository_id,
-            args.username,
-            args.store_id,
-            create=args.create,
-            agents=specs,
-            local=args.local,
-            resume=args.resume,
-            observe=args.observe,
-        )
+        if endpoint:
+            from .http_transport import parse_http_token
+
+            is_create = bool(args.bootstrap or args.create)
+            join_mode = args.store_id
+            mb.require(
+                join_mode in (None, "auto", "none") or bool(mb.ID.fullmatch(join_mode)),
+                "Invalid --join value",
+            )
+            store_id = args.http_store_id or (
+                join_mode if join_mode not in (None, "auto", "none") else None
+            )
+            if is_create:
+                store_id = store_id or mb.generate_id()
+                repo = (
+                    args.repository
+                    if args.repository and not _is_http_url(args.repository)
+                    else f"http-sqlite/{store_id.lower()}"
+                )
+                repo_id = args.repository_id or _synthetic_repo_id(store_id)
+            else:
+                mb.require(store_id, "Specify --store-id for HTTP endpoint mount")
+                found = discover_http(endpoint, store_id, token=args.token)
+                repo = (
+                    args.repository
+                    if args.repository and not _is_http_url(args.repository)
+                    else found["repository"]
+                )
+                repo_id = args.repository_id or found["repository_id"]
+            username = (args.username or _default_username()).lower()
+            transport = {
+                "kind": "http-sqlite",
+                "endpoint": endpoint.rstrip("/"),
+                **parse_http_token(args.token),
+            }
+            result = mount(
+                args.alias,
+                repo,
+                repo_id,
+                username,
+                store_id,
+                create=is_create,
+                agents=specs,
+                local=args.local,
+                resume=args.resume,
+                observe=args.observe,
+                transport=transport,
+                announce=(join_mode != "none"),
+            )
+        else:
+            mb.require(args.repository, "Specify a GitHub repository or --endpoint")
+            mb.require(
+                args.create or args.store_id,
+                "Specify --create or --join",
+            )
+            if args.store_id == "auto":
+                found = discover(args.repository)
+                for key in ("username", "repository_id"):
+                    mb.require(
+                        getattr(args, key) in (None, found[key]),
+                        "Repository or account mismatch",
+                    )
+                args.repository, args.store_id = found["repository"], found["store_id"]
+                args.username, args.repository_id = (
+                    found["username"],
+                    found["repository_id"],
+                )
+            mb.require(
+                args.username and args.repository_id,
+                "Specify --username and --repository-id or use --join auto",
+            )
+            result = mount(
+                args.alias,
+                args.repository,
+                args.repository_id,
+                args.username,
+                args.store_id,
+                create=args.create,
+                agents=specs,
+                local=args.local,
+                resume=args.resume,
+                observe=args.observe,
+            )
     else:
         box = mb.get(args.alias)
         mb.require(mb.team(box), "Select a team workspace")

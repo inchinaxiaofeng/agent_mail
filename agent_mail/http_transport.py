@@ -6,13 +6,16 @@ import base64
 import http.client
 import json
 import os
+import re
+import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
 from . import team as directory
-from .mailboxes import require, team
+from .mailboxes import ID, require, team
 from .store import ValidationError
 from .transport import (
     RemoteBlob,
@@ -23,6 +26,20 @@ from .transport import (
 
 META = ".agent_mail.json"
 MAX_BLOB_SIZE = 262144
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def parse_http_token(token_arg: Optional[str]) -> Dict[str, str]:
+    """Resolve a CLI --token value into either an env var ref (auth_ref) or inline token."""
+    if not token_arg:
+        return {}
+    if token_arg.startswith("env:"):
+        ref = token_arg[4:]
+        require(bool(_ENV_NAME_RE.fullmatch(ref)), "Invalid token env reference")
+        return {"auth_ref": ref}
+    if _ENV_NAME_RE.fullmatch(token_arg) and token_arg in os.environ:
+        return {"auth_ref": token_arg}
+    return {"token": token_arg}
 
 
 class HttpSqliteTransport:
@@ -58,6 +75,66 @@ class HttpSqliteTransport:
         self.quarantine_dir: Path = store.tmp_dir / "quarantine"
         self.last_generation: str = ""
         self.last_delta_paths: Optional[Dict[str, str]] = None
+
+    @classmethod
+    def discover(
+        cls,
+        endpoint: str,
+        store_id: str,
+        *,
+        token: Optional[str] = None,
+        timeout: float = 15.0,
+    ) -> Dict[str, Any]:
+        """Read an existing HTTP+SQLite store manifest without creating local state."""
+        require(
+            isinstance(endpoint, str)
+            and (endpoint.startswith("http://") or endpoint.startswith("https://")),
+            "Expected an http:// or https:// endpoint",
+        )
+        require(
+            isinstance(store_id, str) and bool(ID.fullmatch(store_id)),
+            "Invalid store ID",
+        )
+        clean_endpoint = endpoint.rstrip("/")
+        cfg: Dict[str, Any] = {
+            "kind": "http-sqlite",
+            "endpoint": clean_endpoint,
+            **parse_http_token(token),
+        }
+        dummy_store = SimpleNamespace(tmp_dir=Path(tempfile.gettempdir()))
+        transport = cls({"store_id": store_id, "transport": cfg}, dummy_store, timeout=timeout)
+        try:
+            status, headers, raw = transport._request(
+                "GET", transport._store_prefix() + "/manifest"
+            )
+        finally:
+            transport.close()
+        require(status == 200, f"Remote mailbox not found ({status})")
+        require(len(raw) < 16384, "Oversize mailbox manifest")
+        digest = content_digest(raw, scheme="sha256")
+        hdr_digest = headers.get("x-amail-digest")
+        if hdr_digest:
+            require(hdr_digest == digest, "Manifest digest mismatch")
+        manifest = json.loads(raw.decode("utf-8"))
+        require(
+            isinstance(manifest, dict)
+            and manifest.get("external") is True
+            and manifest.get("addressing") in directory.MODES
+            and str(manifest.get("repository_id", "")).isdigit()
+            and manifest.get("store_id") == store_id,
+            "Not a team mailbox store",
+        )
+        return {
+            "transport": "http-sqlite",
+            "endpoint": clean_endpoint,
+            "store_id": store_id,
+            "repository": f"http-sqlite/{store_id.lower()}",
+            "repository_id": str(manifest["repository_id"]),
+            "addressing": manifest["addressing"],
+            "head": headers.get("x-amail-head", "0"),
+            "store_generation": headers.get("x-amail-generation", ""),
+            "manifest": manifest,
+        }
 
     def _auth_headers(self) -> Dict[str, str]:
         token = None

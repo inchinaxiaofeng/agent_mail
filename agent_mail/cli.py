@@ -583,6 +583,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--message", "-m", dest="commit_message", default=None, help="Commit message")
     p_sync.add_argument("--pull-only", action="store_true", help="Commit and pull without pushing")
 
+    # server
+    p_server = sub.add_parser(
+        "server",
+        parents=[common],
+        help="Start the non-Git HTTP+SQLite WAL team mailbox server",
+    )
+    p_server.add_argument(
+        "--db",
+        default=None,
+        help="Path to SQLite database file (default: ~/.agent_mail_server/mailboxes.sqlite3)",
+    )
+    p_server.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
+    p_server.add_argument("--port", type=int, default=8765, help="Bind TCP port (default: 8765)")
+    p_server.add_argument(
+        "--token",
+        default=None,
+        help="Optional bearer token (default: AMAIL_SERVER_TOKEN env var)",
+    )
+    p_server.add_argument("--verbose", action="store_true", help="Enable HTTP access logs")
+
     # web
     p_web = sub.add_parser("web", parents=[common], help="Start the local Web UI & REST API server")
     p_web.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
@@ -984,6 +1004,16 @@ def _dispatch(args: argparse.Namespace) -> int:
         else:
             print(issue_room.render(result))
         return 0
+    if args.command == "server":
+        from . import http_server
+
+        db_path = args.db or str(Path.home() / ".agent_mail_server" / "mailboxes.sqlite3")
+        srv_argv = ["--db", db_path, "--host", args.host, "--port", str(args.port)]
+        if args.token is not None:
+            srv_argv.extend(["--token", args.token])
+        if args.verbose:
+            srv_argv.append("--verbose")
+        return http_server.main(srv_argv)
     store = MailStore(home=home, node=node)
 
     def _emit_json(data: Any) -> None:
