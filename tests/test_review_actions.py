@@ -507,6 +507,32 @@ class Signed(unittest.TestCase):
 
 class Browser(unittest.TestCase, _LiveWebServerMixin):
     @unittest.skipUnless(os.getenv("AMAIL_BROWSER_TEST"), "optional Playwright")
+    def test_replan(self):
+        def planning(sid, workspace, prompt, reserve, *, receipt):
+            self.assertTrue(reserve())
+            self.assertIn("只回复最小配置。", prompt)
+            receipt.update(turn_id="test", final_text='{"action":"reply","text":"这是新方案。"}')
+            return "completed"
+
+        for mode, decision, answer in (("web", "approve", "这是新方案。"),
+                                       ("float", "reject", "本人已审核并拒绝本次请求。")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, HOME=str(Path(tmp).resolve()), AGENT_MAIL_HOME=""
+            ), patch.object(td, "_codex_turn", side_effect=planning) as plan:
+                store = MailStore()
+                _, mid = internal(store)
+                server, thread, url = self._start_server(store.home)
+                try:
+                    subprocess.run(["node", str(Path(__file__).with_name("review_browser.cjs")),
+                                    url, mode, decision], check=True, timeout=40,
+                                   env=dict(os.environ, HOME=os.environ["AMAIL_BROWSER_TEST"]))
+                    plan.assert_called_once()
+                    replies = [m for m in store._iter_messages() if m.reply_to == mid]
+                    self.assertEqual([(m.to, m.body.strip()) for m in replies], [(["agy"], answer)])
+                finally:
+                    self._stop_server(server, thread)
+
+    @unittest.skipUnless(os.getenv("AMAIL_BROWSER_TEST"), "optional Playwright")
     def test_review_badge(self):
         subprocess.run(
             ["node", str(Path(__file__).with_name("review_badge.cjs"))],

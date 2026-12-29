@@ -534,6 +534,11 @@ function deliveryControls(mail, {
       try {
         await reload();
         if (epoch !== reviewEpoch || $("modal-reviews").hidden) return;
+        if (data.planning) {
+          const current = scopes().find(s => s.id === scope.id && s.owner === scope.owner);
+          const updated = current?.reviews.find(r => r.id === row.id && r.identity === row.identity);
+          if (updated) return preview(current, updated);
+        }
         tab = done.state === "snoozed" ? "snoozed" :
           ["ignored", "handled", "covered", "follow-stopped"].includes(done.state) ? "history" : "active";
         reviews();
@@ -600,7 +605,10 @@ function deliveryControls(mail, {
       progress.textContent = "已确认完成，结论已保留。";
       return;
     }
-    if (["reviewed","ignored","snoozed","covered"].includes(state) || (state === "handled" && !row.reply)) {
+    const plan = result.proposal;
+    if (plan) {
+      // Render the actual decision below, after collecting optional tools.
+    } else if (["reviewed","ignored","snoozed","covered"].includes(state) || (state === "handled" && !row.reply)) {
       add("reopen", "恢复到待处理", () => decide("reopen"), true);
     } else if (returned || followed) {
       add("confirm", "确认完成", () => explain("确认完成", "handled"), true);
@@ -608,7 +616,7 @@ function deliveryControls(mail, {
       add("confirm", "已核实处理完成", () => explain("确认完成", "handled"), state !== "assigned");
       add("return", "核实后重新处理", () => explain("确认尚未处理，返回待处理", "open"));
     }
-    if (result.follow && !followed) {
+    if (!plan && result.follow && !followed) {
       if (state === "following") {
         add("check-follow", "刷新进度", async () => {
           const epoch = reviewEpoch;
@@ -688,7 +696,7 @@ function deliveryControls(mail, {
         editor.scrollIntoView({block:"nearest"});
       }, !router && !returned);
     }
-    if (router) {
+    if (router && !plan) {
       const action = routeBack ? "打回 Router 继续处理" : followup ? "另交 Router 跟进" : "交给 Router";
       add("route", action, () => {
         const input = element("textarea");
@@ -731,14 +739,14 @@ function deliveryControls(mail, {
         editor.scrollIntoView({block:"nearest"});
       }, !routeBack);
     }
-    if (followed || (returned && !priorRouter && result.can_rework)) add("rework", "打回原会话继续处理", rework);
-    if (returned) add("return", "仅返回待处理", () => explain("返回待处理", "open"));
+    if (!plan && (followed || (returned && !priorRouter && result.can_rework))) add("rework", "打回原会话继续处理", rework);
+    if (!plan && returned) add("return", "仅返回待处理", () => explain("返回待处理", "open"));
     if (result.owners?.length && !followed) offerFollow();
     if (actionable || state === "assigned") {
-      if (row.informational && state !== "assigned") {
+      if (!plan && row.informational && state !== "assigned") {
         add("seen", "已知悉，无需回复", () => decide("ignore", {note:"已查看答复，无需继续回复。"}), !router);
       }
-      if (!row.reply) add("reply", router || row.routed ? "直接回复 " + row.from : returned ? "核对后发送" : "回复", () => {
+      if (!plan && !row.reply) add("reply", router || row.routed ? "直接回复 " + row.from : returned ? "核对后发送" : "回复", () => {
         const input = element("textarea");
         input.maxLength = 32000;
         input.rows = 5;
@@ -788,7 +796,7 @@ function deliveryControls(mail, {
         });
       });
     }
-    if (actionable && !row.reply) {
+    if (actionable && !row.reply && (!plan || result.targets?.length)) {
       add("assign", "转交会话", () => {
         const select = element("select");
         select.add(new Option("请选择已登记的会话", ""));
@@ -800,7 +808,7 @@ function deliveryControls(mail, {
       if (!router && !result.targets?.length) progress.textContent += " 当前没有符合权限的已登记会话。";
     }
     if (actionable) {
-      if (!row.informational) add("ignore", "无需回复", () => explain("确认无需回复"));
+      if (!plan && !row.informational) add("ignore", "无需回复", () => explain("确认无需回复"));
       add("later", "稍后处理", () => {
         const select = element("select");
         for (const [minutes, text] of [[5,"5 分钟"], [15,"15 分钟"], [60,"1 小时"], [240,"4 小时"], [1440,"24 小时"]]) {
@@ -810,6 +818,73 @@ function deliveryControls(mail, {
         form("到时重新显示在待审中。关闭应用后，下次打开时提醒。", select,
           "设置提醒", minutes => decide("later", {minutes:Number(minutes)}));
       });
+    }
+    if (plan) {
+      const extras = element("details", "review-tools");
+      const tools = element("div", "review-actions");
+      tools.append(...actions.children);
+      extras.append(element("summary", "", "其他操作"), tools);
+      const planner = result.router?.session && result.router;
+      const address = row.identity + " → " + row.from;
+      const send = (resolution, body) => decide("reply", {resolution, body, confirm:true,
+        from_agent:row.identity, to:row.from, reply_to:row.id});
+      const replan = instruction => decide("assign", {planning:true, instruction,
+        session:planner.session, confirm:true, work:false});
+      const ignore = () => decide("ignore", {resolution:"ignore", confirm:true});
+      const box = $("review-feedback");
+      function present(action, text) {
+        actions.replaceChildren();
+        extras.open = false;
+        editor.hidden = true;
+        actions.hidden = false;
+        const sending = action === "reply" || action === "manual";
+        const process = action === "process";
+        const compose = action === "plan" && !planner;
+        if (sending || process || (action === "close" && feedback?.proposal)) {
+          const header = element("strong", "", sending ? "拟回信 · " + address :
+            process ? "交给 Router · " + (plan.work ? "允许修改项目文件" : "只读") : "本机办结");
+          box.replaceChildren(header, element("pre", "review-summary", text));
+          box.hidden = false;
+        }
+        progress.replaceChildren(element("div", "", sending ? (row.reply ? "此前已回复。同意后追加上方回信。" : "同意后发送上方回信。") :
+          process ? (planner ? "同意后执行上方方案。" : "Router 暂不可用，请检查登记。") :
+          action === "close" ? text : compose ? "请先写回信，核对后点同意。" :
+          "同意后请 Router 拟方案，方案会回到这里等你确认。"));
+        progress.append(element("div", "delivery-hint", "拒绝会回复 " + row.from + "「" + result.rejection + "」"));
+        const manual = () => {
+          const input = element("textarea");
+          input.maxLength = 32000;
+          input.rows = 5;
+          input.value = sending ? text : "";
+          form("写回信 · " + address, input, "预览回信", value => present("manual", value.trim()));
+        };
+        add("ignore", "忽略", ignore);
+        add("approve", "同意", () => {
+          if (sending) return send(action === "reply" ? "approve" : "manual", text);
+          if (process) return decide("route", {session:planner.session, confirm:true, work:plan.work, instruction:text});
+          if (action === "close") return decide("ignore", {resolution:"close", confirm:true});
+          if (planner) return replan(text);
+          manual();
+        }, true);
+        $("review-approve").disabled = process && !planner;
+        add("reject", "拒绝", () => send("reject", result.rejection));
+        add("correct", "纠正", () => {
+          if (!planner) return result.can_rework ? rework() : manual();
+          const input = element("textarea");
+          input.rows = 3;
+          input.maxLength = 2000;
+          input.placeholder = "例如，只回复最小配置和启动命令，控制在 150 字内。";
+          form("怎么改？新方案等你同意后再执行。", input, "重新规划", value => replan(value.trim()));
+          editor.scrollIntoView({block:"nearest"});
+        });
+        tools.querySelector("#review-write")?.remove();
+        if (!compose && (planner || result.can_rework)) {
+          add("write", "自己写回信", manual);
+          tools.append($("review-write"));
+        }
+        if (tools.childElementCount) actions.append(extras);
+      }
+      present(plan.action, plan.text);
     }
     $("review-back").focus();
   }

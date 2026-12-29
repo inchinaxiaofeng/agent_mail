@@ -239,6 +239,10 @@
 
 #modal-reviews .modal-body { overflow-wrap: anywhere; }
 .review-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+#review-reject { color: var(--danger, #b83238); }
+.review-tools { flex-basis: 100%; font-size: 13px; color: var(--text-secondary); }
+.review-tools summary { cursor: pointer; width: fit-content; }
+.review-tools[open] summary { margin-bottom: 8px; }
 #review-tabs { margin-bottom: 12px; }
 #review-tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 #review-tabs #review-refresh { margin-left: auto; }

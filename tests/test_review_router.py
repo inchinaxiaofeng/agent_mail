@@ -58,6 +58,65 @@ class Team(Route, unittest.TestCase):
     def post(self, data):
         return self.live.web(**data)
 
+    def test_correct_then_approve_once(self):
+        self.plan = "旧方案"
+        old = self.run_order(self.order())
+        self.assertEqual(self.preview(old)["proposal"]["text"], self.plan)
+        self.plan = json.dumps(dict(action="reply", text="按新要求回答。"))
+        data = dict(self.order(old, work=False), action="review-assign", planning=True)
+        with self.assertRaises(ValidationError):
+            self.post(dict(data, work=True))
+        row = self.run_order(data)
+        self.assertIn("旧方案", self.prompts[-1])
+        self.assertFalse(row["reply"])
+        self.worker.assert_not_called()
+        answer = self.preview(row)["proposal"]
+        self.assertEqual(answer, json.loads(self.plan))
+        send = dict(actions.reply(row), resolution="approve", body=answer["text"])
+        for patch in (dict(body="旧方案"), dict(to="wrong"), dict(confirm=False)):
+            with self.assertRaises(ValidationError):
+                self.post(dict(send, **patch))
+        self.assertEqual(self.post(send)["receipt"], "verified")
+        with self.assertRaises(ValidationError):
+            self.post(send)
+        self.assertFalse(web_reviews.reviews(self.store))
+        self.assertEqual([m.body.strip() for m in self.store._iter_messages()
+                          if m.reply_to == row["id"]], [answer["text"]])
+
+    def test_reject_after_receipt_and_ignore(self):
+        row, = web_reviews.reviews(self.store)
+        self.post(dict(actions.reply(row), body="OK"))
+        row, = web_reviews.lists(self.store)[1]
+        row = self.run_order(self.order(row))
+        preview = self.preview(row)
+        self.assertEqual(preview["proposal"]["action"], "close")
+        send = dict(actions.reply(row), resolution="reject", body=preview["rejection"])
+        with self.assertRaises(ValidationError):
+            self.post(dict(send, body="OK"))
+        result = self.post(send)
+        self.assertEqual(result["state"], "handled")
+        self.assertNotEqual(row["reply"], result["reply"])
+        row, = web_reviews.lists(self.store)[1]
+        self.assertEqual(row["reply"], result["reply"])
+        row = self.run_order(self.order(row))
+        self.post(dict(actions.fields(row), action="review-ignore", resolution="ignore", confirm=True))
+        self.assertEqual(web_reviews.lists(self.store)[1][0]["state"], "ignored")
+        self.assertCountEqual([m.body.strip() for m in self.store._iter_messages()
+                               if m.reply_to == row["id"]], ["OK", "本人已审核并拒绝本次请求。"])
+
+    def test_planning_never_dispatches(self):
+        invalid = self.run_order(dict(self.order(work=False), action="review-assign", planning=True))
+        self.assertEqual(invalid["state"], "failed")
+        tasks = self.plan
+        self.plan = json.dumps(dict(action="process", text="请检查并修改文档", work=True))
+        row = self.run_order(dict(self.order(invalid, work=False), action="review-assign", planning=True))
+        self.worker.assert_not_called()
+        proposal = self.preview(row)["proposal"]
+        self.assertEqual(proposal, json.loads(self.plan))
+        self.plan = tasks
+        self.run_order(dict(self.order(row, work=proposal["work"]), instruction=proposal["text"]))
+        self.assertEqual(self.worker.call_count, 2)
+
     def test_signed_multi_project_and_followup(self):
         row, = web_reviews.reviews(self.store)
         self.assertEqual(self.preview(row)["router"]["session"], "hub")
@@ -94,6 +153,24 @@ class Team(Route, unittest.TestCase):
         active, history = web_reviews.lists(self.store)
         self.assertFalse(active)
         self.assertEqual(self.preview(history[0])["feedback"]["session"], "hub")
+
+    def test_old_ack_does_not_block_new_answer(self):
+        row, = web_reviews.reviews(self.store)
+        self.post(dict(actions.reply(row), body="OK"))
+        row, = web_reviews.lists(self.store)[1]
+        self.plan = "OK"
+        row = self.run_order(self.order(row))
+        self.assertEqual(self.preview(row)["proposal"]["action"], "close")
+        self.plan = "这是完整答复"
+        row = self.run_order(self.order(row))
+        self.assertEqual(self.preview(row)["proposal"]["action"], "reply")
+        send = dict(actions.reply(row), resolution="approve", body=self.plan)
+        with patch("agent_mail.publish.finish", side_effect=TimeoutError):
+            result = self.post(send)
+        self.assertEqual(result["state"], "pending")
+        pending, = web_reviews.reviews(self.store)
+        self.assertEqual((pending["state"], pending["reply"]), ("pending", result["reply"]))
+        self.assertIsNone(self.preview(pending)["proposal"])
 
     def test_existing_verified_reply_does_not_close_new_job(self):
         row, = web_reviews.reviews(self.store)

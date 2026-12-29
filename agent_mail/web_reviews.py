@@ -243,7 +243,7 @@ def resolved_ids(store, identity, messages):
     return resolved
 
 
-def _entries(store):
+def _entries(store, *, decisions=False):
     box = getattr(store, "mailbox", None)
     rows = _deliveries(store, box)
     if not rows:
@@ -302,10 +302,16 @@ def _entries(store):
         state = last.get("state", "reviewed" if old else "open")
         key = mid, identity, msg.thread_id, msg.from_agent
         reply = direct.get(key)
+        # A prior acknowledgement cannot prove delivery of this decision.
+        if last.get("resolution"):
+            sent = messages.get(last.get("reply"))
+            reply = sent.id if (sent and sent.reply_to == mid and sent.from_agent == identity
+                                and sent.thread_id == msg.thread_id and sent.to == [msg.from_agent]
+                                and not sent.cc) else None
         receipt = ""
         if reply:
             if not box and local_receipts is None:
-                local_receipts = _internal_receipts(store, set(direct.values()))
+                local_receipts = _internal_receipts(store, {m.id for m in messages.values() if m.reply_to})
             receipt = "verified" if box else local_receipts.get(reply, "pending")
             # A sent reply and a private assignment are separate receipts.
             # An existing "OK" must not swallow an in-flight follow-up.
@@ -319,7 +325,7 @@ def _entries(store):
                 state = last["state"] if last.get("routed") else "handled"
             elif not last.get("routed"):
                 state = "pending"
-        elif key in queued:
+        elif key in queued and (not last.get("resolution") or queued[key] == last.get("reply")):
             state, reply, receipt = "pending", queued[key], "pending"
         elif state == "covered":
             reply = last["reply"]
@@ -337,6 +343,7 @@ def _entries(store):
             state = "closed"
         # The inbox cursor and a mail receipt do not settle an approved task.
         if (last.get("task") or last.get("routed") or last.get("confirmed")
+                or (last.get("resolution") and not last.get("reply"))
                 or last.get("state") in ("assigning", "assigned", "awaiting")
                 or (last.get("target") and last["state"] in ("open", "failed", "uncertain"))):
             state = last["state"]
@@ -379,6 +386,8 @@ def _entries(store):
             item["question"] = follow["task"]["question"]
             item["next_check"] = follow["task"]["due"]
         item["from"] = msg.from_agent
+        if decisions:
+            item["proposal"] = _decision(item, events, messages.get(reply))
         yield item, msg, path, events, row
 
 
@@ -416,7 +425,7 @@ def _last_feedback(events):
 
 
 def _lookup(store, body):
-    for entry in _entries(store):
+    for entry in _entries(store, decisions=True):
         item = entry[0]
         if (
             item["store_id"] == body.get("store_id")
@@ -437,7 +446,34 @@ def _note(body):
     return note.strip()
 
 
-def _reply(store, item, msg, path, body):
+REJECTION = "本人已审核并拒绝本次请求。"
+
+
+def _decision(item, events, previous):
+    if item["state"] not in ("open", "failed", "later", "due") and not item["has_result"]:
+        return None
+    feedback = _last_feedback(events) if item["state"] == "assigned" else None
+    if feedback and feedback.get("proposal") and feedback["proposal"]["action"] != "reply":
+        return feedback["proposal"]
+    if feedback and not feedback.get("truncated"):
+        draft = feedback.get("draft")
+        # A standalone Router answer is presented in full for explicit approval.
+        # Project reports and private worker notes never become email drafts.
+        if (not draft and feedback.get("projects") == [] and feedback.get("summary")
+                and not feedback["summary"].startswith("无法核实 Router")):
+            draft = feedback["summary"]
+        if draft:
+            if previous and previous.body.strip() == draft.strip():
+                return {"action": "close", "text": "已发送相同回复，同意后办结。"}
+            return {"action": "reply", "text": draft}
+    if item["reply"]:
+        return {"action": "close", "text": "已有回复，同意后办结，不重复发送。"}
+    if item["has_result"] or item["informational"]:
+        return {"action": "close", "text": "同意后保留结论并办结。"}
+    return {"action": "plan", "text": "请根据原信拟定处理方案。能直接回答时，拟好完整回信。"}
+
+
+def _reply(store, item, msg, path, body, resolution=None):
     from . import publish
 
     text = body.get("body")
@@ -468,7 +504,9 @@ def _reply(store, item, msg, path, body):
                 )
                 return {"state": "uncertain", "reply": existing}
         pending_task = {"during_route": item["routed"]}
-        if item["has_result"] and not item["routed"]:
+        if resolution:
+            pending_task = {"resolution": resolution}
+        elif item["has_result"] and not item["routed"]:
             pending_task["during_handoff"] = True
         _record(store, path, "sending", **pending_task)
         try:
@@ -500,7 +538,7 @@ def _reply(store, item, msg, path, body):
         receipt = "pending"
     state = "handled" if receipt in ("local", "verified", "cached") else "pending"
     _record(store, path, state, reply=sent["id"], receipt=receipt, **pending_task)
-    if state == "handled" and (item["routed"] or item["has_result"]):
+    if not resolution and state == "handled" and (item["routed"] or item["has_result"]):
         state = item["state"]
     return {"state": state, "reply": sent["id"], "receipt": receipt}
 
@@ -548,6 +586,8 @@ def review_action(store, body):
             answers = list(_other_answers(inbox, msg, item["identity"]))
         return {
             "answers": answers,
+            "proposal": item["proposal"],
+            "rejection": REJECTION,
             "body": msg.body,
             "events": trail,
             "feedback": _last_feedback(events),
@@ -566,6 +606,25 @@ def review_action(store, body):
     with _file_lock(lock):
         item, msg, path, events, row = _lookup(store, body)
         state = item["state"]
+        if "resolution" in body:
+            plan = item["proposal"]
+            resolution = body["resolution"]
+            mb.require(plan and body.get("confirm") is True, "请先核对当前方案。")
+            if action == "review-ignore" and resolution == "close":
+                mb.require(plan["action"] == "close", "请确认当前办结方案。")
+                _record(store, path, "handled", confirmed=True, note="本人同意办结。")
+                return {"state": "handled"}
+            if action == "review-ignore" and resolution == "ignore":
+                _record(store, path, "ignored", resolution=resolution, note="已忽略，保留原信。")
+                return {"state": "ignored"}
+            mb.require(action == "review-reply" and resolution in ("approve", "reject", "manual"),
+                       "请核对本次操作。")
+            if resolution == "reject":
+                mb.require(body.get("body") == REJECTION, "请核对拒绝回信。")
+            elif resolution == "approve":
+                mb.require(plan["action"] == "reply" and body.get("body") == plan["text"],
+                           "回信方案已变化，请重新核对。")
+            return _reply(store, item, msg, path, body, resolution)
         if action == "review-follow":
             return follow.approve(store, item, msg, events, path, body)
         if action == "review-stop-follow":
@@ -644,14 +703,20 @@ def review_action(store, body):
                 note="已核对同一对话中的回复。",
             )
             return {"state": "covered", "reply": match["id"]}
-        if action == "review-route":
+        # Planning is a read-only assignment, including in older Float clients.
+        planning = action == "review-assign" and body.get("planning") is True
+        if action == "review-route" or planning:
             mb.require(review_router.available(item), "请先核对已有处理记录。")
+            if planning:
+                mb.require(body.get("work") is False, "重新规划时只能只读。")
+                body = {k: v for k, v in body.items() if k != "planning"}
             reg = review_router.validate(store, msg, row, body)
+            reg["planning"] = planning
             reg["context"] = review_router.context(events)
             number = _record(
                 store, path, "assigning", routed=True, target=reg["session"],
                 grant=reg["grant"], instruction=reg["instruction"], work=reg["work"],
-                progress="Router 正在处理。",
+                progress="正在重新规划，完成后等你确认。" if planning else "Router 正在处理。",
             )
             worker = Thread(target=review_router.route,
                             args=(store, item, msg, reg, path, number), daemon=True)
