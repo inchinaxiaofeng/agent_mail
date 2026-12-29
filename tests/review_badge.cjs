@@ -327,7 +327,7 @@ async function exercise(browser, float) {
   // Human instructions must stay internal. Use each surface to exercise one permission level.
   const surface = float ? "float" : "web", work = float;
   await page.evaluate(theme => document.documentElement.dataset.theme = theme, float ? "light" : "dark");
-  router = {session:"invalid", label:"本机 Codex Router"};
+  router = {session:"invalid", label:"本机 Codex Router", replies:float};
   Object.assign(transfer, {subject:"请审核两个项目的 Windows 兼容性改动", version:"ready", turn_id:null, target:null});
   await $(".toast-close").evaluateAll(buttons => buttons.forEach(b => b.click()));
   const worker = $('.review-item[data-id="worker"] .review-open');
@@ -351,7 +351,8 @@ async function exercise(browser, float) {
   assert.equal(await $("#review-input").getAttribute("maxlength"), "2000");
   assert.equal(await $("#review-route-hint").getAttribute("title"), router.session);
   assert.match(await $("#review-route-hint").innerText(), /直接答复.*复用/);
-  assert.match(await $("#review-route-limits").innerText(), /默认只读.*不会自动回信/);
+  assert.match(await $("#review-route-limits").innerText(), float ?
+    /直接回给原发件人.*仅拟稿/ : /默认只读.*不会自动回信/);
   await $("#review-input").fill("   \n ");
   assert(await $("#review-submit").isDisabled());
   await $("#review-input").fill("只给 Router 的内容");

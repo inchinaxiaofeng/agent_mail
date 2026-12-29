@@ -319,6 +319,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # reply
     p_reply = sub.add_parser("reply", parents=[common], help="Reply to an existing message")
     p_reply.add_argument("msg_id", help="Message ID (or unique prefix) to reply to")
+    p_reply.add_argument("--once", action="store_true", help="Reply to an unresolved signed Desktop direct message once")
     p_reply.add_argument("--from", dest="from_agent", required=True, help="Sender agent ID")
     p_reply.add_argument("--to", action="append", default=[], help="Override recipients (default: parent sender)")
     p_reply.add_argument("--cc", action="append", default=[], help="CC recipients")
@@ -1291,6 +1292,16 @@ def _dispatch(args: argparse.Namespace) -> int:
             raise ValidationError(
                 "Reply body must be non-empty; provide --body or --body-file"
             )
+        if args.once:
+            from . import ai_mail, team_desktop
+            mb.require(store.mailbox and not (args.to or args.cc or args.ack or args.expects_reply
+                       or args.subject or args.repo or args.branch or args.commit or args.refs
+                       or args.target_session or args.touched_files)
+                       and args.priority == "normal" and args.msg_type == "note",
+                       "Use only the team message ID, sender and reply body with --once")
+            msg = team_desktop.reply_once(store, args.from_agent, args.msg_id, body)
+            _emit_json(ai_mail.receipt(store, msg))
+            return 0 if msg["delivery"] == "verified" else 3
         msg = store.send_message(
             from_agent=args.from_agent,
             to=args.to if args.to else None,
