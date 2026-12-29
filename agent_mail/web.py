@@ -1344,6 +1344,33 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 if body.get("action") in (*CONTROL_ACTIONS, "hub-settings") and self.headers.get("Origin") != "http://" + host:
                     raise _HTTPError(403, "Local browser only")
                 self._send_json(200,request(self.web_server,body,method))
+            elif segments == ["api", "policy"] and method in ("GET", "POST"):
+                from . import reply_policy as rp
+                allowed = {"127.0.0.1", "localhost", "[::1]", "::1"}
+                host = self.headers.get("Host", "")
+                if (
+                    self.client_address[0] not in allowed
+                    or host.split(":")[0] not in allowed
+                    or self.headers.get("Origin", "http://" + host) != "http://" + host
+                    or (method == "POST" and self.headers.get("X-Amail") != "policy")
+                ):
+                    raise _HTTPError(403, "Local browser only")
+                if method == "GET":
+                    repo = _query_str(qs, "repo", "") or ""
+                    self._send_json(200, rp.get_policy_state(repo=repo))
+                else:
+                    body = self._read_json_body()
+                    action = str(body.get("action") or "").strip()
+                    repo = str(body.get("repo") or "").strip()
+                    if action == "save":
+                        content = body.get("content")
+                        if not isinstance(content, str):
+                            raise _HTTPError(400, "content must be a string")
+                        self._send_json(200, rp.save_policy(content, repo=repo))
+                    elif action == "reset":
+                        self._send_json(200, rp.reset_policy(repo=repo))
+                    else:
+                        raise _HTTPError(400, "Unsupported policy action")
             elif method in ("GET", "HEAD"):
                 status, payload = self._dispatch_api_get(segments, qs)
                 self._send_json(status, payload, head_only=(method == "HEAD"))

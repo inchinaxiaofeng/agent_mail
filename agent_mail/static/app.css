@@ -3546,3 +3546,29 @@ html:not([data-theme]) #icon-sun { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .web *, .web *::before, .web *::after { transition: none !important; animation: none !important; }
 }
+
+.policy-scope-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.policy-scope-row > select,
+.policy-scope-row > input {
+  flex: 1;
+  min-width: 0;
+}
+
+.policy-preview {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(127, 127, 127, 0.08));
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}

@@ -3415,10 +3415,156 @@
   // --------------------------------------------------------------------------
   // Global Event Wiring & Keyboard Shortcuts
   // --------------------------------------------------------------------------
+  // Policy modal helpers
+  let policyState = null;
+
+  function activePolicyRepo() {
+    const scope = $("policy-scope").value;
+    if (scope === "__new__") return $("policy-new-repo").value.trim();
+    return scope;
+  }
+
+  function renderPolicyModal(data) {
+    policyState = data;
+    const select = $("policy-scope");
+    const projects = Array.isArray(data.projects) ? data.projects : [];
+    select.innerHTML = "";
+    select.add(new Option("全局默认", ""));
+    for (const name of projects) {
+      select.add(new Option(`项目：${name}`, name));
+    }
+    if (data.repo && !projects.includes(data.repo)) {
+      select.add(new Option(`项目：${data.repo}（未保存）`, data.repo));
+    }
+    select.add(new Option("+ 新增项目规则…", "__new__"));
+    select.value = data.repo || "";
+    $("policy-new-repo").hidden = true;
+    $("policy-new-repo").value = "";
+    $("policy-editor").value = data.repo ? (data.project_policy || "") : (data.global_policy || "");
+    $("policy-path-hint").textContent = data.repo
+      ? `项目规则文件：${data.project_path}（留空保存可移除该项目覆盖）`
+      : `全局规则文件：${data.path}`;
+    $("policy-preview").textContent = data.effective_prompt || "";
+  }
+
+  async function loadPolicyModal(repo = "") {
+    const q = repo ? `?repo=${encodeURIComponent(repo)}` : "";
+    const data = await apiRequest(`/api/policy${q}`);
+    renderPolicyModal(data);
+  }
+
+  async function openPolicyModal(repo = "") {
+    $("policy-preview").hidden = true;
+    openModal("modal-policy");
+    try {
+      await loadPolicyModal(repo);
+    } catch (err) {
+      showToast(`读取审批规则失败 · ${err.message}`, "error");
+    }
+  }
+
+  async function onPolicyScopeChange() {
+    const val = $("policy-scope").value;
+    if (val === "__new__") {
+      $("policy-new-repo").hidden = false;
+      $("policy-new-repo").value = "";
+      $("policy-new-repo").focus();
+      $("policy-editor").value = "";
+      $("policy-path-hint").textContent = "输入项目名后编辑专属规则，点击保存即创建 ~/.config/agent-mail/policies/<项目名>.md";
+      $("policy-preview").hidden = true;
+      return;
+    }
+    $("policy-new-repo").hidden = true;
+    try {
+      await loadPolicyModal(val);
+    } catch (err) {
+      showToast(`切换规则范围失败 · ${err.message}`, "error");
+    }
+  }
+
+  async function postPolicyAction(payload) {
+    const resp = await fetch("/api/policy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Amail": "policy",
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    return data;
+  }
+
+  async function savePolicyModal() {
+    const repo = activePolicyRepo();
+    if ($("policy-scope").value === "__new__" && !repo) {
+      showToast("请先输入项目名", "error");
+      $("policy-new-repo").focus();
+      return;
+    }
+    try {
+      const data = await postPolicyAction({
+        action: "save",
+        repo,
+        content: $("policy-editor").value,
+      });
+      renderPolicyModal(data);
+      showToast(repo ? `已保存项目「${repo}」审批规则` : "已保存全局审批规则", "success");
+    } catch (err) {
+      showToast(`保存失败 · ${err.message}`, "error");
+    }
+  }
+
+  async function resetPolicyModal() {
+    const repo = activePolicyRepo();
+    try {
+      const data = await postPolicyAction({ action: "reset", repo });
+      renderPolicyModal(data);
+      showToast(repo ? `已移除项目「${repo}」自定义规则` : "已恢复默认审批规则", "info");
+    } catch (err) {
+      showToast(`恢复默认失败 · ${err.message}`, "error");
+    }
+  }
+
+  async function togglePolicyPreview() {
+    const box = $("policy-preview");
+    if (!box.hidden) {
+      box.hidden = true;
+      return;
+    }
+    const repo = activePolicyRepo();
+    try {
+      if (!policyState || policyState.repo !== repo) {
+        const data = await apiRequest(repo ? `/api/policy?repo=${encodeURIComponent(repo)}` : "/api/policy");
+        box.textContent = data.effective_prompt || "";
+      } else {
+        box.textContent = policyState.effective_prompt || "";
+      }
+      box.hidden = false;
+    } catch (err) {
+      showToast(`预览失败 · ${err.message}`, "error");
+    }
+  }
+
   function wireEvents() {
     // Topbar controls
     $("btn-theme-toggle").addEventListener("click", toggleTheme);
     $("btn-sync-now").addEventListener("click", triggerSync);
+    if ($("btn-policy-open")) {
+      $("btn-policy-open").addEventListener("click", () => openPolicyModal(""));
+      $("policy-scope").addEventListener("change", onPolicyScopeChange);
+      $("policy-new-repo").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const name = $("policy-new-repo").value.trim();
+          if (name) loadPolicyModal(name);
+        }
+      });
+      $("btn-policy-save").addEventListener("click", savePolicyModal);
+      $("btn-policy-reset").addEventListener("click", resetPolicyModal);
+      $("btn-policy-preview").addEventListener("click", togglePolicyPreview);
+    }
     $("btn-compose").addEventListener("click", () => openComposeModal());
     $("btn-mobile-compose").addEventListener("click", () => openComposeModal());
     $("brand-home").addEventListener("click", () => navigate("mail:attention"));

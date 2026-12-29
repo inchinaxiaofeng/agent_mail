@@ -60,6 +60,9 @@
             <span>同步</span>
           </button>
         </div>
+        <button id="btn-policy-open" class="btn btn-subtle btn-sm" type="button" aria-haspopup="dialog" aria-controls="modal-policy" title="编辑自然语言审批与回复规则">
+          <span>审批规则</span>
+        </button>
         <button id="btn-theme-toggle" class="icon-btn" type="button" aria-label="切换主题" title="切换浅色或深色主题">
           <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
           <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
@@ -864,6 +867,41 @@
           <button id="btn-claim-submit" type="submit" class="btn btn-primary">申请占用</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Approval & Reply Policy Modal -->
+  <div id="modal-policy" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="modal-policy-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div class="modal-header-left">
+          <h2 id="modal-policy-title">审批与回复规则</h2>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="modal-policy" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label class="form-label" for="policy-scope">适用范围</label>
+          <div class="policy-scope-row">
+            <select id="policy-scope" class="input input-sm">
+              <option value="">全局默认</option>
+              <option value="__new__">+ 新增项目规则…</option>
+            </select>
+            <input id="policy-new-repo" type="text" class="input input-sm" placeholder="项目名，如 agent_mail / dte / ppt" autocomplete="off" hidden>
+          </div>
+          <div id="policy-path-hint" class="muted-hint"></div>
+        </div>
+        <div class="form-row">
+          <label class="form-label" for="policy-editor">自然语言规则（Markdown）</label>
+          <textarea id="policy-editor" class="textarea mono" rows="10" placeholder="直接用自然语言说明允许或需要人工审批的事项…"></textarea>
+        </div>
+        <pre id="policy-preview" class="policy-preview" hidden></pre>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-policy-preview" type="button" class="btn btn-subtle">预览生效提示词</button>
+        <button id="btn-policy-reset" type="button" class="btn btn-subtle">恢复默认</button>
+        <button id="btn-policy-save" type="button" class="btn btn-primary">保存</button>
+      </div>
     </div>
   </div>
 
