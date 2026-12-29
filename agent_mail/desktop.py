@@ -636,6 +636,55 @@ class Desktop:
             )
         self.notify()
 
+    def record_spawn(self, mid, worker_sid, *, workspace="", project="", repo="", keywords=()):
+        """Register a newly spawned worker conversation, bind its thread, and mark the delivery handled."""
+        require(ID.fullmatch(mid), "Full message ID required")
+        require(SESSION.fullmatch(worker_sid), "Invalid Desktop session ID")
+        m = self.store.read_message(mid, agent_id=self.agent, mark_read=False)
+        tid = m["thread_id"]
+        peer = one_peer(m, self.agent)
+        ws_str = str(workspace or "").strip()
+        if ws_str:
+            try:
+                ws_path = Path(ws_str).expanduser()
+                ws_str = str(ws_path.resolve()) if ws_path.exists() else os.path.normpath(str(ws_path))
+            except OSError:
+                pass
+        proj_name = str(project or "").strip() or (Path(ws_str).name if ws_str else "")
+        info = dict(
+            workspace=ws_str,
+            project=proj_name,
+            repo=str(repo or "").strip(),
+            keywords=list(keywords),
+        )
+        now = time.time()
+        with self.tx() as db:
+            old = self._sessions(db)
+            if worker_sid in old:
+                require(old[worker_sid]["role"] == "worker", "Cannot overwrite router session")
+            db.execute(
+                "INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?,'desktop',1)",
+                (*self.scope, worker_sid, "worker", json.dumps(info)),
+            )
+            if peer and ID.fullmatch(tid):
+                db.execute(
+                    "INSERT OR REPLACE INTO bindings VALUES(?,?,?,?,?,'router-spawn',?)",
+                    (*self.scope, tid, worker_sid, peer, now),
+                )
+            existing = self._delivery(db, mid)
+            if existing is None:
+                db.execute(
+                    "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (*self.scope, mid, tid, worker_sid, peer, "worker", "handled", "router-spawn", now),
+                )
+            elif existing["state"] in ("reserved", "triaged", "busy", "delegated"):
+                db.execute(
+                    "UPDATE deliveries SET sid=?,role='worker',state='handled',reason='router-spawn',updated=? WHERE store=? AND agent=? AND mid=?",
+                    (worker_sid, now, *self.scope, mid),
+                )
+        self.notify()
+        return dict(session_id=worker_sid, thread_id=tid, msg_id=mid, peer=peer, **info)
+
     def reconcile(self):
         """A local direct reply or an ACK retires a deferred wake without editing mail."""
         with self.tx() as db:
@@ -802,6 +851,8 @@ def cli(store, args):
                     store.init()
         core = Desktop(store, agent)
         return core.register(sid, workspace, args.repo, words, args.role, replies_only=args.replies_only)
+    if op == "spawn":
+        require(agent == "agy", "session spawn is currently only supported for --as agy")
     core = Desktop(store, agent, readonly=op == "list")
     if op == "list":
         if args.message:
@@ -833,4 +884,50 @@ def cli(store, args):
     elif op == "unbind":
         require(ID.fullmatch(args.thread), "Full internal thread ID required")
         core.unbind(args.thread)
+    elif op == "spawn":
+        require(agent == "agy", "session spawn is currently only supported for --as agy")
+        require(ID.fullmatch(args.message), "Full message ID required")
+        msg = store.read_message(args.message, agent_id=agent, mark_read=False)
+        from . import project_router
+
+        try:
+            proj_info = project_router.resolve_target_project(
+                args.project,
+                registry_path=getattr(args, "registry_path", None),
+                projects_dir=getattr(args, "projects_dir", None),
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+        proj_id = proj_info["project_id"]
+        proj_name = proj_info["project_name"]
+        subject = " ".join(str(msg.get("subject") or args.message).split())[:60]
+        title = f"[{proj_name}] {subject}"
+        prompt = project_router.build_project_prompt(msg, proj_info, agent, store.home)
+        create_res = project_router.create_conversation_in_project(
+            proj_id,
+            prompt,
+            title=title,
+            model=str(getattr(args, "model", "") or ""),
+        )
+        require(
+            create_res.get("ok") and create_res.get("conversation_id"),
+            create_res.get("error") or f"CreateConversation failed ({create_res.get('status') or 'error'})",
+        )
+        new_cid = str(create_res["conversation_id"])
+        core.record_spawn(
+            args.message,
+            new_cid,
+            workspace=proj_info.get("agy_project_dir") or proj_info.get("folder_path") or "",
+            project=proj_name,
+            repo=str(msg.get("repo") or ""),
+        )
+        return {
+            "ok": True,
+            "conversation_id": new_cid,
+            "project_id": proj_id,
+            "project_name": proj_name,
+            "thread_id": msg["thread_id"],
+            "msg_id": msg["id"],
+        }
     return {"ok": True, "agent": agent, "operation": op}

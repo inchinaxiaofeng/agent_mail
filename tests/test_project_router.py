@@ -605,5 +605,242 @@ class AutopilotGateProjectRoutingTests(unittest.TestCase):
         self.assertEqual(res["project_dispatches"][0]["project_id"], "9d69ae29-c162-40ca-9c6f-55b6ab511394")
 
 
+class SessionSpawnTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "mail_home"
+        self.store = MailStore(home=self.home, node="test-node")
+        self.store.init()
+        self.reg_path, self.projects_dir = _make_fixture_registry(self.root)
+        self.router_cid = "8d7c3c4b-4adb-4277-b66e-bb19030c2b96"
+        self.core = Desktop(self.store, "agy")
+        self.core.register(self.router_cid, self.root, role="router")
+
+    def _run_cli(self, *argv: str) -> tuple[int, dict]:
+        from agent_mail import cli as amail_cli
+
+        buf = io.StringIO()
+        with (
+            patch.object(pr, "DEFAULT_REGISTRY_PATH", self.reg_path),
+            patch.object(pr, "DEFAULT_PROJECTS_DIR", self.projects_dir),
+            patch("sys.stdout", buf),
+        ):
+            rc = amail_cli.main(["--home", str(self.home), *argv])
+        raw = buf.getvalue().strip()
+        return rc, (json.loads(raw) if raw else {})
+
+    def test_list_available_projects_excludes_sidecar_and_codex_only(self) -> None:
+        available = pr.list_available_projects(
+            registry_path=self.reg_path, projects_dir=self.projects_dir
+        )
+        pids = {p["project_id"] for p in available}
+        names = {p["project_name"] for p in available}
+        self.assertIn("e45a21a6-7766-4ea4-98da-716e8fcb98fe", pids)
+        self.assertIn("5b6dc52c-2f44-456d-a5f6-51c8fd7c00d7", pids)
+        self.assertNotIn("ff3ba830-fdec-4157-abac-5a70de6f6fbc", pids)
+        self.assertNotIn("agent-mail-agy-autopilot", names)
+        self.assertNotIn("Bridge", names)
+        self.assertNotIn("前沿探索-对外合作", names)
+
+    def test_resolve_target_project_matches_id_name_initiative_and_rejects_forbidden(self) -> None:
+        by_id = pr.resolve_target_project(
+            "E45A21A6-7766-4EA4-98DA-716E8FCB98FE",
+            registry_path=self.reg_path,
+            projects_dir=self.projects_dir,
+        )
+        self.assertEqual(by_id["project_name"], "DE-代码")
+
+        by_name = pr.resolve_target_project(
+            "de-代码",
+            registry_path=self.reg_path,
+            projects_dir=self.projects_dir,
+        )
+        self.assertEqual(by_name["project_id"], "e45a21a6-7766-4ea4-98da-716e8fcb98fe")
+
+        by_init = pr.resolve_target_project(
+            "EXPLORE-PPTB",
+            registry_path=self.reg_path,
+            projects_dir=self.projects_dir,
+        )
+        self.assertEqual(by_init["project_id"], "9d69ae29-c162-40ca-9c6f-55b6ab511394")
+
+        for forbidden in (
+            "ff3ba830-fdec-4157-abac-5a70de6f6fbc",
+            "agent-mail-agy-autopilot",
+            "explore-external-coop",
+            "Bridge",
+            "前沿探索-对外合作",
+            "does-not-exist",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {forbidden}"):
+                pr.resolve_target_project(
+                    forbidden,
+                    registry_path=self.reg_path,
+                    projects_dir=self.projects_dir,
+                )
+
+    def test_cli_session_spawn_registers_binds_and_updates_delivery(self) -> None:
+        msg = self.store.send_message(
+            "codex",
+            "agy",
+            "Need new session for DE work",
+            "Please inspect RTL detail",
+            msg_type="question",
+        )
+        # Simulate router having already triaged this message
+        choice = self.core.route(msg)
+        self.assertIsNotNone(choice)
+        self.assertEqual(choice["session_id"], self.router_cid)
+        self.assertTrue(self.core.reserve(msg, choice))
+        self.assertTrue(self.core.finish(msg["id"], "delivered"))
+        self.assertEqual(self.core.delivery(msg["id"])["state"], "triaged")
+
+        captured = {}
+
+        def fake_create(project_id, prompt, **kwargs):
+            captured["project_id"] = project_id
+            captured["prompt"] = prompt
+            captured["kwargs"] = kwargs
+            return {
+                "ok": True,
+                "returncode": 0,
+                "status": "created",
+                "conversation_id": "conv-spawned-de-001",
+                "project_id": project_id,
+                "error": "",
+            }
+
+        with patch.object(pr, "create_conversation_in_project", side_effect=fake_create):
+            rc, out = self._run_cli(
+                "session",
+                "spawn",
+                "--as",
+                "agy",
+                "--message",
+                msg["id"],
+                "--project",
+                "de-code",
+                "--model",
+                "flash",
+                "--json",
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["conversation_id"], "conv-spawned-de-001")
+        self.assertEqual(out["project_id"], "e45a21a6-7766-4ea4-98da-716e8fcb98fe")
+        self.assertEqual(out["project_name"], "DE-代码")
+        self.assertEqual(out["thread_id"], msg["thread_id"])
+        self.assertEqual(out["msg_id"], msg["id"])
+
+        self.assertEqual(captured["project_id"], "e45a21a6-7766-4ea4-98da-716e8fcb98fe")
+        self.assertEqual(captured["kwargs"].get("model"), "flash")
+        self.assertIn(msg["id"], captured["prompt"])
+        self.assertIn("DE-代码", captured["prompt"])
+
+        # Worker is registered in Desktop
+        sessions = self.core.sessions()
+        self.assertIn("conv-spawned-de-001", sessions)
+        self.assertEqual(sessions["conv-spawned-de-001"]["role"], "worker")
+        self.assertEqual(sessions["conv-spawned-de-001"]["project"], "DE-代码")
+
+        # Original delivery is marked handled and will not re-triage
+        delivery = self.core.delivery(msg["id"])
+        self.assertEqual(delivery["state"], "handled")
+        self.assertEqual(delivery["sid"], "conv-spawned-de-001")
+        self.assertEqual(delivery["role"], "worker")
+        self.assertEqual(delivery["reason"], "router-spawn")
+        self.assertIsNone(self.core.route(msg))
+
+        # Thread is bound so subsequent follow-ups route directly to the spawned worker
+        followup = self.store.send_message(
+            "codex",
+            "agy",
+            "Re: Need new session for DE work",
+            "Follow-up detail",
+            msg_type="question",
+            reply_to=msg["id"],
+        )
+        next_choice = self.core.route(followup)
+        self.assertIsNotNone(next_choice)
+        self.assertEqual(next_choice["session_id"], "conv-spawned-de-001")
+        self.assertEqual(next_choice["role"], "worker")
+
+    def test_cli_session_spawn_rejects_invalid_inputs_without_creating(self) -> None:
+        msg = self.store.send_message(
+            "codex",
+            "agy",
+            "Reject test",
+            "Body",
+            msg_type="question",
+        )
+        with patch.object(
+            pr,
+            "create_conversation_in_project",
+            side_effect=AssertionError("must not call CreateConversation"),
+        ):
+            # Non-agy agent rejected
+            rc, out = self._run_cli(
+                "session",
+                "spawn",
+                "--as",
+                "codex",
+                "--message",
+                msg["id"],
+                "--project",
+                "de-code",
+                "--json",
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(out["ok"])
+
+            # Sidecar project rejected
+            rc, out = self._run_cli(
+                "session",
+                "spawn",
+                "--as",
+                "agy",
+                "--message",
+                msg["id"],
+                "--project",
+                "ff3ba830-fdec-4157-abac-5a70de6f6fbc",
+                "--json",
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(out["ok"])
+
+            # Codex-only initiative rejected
+            rc, out = self._run_cli(
+                "session",
+                "spawn",
+                "--as",
+                "agy",
+                "--message",
+                msg["id"],
+                "--project",
+                "explore-external-coop",
+                "--json",
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(out["ok"])
+
+            # Unknown project rejected
+            rc, out = self._run_cli(
+                "session",
+                "spawn",
+                "--as",
+                "agy",
+                "--message",
+                msg["id"],
+                "--project",
+                "unknown-project",
+                "--json",
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(out["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

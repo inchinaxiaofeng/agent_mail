@@ -729,6 +729,19 @@ def _build_parser() -> argparse.ArgumentParser:
             cmd.add_argument("--to", required=True, help="Registered worker session")
         if op == "bind":
             cmd.add_argument("--peer", required=True)
+    p_sess_spawn = session_sub.add_parser(
+        "spawn",
+        parents=[common],
+        help="Spawn a new project-scoped Desktop session for a message and bind its thread",
+    )
+    p_sess_spawn.add_argument("--as", dest="agent", required=True, help="Agent ID (currently only agy)")
+    p_sess_spawn.add_argument("--message", required=True, help="Full message ID")
+    p_sess_spawn.add_argument(
+        "--project",
+        required=True,
+        help="Target Antigravity project ID, project name, or initiative ID",
+    )
+    p_sess_spawn.add_argument("--model", default="", help="Optional model override")
     p_sess_unreg.add_argument(
         "--session", "--session-id", dest="session_id", required=True, help="Session ID"
     )
@@ -1682,7 +1695,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             raise ValidationError("--replies-only requires --desktop")
         if subcmd == "list" and args.message and not args.desktop:
             raise ValidationError("--message requires --desktop")
-        if getattr(args, "desktop", False) or subcmd in ("delegate", "bind", "unbind"):
+        if getattr(args, "desktop", False) or subcmd in ("delegate", "bind", "unbind", "spawn"):
             from .desktop import cli as desktop_cli
             _emit_json(desktop_cli(store, args))
             return 0

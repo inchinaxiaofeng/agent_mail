@@ -1556,8 +1556,41 @@ class AutopilotGateTests(unittest.TestCase):
         self.assertIn("不要硬凑给不相关会话", prompt)
         self.assertIn("直接处理并用", prompt)
         self.assertIn("reply 01MANKWA2GWJHW1ZS0FG7S7710 --from agy --type status --body-file -", prompt)
-        self.assertIn("agentapi new-conversation", prompt)
+        self.assertIn("session spawn --as agy --message 01MANKWA2GWJHW1ZS0FG7S7710 --project <project_id>", prompt)
+        self.assertNotIn("agentapi new-conversation", prompt)
         self.assertIn("reply_policy.md", prompt)
+
+    def test_build_router_prompt_includes_available_projects_and_spawn_command(self) -> None:
+        msg_id = "01MANKWA2GWJHW1ZS0FG7S7710"
+        prompt = gate.build_router_prompt(
+            {"id": msg_id, "thread_id": msg_id},
+            {"router": "conv-router", "sessions": {}},
+            "agy",
+            self.store.home,
+            desktop_sessions={
+                "conv-router": {"role": "router", "project": "inbox", "keywords": []},
+                "conv-w1": {"role": "worker", "project": "auto-chip", "keywords": ["auto-chip"]},
+            },
+            available_projects=[
+                {
+                    "project_id": "e45a21a6-7766-4ea4-98da-716e8fcb98fe",
+                    "project_name": "DE-代码",
+                    "initiative_id": "de-code",
+                },
+                {
+                    "project_id": "5b6dc52c-2f44-456d-a5f6-51c8fd7c00d7",
+                    "project_name": "AgentMail",
+                    "initiative_id": "agent-mail",
+                },
+            ],
+        )
+        self.assertIn("## 可新建会话的目标 Project 清单", prompt)
+        self.assertIn("e45a21a6-7766-4ea4-98da-716e8fcb98fe | name=DE-代码 | initiative=de-code", prompt)
+        self.assertIn("5b6dc52c-2f44-456d-a5f6-51c8fd7c00d7 | name=AgentMail | initiative=agent-mail", prompt)
+        self.assertIn(
+            f"amail session spawn --as agy --message {msg_id} --project <project_id>",
+            prompt,
+        )
 
 
 if __name__ == "__main__":
