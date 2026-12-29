@@ -53,6 +53,7 @@ def ms_stats(latencies_s: List[float]) -> Dict[str, float]:
         "p95_ms": round(pct(ms, 95), 2),
         "p99_ms": round(pct(ms, 99), 2),
         "mean_ms": round(statistics.mean(ms), 2) if ms else 0.0,
+        "min_ms": round(min(ms), 2) if ms else 0.0,
         "max_ms": round(max(ms), 2) if ms else 0.0,
     }
 
@@ -573,33 +574,39 @@ def bench_signing_vs_transport(n_iters: int = 50) -> Dict[str, Any]:
         home = root / "home"
         home.mkdir(mode=0o700)
 
-        sign_lats: List[float] = []
-        verify_lats: List[float] = []
+        def _measure_signing(use_crypto: bool) -> Tuple[List[float], List[float]]:
+            s_lats: List[float] = []
+            v_lats: List[float] = []
+            with patch.object(Path, "home", return_value=home), \
+                 patch.object(team_signing, "_HAS_CRYPTOGRAPHY", use_crypto):
+                team_signing.account_key("alice", create=True)
+                for i in range(n_iters):
+                    mid = generate_id()
+                    msg = Message(
+                        id=mid,
+                        from_agent="codex@alice",
+                        to=["agy@bob"],
+                        subject=f"Signed {i}",
+                        body=f"Signed message body {i}",
+                        type="note",
+                        thread_id=mid,
+                        created_at="2026-12-29T00:00:00Z",
+                        node="local",
+                        refs=[],
+                    )
+                    t0 = time.perf_counter()
+                    team_signing.sign(sid, msg, create_key=False)
+                    s_lats.append(time.perf_counter() - t0)
 
-        with patch.object(Path, "home", return_value=home):
-            # Provision key once.
-            team_signing.account_key("alice", create=True)
-            for i in range(n_iters):
-                mid = generate_id()
-                msg = Message(
-                    id=mid,
-                    from_agent="codex@alice",
-                    to=["agy@bob"],
-                    subject=f"Signed {i}",
-                    body=f"Signed message body {i}",
-                    type="note",
-                    thread_id=mid,
-                    created_at="2026-12-29T00:00:00Z",
-                    node="local",
-                    refs=[],
-                )
-                t0 = time.perf_counter()
-                team_signing.sign(sid, msg, create_key=False)
-                sign_lats.append(time.perf_counter() - t0)
+                    t1 = time.perf_counter()
+                    team_signing.verify(sid, msg)
+                    v_lats.append(time.perf_counter() - t1)
+            return s_lats, v_lats
 
-                t1 = time.perf_counter()
-                team_signing.verify(sid, msg)
-                verify_lats.append(time.perf_counter() - t1)
+        openssl_sign_lats, openssl_verify_lats = _measure_signing(False)
+        crypto_sign_lats, crypto_verify_lats = (
+            _measure_signing(True) if team_signing._HAS_CRYPTOGRAPHY else ([], [])
+        )
 
         # Compare single-message send+pull over HTTP+SQLite vs Git Bare (unsigned).
         http_lats: List[float] = []
@@ -654,11 +661,121 @@ def bench_signing_vs_transport(n_iters: int = 50) -> Dict[str, Any]:
 
         return {
             "n_iters": n_iters,
-            "openssl_sign": ms_stats(sign_lats),
-            "openssl_verify": ms_stats(verify_lats),
+            "has_cryptography": bool(team_signing._HAS_CRYPTOGRAPHY),
+            "openssl_sign": ms_stats(openssl_sign_lats),
+            "openssl_verify": ms_stats(openssl_verify_lats),
+            "cryptography_sign": ms_stats(crypto_sign_lats),
+            "cryptography_verify": ms_stats(crypto_verify_lats),
             "http_sqlite_send_plus_pull": ms_stats(http_lats),
             "git_bare_send_plus_pull": ms_stats(git_lats),
         }
+
+
+def bench_fencing_cas_stress(
+    n_keys: int = 10, epochs_per_key: int = 50, workers: int = 32
+) -> Dict[str, Any]:
+    """Concurrent out-of-order fencing CAS stress test verifying stale_overwrite == 0."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        sid = generate_id()
+        server = create_server(root / "fences.sqlite3", host="127.0.0.1", port=0, quiet=True)
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            tr_cfg = {"kind": "http-sqlite", "endpoint": server.url}
+            box = make_box("fence", sid, "alice", ["bob"], tr_cfg)
+            boxes = {"fence": box}
+            store = make_external_store(root / "fence", box)
+            with patch.object(ex_mod, "get", side_effect=lambda a: boxes[a]):
+                make_engine(box, store).run(bootstrap=True)
+
+            # Build shuffled (key, epoch, value) operations including reverse-order arrivals.
+            ops: List[Tuple[str, int, Dict[str, Any]]] = []
+            for k in range(n_keys):
+                key = f"run/suite_{k}"
+                for ep in range(epochs_per_key, 0, -1):
+                    ops.append((key, ep, {"verdict": "FAIL" if ep % 2 == 0 else "PASS", "epoch": ep}))
+            rng = random.Random(42)
+            rng.shuffle(ops)
+
+            transports = [
+                HttpSqliteTransport(box, make_external_store(root / f"fw{w}", box))
+                for w in range(workers)
+            ]
+            chunks: List[List[Tuple[str, int, Dict[str, Any]]]] = [[] for _ in range(workers)]
+            for idx, op in enumerate(ops):
+                chunks[idx % workers].append(op)
+
+            latencies: List[float] = []
+            accepted = 0
+            rejected_stale = 0
+            errors = 0
+            stale_overwrite = 0
+            max_accepted_epoch: Dict[str, int] = {}
+            lock = threading.Lock()
+
+            def run_chunk(tr: HttpSqliteTransport, chunk: List[Tuple[str, int, Dict[str, Any]]]):
+                nonlocal accepted, rejected_stale, errors, stale_overwrite
+                local_lats = []
+                for key, ep, val in chunk:
+                    t0 = time.perf_counter()
+                    try:
+                        ok, resp = tr.put_fence(key, ep, val)
+                    except Exception:
+                        with lock:
+                            errors += 1
+                        continue
+                    local_lats.append(time.perf_counter() - t0)
+                    with lock:
+                        if ok:
+                            accepted += 1
+                            prev_max = max_accepted_epoch.get(key, -1)
+                            if ep < prev_max:
+                                stale_overwrite += 1
+                            else:
+                                max_accepted_epoch[key] = ep
+                        else:
+                            if resp.get("error") == "stale":
+                                rejected_stale += 1
+                            else:
+                                errors += 1
+                with lock:
+                    latencies.extend(local_lats)
+
+            wall_t0 = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(run_chunk, tr, ch) for tr, ch in zip(transports, chunks)]
+                for f in as_completed(futs):
+                    f.result()
+            wall_s = time.perf_counter() - wall_t0
+
+            # Verify final authoritative state for every key equals epochs_per_key.
+            checker = transports[0]
+            final_mismatch = 0
+            for k in range(n_keys):
+                key = f"run/suite_{k}"
+                cur = checker.get_fence(key)
+                if cur is None or cur["epoch"] != epochs_per_key:
+                    final_mismatch += 1
+
+            return {
+                "n_keys": n_keys,
+                "epochs_per_key": epochs_per_key,
+                "total_ops": len(ops),
+                "workers": workers,
+                "accepted": accepted,
+                "rejected_stale": rejected_stale,
+                "errors": errors,
+                "stale_overwrite": stale_overwrite,
+                "final_mismatch": final_mismatch,
+                "wall_s": round(wall_s, 3),
+                "ops_per_sec": round(len(ops) / max(wall_s, 1e-9), 2),
+                **ms_stats(latencies),
+            }
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=5)
 
 
 def main() -> int:
@@ -674,6 +791,7 @@ def main() -> int:
         "c_idle_head_check": [],
         "d_history_scaling": [],
         "e_signing_vs_transport": {},
+        "f_fencing_cas_stress": {},
     }
 
     print("[a] Running concurrent write burst...", flush=True)
@@ -722,6 +840,10 @@ def main() -> int:
     print("[e] Running signing vs transport breakdown...", flush=True)
     results["e_signing_vs_transport"] = bench_signing_vs_transport(50)
     print("  signing vs transport", results["e_signing_vs_transport"], flush=True)
+
+    print("[f] Running concurrent fencing CAS stress test...", flush=True)
+    results["f_fencing_cas_stress"] = bench_fencing_cas_stress(10, 50, workers=32)
+    print("  fencing CAS stress", results["f_fencing_cas_stress"], flush=True)
 
     out_path = REPO_ROOT / "docs" / "bench_transport_results.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_mail import mailbox_api, mailboxes as mb, publish, team, team_client
+from agent_mail import mailbox_api, mailboxes as mb, publish, team, team_client, team_signing
 from agent_mail.exchange import Exchange, GitBareTransport, SyncEngine
 from agent_mail.frontmatter import dump_frontmatter
 from agent_mail.http_server import create_server
@@ -385,6 +385,280 @@ class TestHttpSqliteTransport(unittest.TestCase):
             # Next pull MUST still receive Bob's message!
             pull = mb.sync(box_a, pull_only=True)
             self.assertIn(msg_b["id"], VerifiedInbox(mb.open_box(box_a)).messages)
+
+    def test_server_backup_rollback_detection_fails_closed(self):
+        box_a = self._bind_team(self.home_alice, "alice", ["codex"], bootstrap=True)
+        with patch.object(Path, "home", return_value=self.home_alice):
+            store_a = mb.open_box(box_a)
+            sent = store_a.send_message("codex@alice", ["human@alice"], "M1", "Body 1")
+            self.assertEqual(sent["delivery"], "verified")
+            anchor_path = store_a.tmp_dir / "verified.json"
+            before_anchor = json.loads(anchor_path.read_text())
+            self.assertTrue(before_anchor.get("store_generation"))
+            self.assertGreaterEqual(int(before_anchor["head"]), 2)
+
+            # Case 1: Server backup rolled back head_seq (same generation, lower head).
+            conn = sqlite3.connect(str(self.db_path))
+            try:
+                conn.execute(
+                    "UPDATE stores SET head_seq = 1 WHERE store_id = ?",
+                    (self.store_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with self.assertRaises(ValidationError):
+                mb.sync(box_a, pull_only=True)
+            self.assertEqual(json.loads(anchor_path.read_text()), before_anchor)
+
+            # Case 2: Server restored with a new store_generation UUID even at higher head_seq.
+            conn = sqlite3.connect(str(self.db_path))
+            try:
+                conn.execute(
+                    "UPDATE stores SET head_seq = ?, store_generation = ? WHERE store_id = ?",
+                    (int(before_anchor["head"]) + 5, "00000000-0000-4000-8000-000000000000", self.store_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with self.assertRaises(ValidationError):
+                mb.sync(box_a, pull_only=True)
+            self.assertEqual(json.loads(anchor_path.read_text()), before_anchor)
+
+    def test_v7_v8_membership_revocation_race_and_idempotent_retry(self):
+        box_a = self._bind_team(self.home_alice, "alice", ["codex"], bootstrap=True)
+        with patch.object(Path, "home", return_value=self.home_alice):
+            store_a = mb.open_box(box_a)
+            tr = HttpSqliteTransport(box_a, store_a)
+
+            # Advance membership to v7.
+            mv7 = tr.set_membership_version(7)
+            self.assertEqual(mv7["membership_version"], 7)
+
+            # Commit a message under v7.
+            committed_path = f"messages/{generate_id()}_codex_alice_note.md"
+            committed_raw = b"committed before revocation\n"
+            head_v7, added_v7 = tr.append(
+                tr.check_head(),
+                {committed_path: committed_raw},
+                expected_membership_version=7,
+            )
+            self.assertIn(committed_path, added_v7)
+
+            # Revoke / advance membership to v8 via a directory message.
+            rev_path = f"messages/{generate_id()}_human_alice_note.md"
+            rev_raw = b"directory update to v8\n"
+            head_v8, _ = tr.append(
+                head_v7,
+                {rev_path: rev_raw},
+                expected_membership_version=7,
+                membership_version=8,
+            )
+
+            # Stale v7 send after v8 MUST fail with 409 stale_membership_version.
+            stale_path = f"messages/{generate_id()}_codex_alice_note.md"
+            stale_raw = b"sent after revocation with stale v7\n"
+            with self.assertRaises(ValidationError) as ctx:
+                tr.append(head_v8, {stale_path: stale_raw}, expected_membership_version=7)
+            self.assertIn("stale_membership_version", str(ctx.exception))
+
+            # Retry of ALREADY-COMMITTED v7 message after v8 MUST succeed idempotently (200 OK).
+            _, retried = tr.append(
+                head_v8,
+                {committed_path: committed_raw},
+                expected_membership_version=7,
+            )
+            self.assertEqual(retried[committed_path], added_v7[committed_path])
+
+    def test_41_42_no_rollback_hole_contiguous_seq(self):
+        box_a = self._bind_team(self.home_alice, "alice", ["codex"], bootstrap=True)
+        with patch.object(Path, "home", return_value=self.home_alice):
+            store_a = mb.open_box(box_a)
+            tr = HttpSqliteTransport(box_a, store_a)
+
+            # Advance store to seq 40.
+            cur = int(tr.check_head())
+            while cur < 40:
+                p = f"messages/{generate_id()}_codex_alice_note.md"
+                tr.append(str(cur), {p: f"msg {cur + 1}\n".encode("utf-8")})
+                cur = int(tr.check_head())
+            self.assertEqual(cur, 40)
+
+            # Trigger multiple failing transactions at seq 41 (conflict + stale membership).
+            tr.set_membership_version(2)
+            with self.assertRaises(ValidationError):
+                tr.append(
+                    "40",
+                    {f"messages/{generate_id()}_codex_alice_note.md": b"stale\n"},
+                    expected_membership_version=1,
+                )
+            # Duplicate path with conflicting bytes -> rolled back.
+            first_ev = self.server.db.get_events(self.store_id, since=0)["events"][0]
+            with self.assertRaises(ValidationError):
+                tr.append("40", {first_ev["path"]: b"conflicting payload\n"})
+
+            # Next two valid commits MUST receive contiguous seq 41 and 42 (zero hole).
+            p41 = f"messages/{generate_id()}_codex_alice_note.md"
+            p42 = f"messages/{generate_id()}_codex_alice_note.md"
+            tr.append("40", {p41: b"seq 41\n"})
+            tr.append("41", {p42: b"seq 42\n"})
+
+            events = self.server.db.get_events(self.store_id, since=0)["events"]
+            seqs = [ev["seq"] for ev in events]
+            self.assertEqual(seqs, list(range(1, 43)))
+            self.assertEqual(events[40]["path"], p41)
+            self.assertEqual(events[41]["path"], p42)
+
+    def test_fencing_cas_stale_overwrite_zero(self):
+        box_a = self._bind_team(self.home_alice, "alice", ["codex"], bootstrap=True)
+        with patch.object(Path, "home", return_value=self.home_alice):
+            store_a = mb.open_box(box_a)
+            tr = HttpSqliteTransport(box_a, store_a)
+            key = "run/test_suite_a"
+
+            # Initially absent -> None.
+            self.assertIsNone(tr.get_fence(key))
+
+            # V2 FAIL (epoch 2) arrives FIRST.
+            ok2, resp2 = tr.put_fence(key, 2, {"verdict": "FAIL", "version": "V2"})
+            self.assertTrue(ok2)
+            self.assertEqual(resp2["status"], "updated")
+            self.assertEqual(resp2["epoch"], 2)
+
+            # V1 PASS (epoch 1) arrives LATE -> MUST return stale (409) and not overwrite V2 FAIL.
+            ok1, resp1 = tr.put_fence(key, 1, {"verdict": "PASS", "version": "V1"})
+            self.assertFalse(ok1)
+            self.assertEqual(resp1["error"], "stale")
+            self.assertEqual(resp1["current_epoch"], 2)
+            self.assertEqual(resp1["current_value"], {"verdict": "FAIL", "version": "V2"})
+
+            # Meanwhile, V1's audit message is still stored cleanly in append-only log.
+            v1_path = f"messages/{generate_id()}_codex_alice_note.md"
+            _, added = tr.append(tr.check_head(), {v1_path: b"V1 PASS audit record\n"})
+            self.assertIn(v1_path, added)
+
+            # Idempotent retry of V2 FAIL (same epoch & value) -> 200 unchanged.
+            ok2_retry, resp2_retry = tr.put_fence(key, 2, {"verdict": "FAIL", "version": "V2"})
+            self.assertTrue(ok2_retry)
+            self.assertEqual(resp2_retry["status"], "unchanged")
+
+            # Different value at same epoch 2 -> stale (409).
+            ok2_diff, resp2_diff = tr.put_fence(key, 2, {"verdict": "PASS", "version": "V2"})
+            self.assertFalse(ok2_diff)
+            self.assertEqual(resp2_diff["error"], "stale")
+
+            # Authoritative fence state remains V2 FAIL.
+            cur = tr.get_fence(key)
+            self.assertIsNotNone(cur)
+            self.assertEqual(cur["epoch"], 2)
+            self.assertEqual(cur["value"], {"verdict": "FAIL", "version": "V2"})
+
+    def test_incremental_sync_verifies_only_delta_over_200_messages(self):
+        box_a = self._bind_team(self.home_alice, "alice", ["codex"], bootstrap=True)
+        box_b = self._bind_team(self.home_bob, "bob", ["agy"], bootstrap=False)
+
+        with patch.object(Path, "home", return_value=self.home_alice):
+            mb.sync(box_a, pull_only=True)
+            store_a = mb.open_box(box_a)
+            sent_ids = []
+            for i in range(205):
+                res = store_a.send_message(
+                    "codex@alice",
+                    ["agy@bob"],
+                    f"Batch {i}",
+                    f"Signed payload {i}",
+                    msg_type="note",
+                )
+                self.assertEqual(res["delivery"], "verified")
+                sent_ids.append(res["id"])
+
+        # Bob does initial full sync to warm verified.json and sync-cache.sqlite3.
+        with patch.object(Path, "home", return_value=self.home_bob):
+            first_pull = mb.sync(box_b, pull_only=True)
+            self.assertEqual(first_pull["received"], 205)
+
+        # Alice sends 1 more signed message.
+        with patch.object(Path, "home", return_value=self.home_alice):
+            delta_sent = mb.open_box(box_a).send_message(
+                "codex@alice",
+                ["agy@bob"],
+                "Delta 206",
+                "Only this message should be parsed and verified.",
+                msg_type="note",
+            )
+            self.assertEqual(delta_sent["delivery"], "verified")
+
+        # Bob pulls incrementally: verify ONLY 1 message is parsed and Ed25519-verified!
+        with patch.object(Path, "home", return_value=self.home_bob):
+            verify_calls = []
+            validate_calls = []
+            orig_verify = team_signing.verify
+            orig_validate = SyncEngine.validate
+
+            def spy_verify(sid, m):
+                verify_calls.append(m.id)
+                return orig_verify(sid, m)
+
+            def spy_validate(self_eng, path, raw):
+                validate_calls.append(path)
+                return orig_validate(self_eng, path, raw)
+
+            with patch.object(team_signing, "verify", side_effect=spy_verify), \
+                 patch.object(SyncEngine, "validate", autospec=True, side_effect=spy_validate):
+                inc_pull = mb.sync(box_b, pull_only=True)
+
+            self.assertEqual(inc_pull["received"], 1)
+            self.assertEqual(verify_calls, [delta_sent["id"]])
+            self.assertEqual(len(validate_calls), 1)
+
+            # VerifiedInbox reads all 206 messages cleanly.
+            inbox = VerifiedInbox(mb.open_box(box_b), identity="agy@bob")
+            self.assertIn(delta_sent["id"], inbox.messages)
+            for mid in sent_ids:
+                self.assertIn(mid, inbox.messages)
+
+    def test_team_signing_cryptography_and_openssl_cross_compat(self):
+        if not team_signing._HAS_CRYPTOGRAPHY:
+            self.skipTest("cryptography package not installed")
+        with patch.object(Path, "home", return_value=self.home_alice):
+            sid = generate_id()
+            # Generate key with cryptography, sign with cryptography, verify with OpenSSL fallback.
+            m1_id = generate_id()
+            m1 = Message(
+                id=m1_id,
+                from_agent="codex@alice",
+                to=["agy@bob"],
+                subject="Crypto->OpenSSL",
+                body="Cross-compat body 1",
+                type="note",
+                thread_id=m1_id,
+                created_at="2026-12-29T00:00:00Z",
+                node="local",
+                refs=[],
+            )
+            pub1 = team_signing.sign(sid, m1, create_key=True)
+            with patch.object(team_signing, "_HAS_CRYPTOGRAPHY", False):
+                self.assertEqual(team_signing.verify(sid, m1), pub1)
+
+                # Sign with OpenSSL fallback, verify with cryptography.
+                m2_id = generate_id()
+                m2 = Message(
+                    id=m2_id,
+                    from_agent="codex@alice",
+                    to=["agy@bob"],
+                    subject="OpenSSL->Crypto",
+                    body="Cross-compat body 2",
+                    type="note",
+                    thread_id=m2_id,
+                    created_at="2026-12-29T00:00:00Z",
+                    node="local",
+                    refs=[],
+                )
+                pub2 = team_signing.sign(sid, m2, create_key=False)
+                self.assertEqual(pub1, pub2)
+            self.assertEqual(team_signing.verify(sid, m2), pub2)
 
 
 if __name__ == "__main__":

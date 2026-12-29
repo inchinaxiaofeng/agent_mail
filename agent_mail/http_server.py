@@ -11,6 +11,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,7 @@ MAX_MANIFEST_SIZE = 16384
 MAX_WAIT_SECONDS = 30.0
 STORE_ID_RE = re.compile(r"^[A-Z0-9]{26}$")
 MESSAGE_PATH_RE = re.compile(r"^messages/[^/\\]+\.md$")
+FENCE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stores (
@@ -31,6 +33,8 @@ CREATE TABLE IF NOT EXISTS stores (
     manifest_bytes BLOB NOT NULL,
     manifest_digest TEXT NOT NULL,
     head_seq INTEGER NOT NULL DEFAULT 0,
+    store_generation TEXT NOT NULL DEFAULT '',
+    membership_version INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS blobs (
@@ -51,6 +55,14 @@ CREATE TABLE IF NOT EXISTS events (
     UNIQUE (store_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_events_store_seq ON events(store_id, seq);
+CREATE TABLE IF NOT EXISTS fences (
+    store_id TEXT NOT NULL,
+    fence_key TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (store_id, fence_key)
+);
 """
 
 
@@ -84,6 +96,33 @@ class MailboxDatabase:
         # Initialize schema and WAL mode eagerly on the main connection.
         conn = self._conn()
         conn.executescript(SCHEMA)
+        self._migrate_schema(conn)
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(stores)").fetchall()
+        }
+        if "store_generation" not in cols:
+            conn.execute("ALTER TABLE stores ADD COLUMN store_generation TEXT NOT NULL DEFAULT ''")
+        if "membership_version" not in cols:
+            conn.execute("ALTER TABLE stores ADD COLUMN membership_version INTEGER NOT NULL DEFAULT 0")
+        rows = conn.execute(
+            "SELECT store_id FROM stores WHERE store_generation = '' OR store_generation IS NULL"
+        ).fetchall()
+        if rows:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for r in rows:
+                    conn.execute(
+                        "UPDATE stores SET store_generation = ? WHERE store_id = ?",
+                        (str(uuid.uuid4()), r["store_id"]),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -149,12 +188,14 @@ class MailboxDatabase:
             raise StoreBadRequestError("Manifest store_id or external flag mismatch")
         digest = content_digest(manifest_bytes, scheme="sha256")
         now = time.time()
+        generation = str(uuid.uuid4())
         conn = self._conn()
         with self._write_lock:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(
-                    "SELECT manifest_digest, head_seq FROM stores WHERE store_id = ?",
+                    "SELECT manifest_digest, head_seq, store_generation, membership_version "
+                    "FROM stores WHERE store_id = ?",
                     (store_id,),
                 ).fetchone()
                 if row is not None:
@@ -163,6 +204,8 @@ class MailboxDatabase:
                         return HTTPStatus.OK, {
                             "store_id": store_id,
                             "head": str(row["head_seq"]),
+                            "store_generation": str(row["store_generation"]),
+                            "membership_version": int(row["membership_version"]),
                             "digest": digest,
                             "status": "exists",
                         }
@@ -175,9 +218,10 @@ class MailboxDatabase:
                         }
                     )
                 conn.execute(
-                    "INSERT INTO stores (store_id, manifest_bytes, manifest_digest, head_seq, created_at) "
-                    "VALUES (?, ?, ?, 0, ?)",
-                    (store_id, manifest_bytes, digest, now),
+                    "INSERT INTO stores "
+                    "(store_id, manifest_bytes, manifest_digest, head_seq, store_generation, membership_version, created_at) "
+                    "VALUES (?, ?, ?, 0, ?, 0, ?)",
+                    (store_id, manifest_bytes, digest, generation, now),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -188,22 +232,31 @@ class MailboxDatabase:
         return HTTPStatus.CREATED, {
             "store_id": store_id,
             "head": "0",
+            "store_generation": generation,
+            "membership_version": 0,
             "digest": digest,
             "status": "created",
         }
 
-    def get_manifest(self, store_id: str) -> Tuple[bytes, str, int]:
+    def get_manifest(self, store_id: str) -> Tuple[bytes, str, int, str]:
         row = self._conn().execute(
-            "SELECT manifest_bytes, manifest_digest, head_seq FROM stores WHERE store_id = ?",
+            "SELECT manifest_bytes, manifest_digest, head_seq, store_generation "
+            "FROM stores WHERE store_id = ?",
             (store_id,),
         ).fetchone()
         if row is None:
             raise StoreNotFoundError("Store not found")
-        return bytes(row["manifest_bytes"]), str(row["manifest_digest"]), int(row["head_seq"])
+        return (
+            bytes(row["manifest_bytes"]),
+            str(row["manifest_digest"]),
+            int(row["head_seq"]),
+            str(row["store_generation"]),
+        )
 
     def get_head(self, store_id: str) -> Dict[str, Any]:
         row = self._conn().execute(
-            "SELECT head_seq, manifest_digest FROM stores WHERE store_id = ?",
+            "SELECT head_seq, manifest_digest, store_generation, membership_version "
+            "FROM stores WHERE store_id = ?",
             (store_id,),
         ).fetchone()
         if row is None:
@@ -211,13 +264,18 @@ class MailboxDatabase:
         return {
             "store_id": store_id,
             "head": str(row["head_seq"]),
+            "store_generation": str(row["store_generation"]),
+            "membership_version": int(row["membership_version"]),
             "manifest_digest": row["manifest_digest"],
         }
 
-    def _query_events(self, store_id: str, since: int) -> Tuple[int, str, List[Dict[str, Any]]]:
+    def _query_events(
+        self, store_id: str, since: int
+    ) -> Tuple[int, str, str, int, List[Dict[str, Any]]]:
         conn = self._conn()
         store_row = conn.execute(
-            "SELECT head_seq, manifest_digest FROM stores WHERE store_id = ?",
+            "SELECT head_seq, manifest_digest, store_generation, membership_version "
+            "FROM stores WHERE store_id = ?",
             (store_id,),
         ).fetchone()
         if store_row is None:
@@ -238,7 +296,13 @@ class MailboxDatabase:
             for r in rows
         ]
         head_seq = max(int(store_row["head_seq"]), events[-1]["seq"] if events else 0)
-        return head_seq, str(store_row["manifest_digest"]), events
+        return (
+            head_seq,
+            str(store_row["manifest_digest"]),
+            str(store_row["store_generation"]),
+            int(store_row["membership_version"]),
+            events,
+        )
 
     def get_events(
         self, store_id: str, since: int = 0, wait: float = 0.0
@@ -246,7 +310,9 @@ class MailboxDatabase:
         if since < 0:
             raise StoreBadRequestError("since must be >= 0")
         wait = max(0.0, min(float(wait), MAX_WAIT_SECONDS))
-        head_seq, manifest_digest, events = self._query_events(store_id, since)
+        head_seq, manifest_digest, generation, membership_ver, events = self._query_events(
+            store_id, since
+        )
         if not events and wait > 0.0 and not self._closed:
             deadline = time.monotonic() + wait
             cond = self._condition(store_id)
@@ -255,27 +321,50 @@ class MailboxDatabase:
                 if remaining <= 0:
                     break
                 with cond:
-                    head_seq, manifest_digest, events = self._query_events(store_id, since)
+                    head_seq, manifest_digest, generation, membership_ver, events = (
+                        self._query_events(store_id, since)
+                    )
                     if events or self._closed:
                         break
                     cond.wait(timeout=remaining)
-                head_seq, manifest_digest, events = self._query_events(store_id, since)
+                head_seq, manifest_digest, generation, membership_ver, events = (
+                    self._query_events(store_id, since)
+                )
                 if events:
                     break
         return {
             "store_id": store_id,
             "head": str(head_seq),
+            "store_generation": generation,
+            "membership_version": membership_ver,
             "manifest_digest": manifest_digest,
             "events": events,
         }
 
     def append_message(
-        self, store_id: str, path: str, raw: bytes, expected_digest: Optional[str] = None
+        self,
+        store_id: str,
+        path: str,
+        raw: bytes,
+        expected_digest: Optional[str] = None,
+        *,
+        expected_membership_version: Optional[int] = None,
+        membership_version: Optional[int] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(path, str) or not MESSAGE_PATH_RE.fullmatch(path) or ".." in path:
             raise StoreBadRequestError("Invalid message path")
         if not raw or len(raw) > MAX_BLOB_SIZE:
             raise StoreBadRequestError("Invalid message size")
+        if expected_membership_version is not None:
+            if isinstance(expected_membership_version, bool) or not isinstance(
+                expected_membership_version, int
+            ) or expected_membership_version < 0:
+                raise StoreBadRequestError("Invalid expected_membership_version")
+        if membership_version is not None:
+            if isinstance(membership_version, bool) or not isinstance(
+                membership_version, int
+            ) or membership_version < 0:
+                raise StoreBadRequestError("Invalid membership_version")
         actual_digest = content_digest(raw, scheme="sha256")
         if expected_digest is not None:
             if not SHA256_RE.fullmatch(expected_digest):
@@ -289,13 +378,19 @@ class MailboxDatabase:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 store_row = conn.execute(
-                    "SELECT head_seq FROM stores WHERE store_id = ?",
+                    "SELECT head_seq, store_generation, membership_version "
+                    "FROM stores WHERE store_id = ?",
                     (store_id,),
                 ).fetchone()
                 if store_row is None:
                     conn.execute("ROLLBACK")
                     raise StoreNotFoundError("Store not found")
 
+                generation = str(store_row["store_generation"])
+                current_membership = int(store_row["membership_version"])
+
+                # Idempotent dedup check MUST precede membership_version check so
+                # retries of an already-committed message succeed even after revocation.
                 existing = conn.execute(
                     "SELECT seq, digest FROM events WHERE store_id = ? AND path = ?",
                     (store_id, path),
@@ -308,6 +403,8 @@ class MailboxDatabase:
                             "store_id": store_id,
                             "seq": int(existing["seq"]),
                             "head": str(store_row["head_seq"]),
+                            "store_generation": generation,
+                            "membership_version": current_membership,
                             "path": path,
                             "digest": actual_digest,
                         }
@@ -321,10 +418,35 @@ class MailboxDatabase:
                         }
                     )
 
+                if expected_membership_version is not None and current_membership != expected_membership_version:
+                    conn.execute("ROLLBACK")
+                    raise StoreConflictError(
+                        {
+                            "error": "stale_membership_version",
+                            "store_id": store_id,
+                            "expected_membership_version": expected_membership_version,
+                            "current_membership_version": current_membership,
+                        }
+                    )
+
+                next_membership = current_membership
+                if membership_version is not None:
+                    if membership_version <= current_membership:
+                        conn.execute("ROLLBACK")
+                        raise StoreConflictError(
+                            {
+                                "error": "stale_membership_version",
+                                "store_id": store_id,
+                                "membership_version": membership_version,
+                                "current_membership_version": current_membership,
+                            }
+                        )
+                    next_membership = membership_version
+
                 new_seq = int(store_row["head_seq"]) + 1
                 conn.execute(
-                    "UPDATE stores SET head_seq = ? WHERE store_id = ?",
-                    (new_seq, store_id),
+                    "UPDATE stores SET head_seq = ?, membership_version = ? WHERE store_id = ?",
+                    (new_seq, next_membership, store_id),
                 )
                 conn.execute(
                     "INSERT OR IGNORE INTO blobs (store_id, digest, size, content) "
@@ -347,8 +469,172 @@ class MailboxDatabase:
             "store_id": store_id,
             "seq": new_seq,
             "head": str(new_seq),
+            "store_generation": generation,
+            "membership_version": next_membership,
             "path": path,
             "digest": actual_digest,
+        }
+
+    def set_membership_version(self, store_id: str, version: int) -> Tuple[int, Dict[str, Any]]:
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            raise StoreBadRequestError("Invalid membership version")
+        conn = self._conn()
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT head_seq, store_generation, membership_version "
+                    "FROM stores WHERE store_id = ?",
+                    (store_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    raise StoreNotFoundError("Store not found")
+                current = int(row["membership_version"])
+                if version == current:
+                    conn.execute("COMMIT")
+                    return HTTPStatus.OK, {
+                        "status": "unchanged",
+                        "store_id": store_id,
+                        "membership_version": current,
+                        "store_generation": str(row["store_generation"]),
+                    }
+                if version < current:
+                    conn.execute("ROLLBACK")
+                    raise StoreConflictError(
+                        {
+                            "error": "stale_membership_version",
+                            "store_id": store_id,
+                            "membership_version": version,
+                            "current_membership_version": current,
+                        }
+                    )
+                conn.execute(
+                    "UPDATE stores SET membership_version = ? WHERE store_id = ? AND membership_version < ?",
+                    (version, store_id, version),
+                )
+                conn.execute("COMMIT")
+                return HTTPStatus.OK, {
+                    "status": "updated",
+                    "store_id": store_id,
+                    "membership_version": version,
+                    "store_generation": str(row["store_generation"]),
+                }
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def put_fence(
+        self, store_id: str, key: str, epoch: int, value: Any
+    ) -> Tuple[int, Dict[str, Any]]:
+        if not isinstance(key, str) or not FENCE_KEY_RE.fullmatch(key) or ".." in key:
+            raise StoreBadRequestError("Invalid fence key")
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise StoreBadRequestError("Invalid fence epoch")
+        try:
+            canonical_value = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise StoreBadRequestError("Fence value must be JSON-serializable") from exc
+        if len(canonical_value.encode("utf-8")) > MAX_MANIFEST_SIZE:
+            raise StoreBadRequestError("Fence value too large")
+
+        now = time.time()
+        conn = self._conn()
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                store_row = conn.execute(
+                    "SELECT 1 FROM stores WHERE store_id = ?",
+                    (store_id,),
+                ).fetchone()
+                if store_row is None:
+                    conn.execute("ROLLBACK")
+                    raise StoreNotFoundError("Store not found")
+
+                existing = conn.execute(
+                    "SELECT epoch, value_json FROM fences WHERE store_id = ? AND fence_key = ?",
+                    (store_id, key),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO fences (store_id, fence_key, epoch, value_json, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (store_id, key, epoch, canonical_value, now),
+                    )
+                    conn.execute("COMMIT")
+                    return HTTPStatus.OK, {
+                        "status": "updated",
+                        "store_id": store_id,
+                        "key": key,
+                        "epoch": epoch,
+                        "value": value,
+                    }
+
+                cur_epoch = int(existing["epoch"])
+                cur_value_json = str(existing["value_json"])
+                if cur_epoch < epoch:
+                    conn.execute(
+                        "UPDATE fences SET epoch = ?, value_json = ?, updated_at = ? "
+                        "WHERE store_id = ? AND fence_key = ? AND epoch < ?",
+                        (epoch, canonical_value, now, store_id, key, epoch),
+                    )
+                    conn.execute("COMMIT")
+                    return HTTPStatus.OK, {
+                        "status": "updated",
+                        "store_id": store_id,
+                        "key": key,
+                        "epoch": epoch,
+                        "value": value,
+                    }
+                if cur_epoch == epoch and cur_value_json == canonical_value:
+                    conn.execute("COMMIT")
+                    return HTTPStatus.OK, {
+                        "status": "unchanged",
+                        "store_id": store_id,
+                        "key": key,
+                        "epoch": epoch,
+                        "value": value,
+                    }
+                conn.execute("ROLLBACK")
+                raise StoreConflictError(
+                    {
+                        "error": "stale",
+                        "store_id": store_id,
+                        "key": key,
+                        "epoch": epoch,
+                        "current_epoch": cur_epoch,
+                        "current_value": json.loads(cur_value_json),
+                    }
+                )
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def get_fence(self, store_id: str, key: str) -> Dict[str, Any]:
+        if not isinstance(key, str) or not FENCE_KEY_RE.fullmatch(key) or ".." in key:
+            raise StoreBadRequestError("Invalid fence key")
+        conn = self._conn()
+        store_row = conn.execute(
+            "SELECT 1 FROM stores WHERE store_id = ?",
+            (store_id,),
+        ).fetchone()
+        if store_row is None:
+            raise StoreNotFoundError("Store not found")
+        row = conn.execute(
+            "SELECT epoch, value_json, updated_at FROM fences "
+            "WHERE store_id = ? AND fence_key = ?",
+            (store_id, key),
+        ).fetchone()
+        if row is None:
+            raise StoreNotFoundError("Fence not found")
+        return {
+            "store_id": store_id,
+            "key": key,
+            "epoch": int(row["epoch"]),
+            "value": json.loads(row["value_json"]),
+            "updated_at": row["updated_at"],
         }
 
     def get_blob(self, store_id: str, digest: str) -> bytes:
@@ -434,7 +720,7 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
         try:
             store_id, resource, sub, query = self._parse_store_route()
             if resource == "manifest" and sub is None:
-                raw, digest, head_seq = db.get_manifest(store_id)
+                raw, digest, head_seq, generation = db.get_manifest(store_id)
                 self._send_bytes(
                     HTTPStatus.OK,
                     raw,
@@ -442,6 +728,7 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                     extra_headers={
                         "X-AMail-Digest": digest,
                         "X-AMail-Head": str(head_seq),
+                        "X-AMail-Generation": generation,
                     },
                 )
             elif resource == "head" and sub is None:
@@ -461,6 +748,8 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                     content_type="application/octet-stream",
                     extra_headers={"X-AMail-Digest": sub},
                 )
+            elif resource == "fences" and sub is not None:
+                self._send_json(HTTPStatus.OK, db.get_fence(store_id, sub))
             else:
                 raise StoreNotFoundError("Unknown route")
         except StoreNotFoundError as exc:
@@ -483,6 +772,8 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
             elif resource == "messages" and sub is None:
                 body = self._read_body(limit=MAX_BLOB_SIZE * 2)
                 path_hdr = self.headers.get("X-AMail-Path")
+                expected_mv: Optional[int] = None
+                new_mv: Optional[int] = None
                 if path_hdr:
                     expected = self.headers.get("X-AMail-Digest")
                     path, raw = path_hdr, body
@@ -495,6 +786,12 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                         raise StoreBadRequestError("Expected JSON object")
                     path = data.get("path")
                     expected = data.get("digest")
+                    if "expected_membership_version" in data:
+                        expected_mv = data["expected_membership_version"]
+                    elif "membership_seq" in data:
+                        expected_mv = data["membership_seq"]
+                    if "membership_version" in data:
+                        new_mv = data["membership_version"]
                     b64 = data.get("content_b64")
                     if not isinstance(b64, str):
                         raise StoreBadRequestError("Missing content_b64")
@@ -502,7 +799,48 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                         raw = base64.b64decode(b64, validate=True)
                     except ValueError as exc:
                         raise StoreBadRequestError("Invalid base64 content") from exc
-                status, payload = db.append_message(store_id, path, raw, expected_digest=expected)
+                status, payload = db.append_message(
+                    store_id,
+                    path,
+                    raw,
+                    expected_digest=expected,
+                    expected_membership_version=expected_mv,
+                    membership_version=new_mv,
+                )
+                self._send_json(status, payload)
+            else:
+                raise StoreNotFoundError("Unknown route")
+        except StoreNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except StoreConflictError as exc:
+            self._send_json(HTTPStatus.CONFLICT, exc.payload)
+        except StoreBadRequestError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": type(exc).__name__})
+
+    def do_PUT(self) -> None:
+        if not self._check_auth():
+            return
+        db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+        try:
+            store_id, resource, sub, _query = self._parse_store_route()
+            body = self._read_body(limit=MAX_MANIFEST_SIZE * 2)
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise StoreBadRequestError("Invalid JSON body") from exc
+            if not isinstance(data, dict):
+                raise StoreBadRequestError("Expected JSON object")
+            if resource == "fences" and sub is not None:
+                if "epoch" not in data or "value" not in data:
+                    raise StoreBadRequestError("Missing epoch or value")
+                status, payload = db.put_fence(store_id, sub, data["epoch"], data["value"])
+                self._send_json(status, payload)
+            elif resource == "membership" and sub is None:
+                if "version" not in data:
+                    raise StoreBadRequestError("Missing version")
+                status, payload = db.set_membership_version(store_id, data["version"])
                 self._send_json(status, payload)
             else:
                 raise StoreNotFoundError("Unknown route")

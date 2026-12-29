@@ -29,6 +29,8 @@ class HttpSqliteTransport:
     """Append-only HTTP+SQLite WAL transport using stdlib http.client with keep-alive."""
 
     digest_scheme = "sha256"
+    supports_incremental = True
+    supports_fast_push = True
 
     def __init__(self, box: Dict[str, Any], store: Any, *, timeout: float = 15.0):
         self.box = box
@@ -54,6 +56,8 @@ class HttpSqliteTransport:
         self._conns_lock = threading.Lock()
         self._conns: List[http.client.HTTPConnection] = []
         self.quarantine_dir: Path = store.tmp_dir / "quarantine"
+        self.last_generation: str = ""
+        self.last_delta_paths: Optional[Dict[str, str]] = None
 
     def _auth_headers(self) -> Dict[str, str]:
         token = None
@@ -167,10 +171,20 @@ class HttpSqliteTransport:
     def prepare_local(self) -> None:
         require(not self.quarantine_dir.is_symlink(), "Unsafe quarantine cache")
 
+    def _record_generation(self, payload: Dict[str, Any]) -> str:
+        gen = payload.get("store_generation", "")
+        if gen:
+            require(isinstance(gen, str), "Invalid store generation")
+            if self.last_generation and self.last_generation != gen:
+                raise ValidationError("Remote store generation changed")
+            self.last_generation = gen
+        return self.last_generation
+
     def check_head(self) -> str:
         status, _, data = self._request("GET", self._store_prefix() + "/head")
         require(status == 200, f"Remote head check failed ({status})")
         payload = json.loads(data.decode("utf-8"))
+        self._record_generation(payload)
         head = str(payload["head"])
         require(head.isdigit(), "Invalid remote head")
         return head
@@ -181,6 +195,7 @@ class HttpSqliteTransport:
             return ""
         require(status == 200, f"Remote head fetch failed ({status})")
         payload = json.loads(data.decode("utf-8"))
+        self._record_generation(payload)
         head = str(payload["head"])
         require(head.isdigit(), "Invalid remote head")
         return head
@@ -206,6 +221,7 @@ class HttpSqliteTransport:
         require(status in (200, 201), f"Remote bootstrap failed ({status})")
         payload = json.loads(data.decode("utf-8"))
         require(payload.get("digest") == expected, "Bootstrap manifest digest mismatch")
+        self._record_generation(payload)
         head = str(payload["head"])
         require(head.isdigit(), "Invalid bootstrap head")
         return head
@@ -235,6 +251,7 @@ class HttpSqliteTransport:
         prev_head: str = "",
         prev_files: Optional[Dict[str, str]] = None,
     ) -> Tuple[str, Dict[str, str]]:
+        self.last_delta_paths = None
         if not head:
             return "", {}
         incremental = bool(prev_head and prev_head.isdigit() and prev_files and META in prev_files)
@@ -244,6 +261,7 @@ class HttpSqliteTransport:
         )
         require(status == 200, f"Failed to fetch events ({status})")
         payload = json.loads(data.decode("utf-8"))
+        self._record_generation(payload)
         manifest_digest = payload.get("manifest_digest", "")
         require(SHA256_RE.fullmatch(manifest_digest), "Invalid manifest digest")
 
@@ -256,6 +274,7 @@ class HttpSqliteTransport:
                 require(prev_files[META] == verified_manifest, "Published data changed or removed")
             files = dict(prev_files) if incremental and prev_files else {META: verified_manifest}
 
+        delta: Dict[str, str] = {}
         for ev in payload.get("events", []):
             path = ev.get("path", "")
             digest = ev.get("digest", "")
@@ -271,10 +290,14 @@ class HttpSqliteTransport:
             )
             if path in files:
                 require(files[path] == digest, "Published data changed or removed")
+            else:
+                delta[path] = digest
             files[path] = digest
 
         latest_head = str(payload.get("head", head))
         require(latest_head.isdigit(), "Invalid snapshot head")
+        if incremental:
+            self.last_delta_paths = delta
         return latest_head, files
 
     def fetch_blob(self, path: str, expected_digest: str) -> bytes:
@@ -311,21 +334,28 @@ class HttpSqliteTransport:
         return self.fetch_blob(path, expected_digest)
 
     def append(
-        self, base_head: str, files_to_add: Dict[str, bytes]
+        self,
+        base_head: str,
+        files_to_add: Dict[str, bytes],
+        *,
+        expected_membership_version: Optional[int] = None,
+        membership_version: Optional[int] = None,
     ) -> Tuple[str, Dict[str, str]]:
         contiguous_head = int(base_head) if base_head and base_head.isdigit() else 0
         has_gap = False
         added: Dict[str, str] = {}
         for path, raw in files_to_add.items():
             digest = content_digest(raw, scheme="sha256")
-            payload = json.dumps(
-                {
-                    "path": path,
-                    "digest": digest,
-                    "content_b64": base64.b64encode(raw).decode("ascii"),
-                },
-                separators=(",", ":"),
-            ).encode("utf-8")
+            body_obj: Dict[str, Any] = {
+                "path": path,
+                "digest": digest,
+                "content_b64": base64.b64encode(raw).decode("ascii"),
+            }
+            if expected_membership_version is not None:
+                body_obj["expected_membership_version"] = expected_membership_version
+            if membership_version is not None:
+                body_obj["membership_version"] = membership_version
+            payload = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
             status, _, data = self._request(
                 "POST",
                 self._store_prefix() + "/messages",
@@ -333,9 +363,14 @@ class HttpSqliteTransport:
                 content_type="application/json",
             )
             if status == 409:
-                raise ValidationError(f"Published data conflict for {path}")
+                try:
+                    err = json.loads(data.decode("utf-8")).get("error", "conflict")
+                except (UnicodeDecodeError, ValueError):
+                    err = "conflict"
+                raise ValidationError(f"Published data conflict ({err}) for {path}")
             require(status in (200, 201), f"Remote append failed ({status})")
             resp = json.loads(data.decode("utf-8"))
+            self._record_generation(resp)
             require(resp.get("digest") == digest, "Unverified push")
             seq = int(resp["seq"])
             if not has_gap and seq == contiguous_head + 1:
@@ -344,6 +379,46 @@ class HttpSqliteTransport:
                 has_gap = True
             added[path] = digest
         return str(contiguous_head), added
+
+    def set_membership_version(self, version: int) -> Dict[str, Any]:
+        payload = json.dumps({"version": version}, separators=(",", ":")).encode("utf-8")
+        status, _, data = self._request(
+            "PUT",
+            self._store_prefix() + "/membership",
+            body=payload,
+            content_type="application/json",
+        )
+        if status == 409:
+            raise ValidationError("Stale membership version")
+        require(status == 200, f"Membership version update failed ({status})")
+        resp = json.loads(data.decode("utf-8"))
+        self._record_generation(resp)
+        return resp
+
+    def put_fence(self, key: str, epoch: int, value: Any) -> Tuple[bool, Dict[str, Any]]:
+        payload = json.dumps(
+            {"epoch": epoch, "value": value}, separators=(",", ":")
+        ).encode("utf-8")
+        status, _, data = self._request(
+            "PUT",
+            self._store_prefix() + "/fences/" + quote(key, safe="/"),
+            body=payload,
+            content_type="application/json",
+        )
+        if status == 409:
+            return False, json.loads(data.decode("utf-8"))
+        require(status in (200, 201), f"Fence update failed ({status})")
+        return True, json.loads(data.decode("utf-8"))
+
+    def get_fence(self, key: str) -> Optional[Dict[str, Any]]:
+        status, _, data = self._request(
+            "GET",
+            self._store_prefix() + "/fences/" + quote(key, safe="/"),
+        )
+        if status == 404:
+            return None
+        require(status == 200, f"Fence fetch failed ({status})")
+        return json.loads(data.decode("utf-8"))
 
     def wait_events(
         self, since_head: str, wait_seconds: float = 0.0
@@ -357,6 +432,7 @@ class HttpSqliteTransport:
         )
         require(status == 200, f"Event wait failed ({status})")
         payload = json.loads(data.decode("utf-8"))
+        self._record_generation(payload)
         head = str(payload["head"])
         blobs = [
             RemoteBlob(

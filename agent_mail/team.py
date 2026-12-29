@@ -208,63 +208,98 @@ def configure(alias, name, adapter, capabilities=(), enabled=True, mount=True):
         return box
 
 
-def verify_messages(box, messages, trusted, *, unchanged=()):
+def _verify_one_message(box, m, users, owners, keys, groups, trusted, unchanged, verify_fn):
+    check(
+        address(m.from_agent)
+        and len(m.to) == 1
+        and (address(m.to[0]) or broadcast(m.to[0])),
+        "Expected qualified addressing",
+    )
+    owner = m.from_agent.split("@")[1]
+    # Only reuse a verified signature for identical pinned bytes. Replay the
+    # complete signed roster and per-message authorization in chronological order.
+    pub = trusted.get(owner) if m.id in unchanged else None
+    if not pub:
+        pub = verify_fn(box["store_id"], m)
+    check(keys.get(owner, pub) == pub, "Account signing key changed")
+    tags = m.refs[:-2]
+    target = m.to[0]
+    if tags == [DIRECTORY]:
+        check(
+            not m.target_session and not m.expects_reply,
+            "Directory cannot trigger a job",
+        )
+        item, collection = directory_entry(m, users, owners)
+        if collection == "profile":
+            keys[owner] = pub
+            users[owner] = item
+        else:
+            # A client can compose offline against an earlier signed roster.
+            # Only accept a complete snapshot published by the group owner.
+            snapshot = tuple(MEMBER + a for a in item["members"])
+            groups.setdefault(item["name"], set()).add(snapshot)
+    else:
+        check(
+            owner in users
+            and any(
+                s["enabled"] and s["name"] + "@" + owner == m.from_agent
+                for s in users[owner]["agents"]
+            ),
+            "Unregistered sender",
+        )
+        if target.startswith("#"):
+            g = groups.get(target[1:])
+            check(g and tuple(tags) in g, "Group snapshot mismatch")
+        else:
+            check(not tags, "Unexpected team metadata")
+        check(
+            not m.target_session
+            or (
+                address(target)
+                and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", m.target_session)
+            ),
+            "Invalid destination session",
+        )
+
+
+def _export_team_state(users, owners, groups):
+    return {
+        "users": users,
+        "owners": owners,
+        "groups": {name: [list(s) for s in snaps] for name, snaps in groups.items()},
+    }
+
+
+def _import_team_state(state):
+    if not state:
+        return {}, {}, {}
+    users = {k: dict(v) for k, v in state.get("users", {}).items()}
+    owners = dict(state.get("owners", {}))
+    groups = {
+        name: {tuple(s) for s in snaps}
+        for name, snaps in state.get("groups", {}).items()
+    }
+    return users, owners, groups
+
+
+def verify_messages_with_state(box, messages, trusted, *, unchanged=(), state=None):
+    """Verify messages and return (keys, serializable_team_state).
+
+    When `state` is provided (from a prior verified snapshot), only `messages`
+    (the incremental delta) are verified against the cached roster state.
+    """
     from .team_signing import verify
 
     ordered = sorted(messages, key=lambda m: m.id)
-    users, owners, keys, groups = {}, {}, dict(trusted), {}
+    users, owners, groups = _import_team_state(state)
+    keys = dict(trusted)
     for m in ordered:
-        check(
-            address(m.from_agent)
-            and len(m.to) == 1
-            and (address(m.to[0]) or broadcast(m.to[0])),
-            "Expected qualified addressing",
-        )
-        owner = m.from_agent.split("@")[1]
-        # Only reuse a verified signature for identical pinned bytes. Replay the
-        # complete signed roster and per-message authorization in chronological order.
-        pub = trusted.get(owner) if m.id in unchanged else None
-        if not pub:
-            pub = verify(box["store_id"], m)
-        check(keys.get(owner, pub) == pub, "Account signing key changed")
-        tags = m.refs[:-2]
-        target = m.to[0]
-        if tags == [DIRECTORY]:
-            check(
-                not m.target_session and not m.expects_reply,
-                "Directory cannot trigger a job",
-            )
-            item, collection = directory_entry(m, users, owners)
-            if collection == "profile":
-                keys[owner] = pub
-                users[owner] = item
-            else:
-                # A client can compose offline against an earlier signed roster.
-                # Only accept a complete snapshot published by the group owner.
-                snapshot = tuple(MEMBER + a for a in item["members"])
-                groups.setdefault(item["name"], set()).add(snapshot)
-        else:
-            check(
-                owner in users
-                and any(
-                    s["enabled"] and s["name"] + "@" + owner == m.from_agent
-                    for s in users[owner]["agents"]
-                ),
-                "Unregistered sender",
-            )
-            if target.startswith("#"):
-                g = groups.get(target[1:])
-                check(g and tuple(tags) in g, "Group snapshot mismatch")
-            else:
-                check(not tags, "Unexpected team metadata")
-            check(
-                not m.target_session
-                or (
-                    address(target)
-                    and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", m.target_session)
-                ),
-                "Invalid destination session",
-            )
+        _verify_one_message(box, m, users, owners, keys, groups, trusted, unchanged, verify)
+    return keys, _export_team_state(users, owners, groups)
+
+
+def verify_messages(box, messages, trusted, *, unchanged=()):
+    keys, _ = verify_messages_with_state(box, messages, trusted, unchanged=unchanged)
     return keys
 
 
