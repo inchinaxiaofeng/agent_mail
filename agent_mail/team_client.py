@@ -516,6 +516,8 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
     # stamp, so a blocked adapter cannot accumulate work or delay the next fetch.
     from .room_live import Scheduler
     rooms = Scheduler()
+    from .room_router import RoomRouterScheduler
+    room_router = RoomRouterScheduler()
     from . import discovery
     topic_task = None
     next_check = 0
@@ -546,6 +548,13 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                             results.append(error)
                     except Exception as exc:
                         results.append({"mailbox":alias, "room_error":type(exc).__name__})
+                if not once and not box.get("observe"):
+                    try:
+                        routed_rooms = room_router.tick(box)
+                        if routed_rooms and (routed_rooms.get("triage") or routed_rooms.get("updates")):
+                            results.append(routed_rooms)
+                    except Exception as exc:
+                        results.append({"mailbox": alias, "room_router_error": type(exc).__name__})
             for alias, future in list(routing.items()):
                 if future.done():
                     results.append(routing.pop(alias).result())
@@ -571,7 +580,8 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                     routing[alias] = workers.submit(route, alias)
             results = [r for r in results if r is not None]
             if live:
-                results = [r for r in results if r.get("error") or r.get("room_error") or r.get("received") or r.get("published")
+                results = [r for r in results if r.get("error") or r.get("room_error") or r.get("room_router_error")
+                           or r.get("triage") or r.get("updates") or r.get("received") or r.get("published")
                            or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
             if results or once:
                 print(json.dumps(results), flush=True)

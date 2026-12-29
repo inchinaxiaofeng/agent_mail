@@ -1255,7 +1255,18 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
-            if segments in (["api", "room"], ["api","room","subscription"], ["api","room","hub"], ["api","room","discovery"], ["api","room","invite"]) and method == "POST":
+            if segments in (
+                ["api", "room"],
+                ["api", "room", "subscription"],
+                ["api", "room", "hub"],
+                ["api", "room", "discovery"],
+                ["api", "room", "invite"],
+                ["api", "room", "repos"],
+                ["api", "room", "list"],
+                ["api", "room", "detail"],
+                ["api", "room", "membership"],
+                ["api", "room", "comment"],
+            ) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
                 allowed = {"127.0.0.1", "localhost", "[::1]"}
@@ -1310,6 +1321,63 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         raise _HTTPError(403, str(exc)) from None
                     self._send_json(200, result)
                     return
+                if segments[-1] in ("repos", "list", "detail", "membership", "comment"):
+                    from . import github_rooms
+                    from .hub import PermissionDenied
+                    owner = (self.web_server.store.home == (Path.home()/".agent_mail").resolve()
+                             and self.web_server.default_agent == "human")
+                    try:
+                        if segments[-1] == "repos":
+                            self._send_json(200, {"repos": github_rooms.list_mounted_repos()})
+                            return
+                        if segments[-1] == "list":
+                            if not isinstance(body.get("repo"), str) or not body["repo"].strip():
+                                raise _HTTPError(400, "请指定仓库或团队邮箱别名")
+                            result = github_rooms.list_rooms(
+                                body["repo"],
+                                body.get("kind", "discussions"),
+                                page=int(body.get("page", 1)),
+                                cursor=str(body.get("cursor") or ""),
+                                focus=str(body.get("focus") or ""),
+                                status=str(body.get("status") or "all"),
+                                local_owner=owner,
+                            )
+                            self._send_json(200, result)
+                            return
+                        if isinstance(body.get("repo"), str) and isinstance(body.get("kind"), str) and "number" in body:
+                            r_repo, r_kind, r_num = body["repo"], body["kind"], int(body["number"])
+                        elif body.get("url"):
+                            parsed = github_rooms.parse_github_url(str(body["url"]))
+                            if not parsed:
+                                raise _HTTPError(400, "无效的 GitHub 讨论室链接")
+                            r_repo, r_kind, r_num = parsed
+                        else:
+                            raise _HTTPError(400, "请提供 url 或 repo、kind、number")
+                        if segments[-1] == "detail":
+                            self._send_json(200, github_rooms.get_room_detail(r_repo, r_kind, r_num, local_owner=owner))
+                            return
+                        if segments[-1] == "membership":
+                            if not isinstance(body.get("status"), str):
+                                raise _HTTPError(400, "请指定 status")
+                            membership = github_rooms.set_membership(
+                                r_repo,
+                                r_kind,
+                                r_num,
+                                body["status"],
+                                decided_by="human",
+                                reason=str(body.get("reason") or ""),
+                                assigned_sid=str(body.get("assigned_sid") or ""),
+                                title=str(body.get("title") or ""),
+                                url=str(body.get("url") or ""),
+                            )
+                            self._send_json(200, {"ok": True, "membership": membership})
+                            return
+                        if not isinstance(body.get("body"), str):
+                            raise _HTTPError(400, "请提供评论正文")
+                        self._send_json(200, github_rooms.post_comment(r_repo, r_kind, r_num, body["body"], local_owner=owner))
+                        return
+                    except PermissionDenied as exc:
+                        raise _HTTPError(403, str(exc)) from None
                 if segments[-1] == "subscription":
                     from .room_live import local
                     if (set(body) not in ({"url","op"}, {"url","op","target"})

@@ -142,10 +142,19 @@ def _build_parser() -> argparse.ArgumentParser:
     invitations.register(sub, common)
     hub.register(sub)
     discovery.register(sub)
-    room = sub.add_parser("room", help="Preview a GitHub issue or comment without posting")
+    room = sub.add_parser("room", help="Preview or manage GitHub Discussions/Issues rooms")
     room.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output compact JSON")
     room.add_argument("--pretty", action="store_true", default=argparse.SUPPRESS, help="Output full JSON")
-    room.add_argument("url", nargs="?", help="GitHub issue URL, optionally ending in #issuecomment-ID")
+    room.add_argument("url", nargs="?", help="Subcommand (repos|list|show|join|mute|comment|sync) or GitHub issue URL")
+    room.add_argument("room_extra", nargs="*", help=argparse.SUPPRESS)
+    room.add_argument("--kind", choices=("discussions", "issues"), default="discussions")
+    room.add_argument("--status", choices=("all", "joined", "discovered", "muted"), default="all")
+    room.add_argument("--by", dest="room_by", default="cli")
+    room.add_argument("--reason", dest="room_reason", default="")
+    room.add_argument("--assign", dest="room_assign", default="")
+    room.add_argument("--body", dest="room_body", default=None)
+    room.add_argument("--body-file", dest="room_body_file", default=None)
+    room.add_argument("--dispatch", dest="room_dispatch", action="store_true")
     actions = room.add_mutually_exclusive_group()
     for flag, action in [("list","list"), ("subscribe","subscribe"), ("unsubscribe","unsubscribe"), ("signals","signals"),
                          ("install-action","install"), ("install-agent-action","install-agent"), ("check","check")]:
@@ -984,6 +993,84 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
     if args.command == "room":
         from . import issue_room
+        if args.url in ("repos", "list", "show", "join", "mute", "comment", "sync") and not (
+            args.action or args.ping is not None or args.room_client or args.wake
+            or args.allow or args.room_sender is not None or args.room_target is not None or args.draft
+        ):
+            if args.mailbox or home or node:
+                raise ValueError("room subcommands do not use --mailbox, --home or --node")
+            from . import github_rooms, mailboxes as mb, room_router
+            verb, extra = args.url, list(args.room_extra)
+
+            def _room_target(parts: list[str]) -> tuple[str, str, int]:
+                if len(parts) == 1:
+                    parsed = github_rooms.parse_github_url(parts[0])
+                    if not parsed:
+                        raise ValidationError("无效的 GitHub 讨论室链接")
+                    return parsed
+                if len(parts) == 3:
+                    try:
+                        num = int(parts[2])
+                    except ValueError as exc:
+                        raise ValidationError("无效的编号") from exc
+                    return parts[0], parts[1], num
+                raise ValidationError("用法：提供 GitHub 链接，或 REPO KIND NUMBER")
+
+            if verb == "repos":
+                result = {"repos": github_rooms.list_mounted_repos()}
+            elif verb == "list":
+                if len(extra) > 1:
+                    raise ValidationError("用法：amail room list [REPO|ALIAS]")
+                if extra:
+                    result = github_rooms.list_rooms(extra[0], args.kind, status=args.status)
+                else:
+                    repos = github_rooms.list_mounted_repos()
+                    if not repos:
+                        raise ValidationError("未找到已挂载的团队仓库")
+                    if len(repos) == 1:
+                        result = github_rooms.list_rooms(repos[0]["repo"], args.kind, status=args.status)
+                    else:
+                        items = []
+                        for r in repos:
+                            if (args.kind == "discussions" and r["can_read_discussions"]) or (
+                                args.kind == "issues" and r["can_read_issues"]
+                            ):
+                                items.extend(github_rooms.list_rooms(r["repo"], args.kind, status=args.status)["items"])
+                        result = {"kind": args.kind, "status": args.status, "items": items}
+            elif verb == "show":
+                r_repo, r_kind, r_num = _room_target(extra)
+                result = github_rooms.get_room_detail(r_repo, r_kind, r_num)
+            elif verb in ("join", "mute"):
+                r_repo, r_kind, r_num = _room_target(extra)
+                membership = github_rooms.set_membership(
+                    r_repo, r_kind, r_num, "joined" if verb == "join" else "muted",
+                    decided_by=args.room_by, reason=args.room_reason,
+                    assigned_sid=args.room_assign if verb == "join" else "",
+                )
+                result = {"ok": True, "membership": membership}
+            elif verb == "comment":
+                r_repo, r_kind, r_num = _room_target(extra)
+                body = _read_text_arg(args.room_body, args.room_body_file)
+                result = github_rooms.post_comment(r_repo, r_kind, r_num, body)
+            else:
+                if len(extra) > 1:
+                    raise ValidationError("用法：amail room sync [REPO|ALIAS] [--dispatch]")
+                if extra:
+                    _, box = github_rooms.resolve_repo_or_alias(extra[0])
+                    if not box:
+                        raise ValidationError("请指定已挂载的团队仓库或邮箱别名")
+                    result = (room_router.tick(box, force=True) if args.room_dispatch
+                              else github_rooms.sync_repo(box))
+                else:
+                    boxes = [b for b in mb.entries().values()
+                             if b.get("enabled") and not b.get("mounting") and mb.team(b) and b.get("repository")]
+                    results = [
+                        (room_router.tick(b, force=True) if args.room_dispatch else github_rooms.sync_repo(b))
+                        for b in boxes
+                    ]
+                    result = {"results": results}
+            _print_json(result, pretty=pretty)
+            return 0
         if args.action or args.ping is not None or args.room_client or args.wake or args.allow or args.room_sender is not None or args.room_target is not None:
             if not args.mailbox or home or node:
                 raise ValueError("Specify --mailbox ALIAS before room")

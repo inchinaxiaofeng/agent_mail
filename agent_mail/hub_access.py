@@ -40,20 +40,22 @@ def resolve(alias, kind, publish_as):
     return box
 
 
-def web_client(repo, source, *, local_owner):
-    """Only an explicit local Hub read may use the matching mailbox."""
+def web_client(repo, source, *, local_owner, publish=False):
+    """Only an explicit local Hub read or write may use the matching mailbox."""
     require(source in hub.KINDS, "请选择 Issue 或 Discussion")
     matches = [b for b in mailboxes.entries().values()
                if mailboxes.team(b) and b["repository"].casefold() == repo.casefold()]
     if not matches:
-        return hub.GitHub(repo)
+        return hub.GitHub(repo, publish=publish)
     if len(matches) != 1 or not matches[0]["enabled"] or matches[0].get("mounting"):
         raise hub.PermissionDenied("请核对团队仓库是否已完成唯一的邮箱挂载。")
     if not local_owner:
         raise hub.PermissionDenied("团队仓库仅限本机个人邮箱浏览。")
-    allow_feature(matches[0], source)
+    if publish and matches[0].get("observe"):
+        raise hub.PermissionDenied("旁观邮箱不能发布")
+    allow_feature(matches[0], source, publishing=publish)
     # Board uses GraphQL for both sources, even when Discussions are disabled.
-    return TeamHub(matches[0], graphql_feature=source)
+    return TeamHub(matches[0], publish=publish, graphql_feature=source)
 
 
 class TeamHub(hub.GitHub):

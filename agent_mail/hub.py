@@ -131,7 +131,11 @@ def card(api, kind, row, detail=False):
     body = row.get("body") or ""
     user = row.get("user" if issue else "author") or {}
     out = dict(kind=kind, number=number, title=_text(row["title"], 130),
-               by=_text(user.get("login"), 60) or "unknown", url=url, summary=summary(body))
+               by=_text(user.get("login"), 60) or "unknown", url=url, summary=summary(body),
+               updated=str(row.get("updated_at") or row.get("updatedAt") or ""),
+               comment_count=(row["comments"] if type(row.get("comments")) is int
+                              else int(row["comments"].get("totalCount") or 0)
+                              if isinstance(row.get("comments"), dict) else 0))
     if issue:
         out.update(assignees=[_text(u["login"], 50) for u in row["assignees"]],
                    acceptance=acceptance(body), state=row["state"])
@@ -142,7 +146,7 @@ def card(api, kind, row, detail=False):
     return out
 
 
-FIELDS = "number url title body author{login} category{name} answer{id}"
+FIELDS = "number url title body updatedAt author{login} category{name} answer{id}"
 COMMENT = "url body author{login}"
 
 
@@ -157,7 +161,7 @@ def read_page(api, kind, number, page, cursor):
         args = "(first:20,after:$after)"
         nodes = "pageInfo{hasNextPage endCursor} nodes{"
         if number:
-            fields = ("discussion(number:$n){" + FIELDS + " comments" + args + "{" + nodes +
+            fields = ("discussion(number:$n){" + FIELDS + " comments" + args + "{totalCount " + nodes +
                       COMMENT + " replies(first:5){totalCount nodes{" + COMMENT + "}}}}}")
             obj = api.query(fields, ",$after:String,$n:Int!", n=number, after=cursor or None)["discussion"]
             require(obj and obj["number"] == number, "未找到讨论")
@@ -174,7 +178,7 @@ def read_page(api, kind, number, page, cursor):
                     out["more_replies"] = True
         else:
             group = api.query("discussions(first:20,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){" +
-                              nodes + FIELDS + "}}", ",$after:String", after=cursor or None)["discussions"]
+                              nodes + FIELDS + " comments{totalCount}}}", ",$after:String", after=cursor or None)["discussions"]
             out["items"] = [card(api, kind, row) for row in group["nodes"]]
         if group["pageInfo"]["hasNextPage"]:
             out["next"] = group["pageInfo"]["endCursor"]

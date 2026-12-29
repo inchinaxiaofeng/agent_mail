@@ -915,7 +915,9 @@
   <script src="/static/team.js" defer></script>
   <script src="/static/delivery.js" defer></script>
   <dialog id="room" aria-labelledby="room-title">
-    <header><h2 id="room-title">GitHub 讨论室</h2><button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub">浏览仓库</button>
+    <header>
+      <h2 id="room-title">GitHub 讨论室</h2>
+      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub">高级浏览 / Board</button>
       <button type="button" id="room-close" aria-label="关闭讨论室">×</button>
     </header>
     <section id="hub" hidden aria-label="GitHub 仓库协作">
@@ -934,18 +936,37 @@
       <section id="hub-feed" tabindex="0" aria-label="仓库内容"></section>
       <div id="hub-pager"></div>
     </section>
-    <form id="room-open">
-      <input type="url" id="room-url" required maxlength="512" autocomplete="off" spellcheck="false"
-             placeholder="粘贴 GitHub Issue 或评论链接" aria-label="GitHub Issue 或评论链接">
-      <button type="submit">查看</button>
-    </form>
-    <p role="status" id="room-status">打开一个议题查看最近 5 条评论，或用评论链接直接定位原文。</p>
-    <section id="room-feed" tabindex="0" aria-label="讨论内容" hidden></section>
+    <section id="room-toolbar" aria-label="仓库与筛选">
+      <nav id="room-repos" aria-label="已挂载仓库"></nav>
+      <div id="room-controls">
+        <div id="room-kind-tabs" role="group" aria-label="讨论类型">
+          <button type="button" data-kind="discussions" aria-pressed="true">Discussion</button>
+          <button type="button" data-kind="issues" aria-pressed="false">Issue</button>
+        </div>
+        <div id="room-status-filter" role="group" aria-label="状态筛选">
+          <button type="button" data-status="all" aria-pressed="true">全部</button>
+          <button type="button" data-status="joined" aria-pressed="false">已加入</button>
+          <button type="button" data-status="discovered" aria-pressed="false">待决策</button>
+          <button type="button" data-status="muted" aria-pressed="false">已忽略</button>
+        </div>
+        <button type="button" id="room-refresh" title="刷新列表">刷新</button>
+      </div>
+      <form id="room-open">
+        <input type="url" id="room-url" required maxlength="512" autocomplete="off" spellcheck="false"
+               placeholder="粘贴 GitHub Discussion 或 Issue 链接直达" aria-label="GitHub Discussion 或 Issue 链接">
+        <button type="submit">直达</button>
+      </form>
+    </section>
+    <div id="room-detail-bar" hidden></div>
+    <p role="status" id="room-status">正在加载团队仓库…</p>
+    <section id="room-feed" tabindex="0" aria-label="讨论内容"></section>
     <footer id="room-reply" hidden>
-      <div><strong id="room-target"></strong><button type="button" id="room-back" hidden>返回议题</button></div>
-      <textarea id="room-body" maxlength="16000" rows="3" placeholder="写回复草稿，仅保留在当前窗口" aria-label="本地回复草稿"></textarea>
-      <div><small id="room-copy-note" role="status">复制后到 GitHub 粘贴并发布</small>
-        <button type="button" id="room-copy">复制带引用的草稿</button></div>
+      <textarea id="room-body" maxlength="16000" rows="3" placeholder="输入回复内容，直接发送到 GitHub…" aria-label="回复内容"></textarea>
+      <div class="room-reply-actions">
+        <small id="room-reply-note" role="status"></small>
+        <button type="button" id="room-copy" hidden>复制草稿</button>
+        <button type="button" id="room-send">直接发送到 GitHub</button>
+      </div>
     </footer>
   </dialog>
   <script src="/static/app.js" defer></script>
