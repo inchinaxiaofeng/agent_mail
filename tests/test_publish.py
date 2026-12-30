@@ -296,8 +296,8 @@ class Batch(unittest.TestCase):
         now = last.stat().st_mtime
         with patch.dict(os.environ, AMAIL_TOKEN_WORK="scoped"):
             os.utime(self.ex.anchor, (now - 180, now - 180))
-            self.assertAlmostEqual(delay(self.box, ["work"], now + 1), 19, places=4)
-            self.assertEqual(delay(self.box, ["work"], now + 20), 0)
+            self.assertAlmostEqual(delay(self.box, ["work"], now + 1), 59, places=4)
+            self.assertEqual(delay(self.box, ["work"], now + 60), 0)
             self.assertEqual(delay(self.box, ["other"], now + 20), 160)
             self.assertEqual(delay(self.box, [], now + 20, idle=60), 40)
             # A verified transfer is enough, even without an automated Live answer.
@@ -305,7 +305,7 @@ class Batch(unittest.TestCase):
             self.assertEqual(delay(self.box, ["work"], now + 4), 1)
             self.assertEqual(delay(self.box, ["work"], now + 5), 0)
             os.utime(last, (now + 179, now + 179))
-            self.assertAlmostEqual(delay(self.box, ["work"], now + 181), 18, places=4)
+            self.assertAlmostEqual(delay(self.box, ["work"], now + 181), 58, places=4)
             (self.tmp / "live-reply").touch()
             os.utime(self.tmp / "live-reply", (now + 179, now + 179))
             self.assertAlmostEqual(delay(self.box, ["work"], now + 181), 3, places=4)

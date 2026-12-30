@@ -162,6 +162,8 @@ extension PanelApp {
                 print("OK independent approval counts and read-only review command")
                 let before = island.simulatedPosts.count
                 heartbeat()
+                precondition(island.simulatedPosts.count == before)
+                heartbeat(at: Date().addingTimeInterval(Island.keepaliveInterval + 1))
                 precondition(island.simulatedPosts.count == before+1)
                 for data in island.simulatedPosts {
                     precondition(Set(data.keys)==["unread","expanded","online","reviews","confirmations"] && PropertyListSerialization.propertyList(data,isValidFor:.binary))

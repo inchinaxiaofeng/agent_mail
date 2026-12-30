@@ -22,7 +22,7 @@
 		<string>--agent</string>
 		<string>agy</string>
 		<string>--fallback-interval</string>
-		<string>60</string>
+		<string>300</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

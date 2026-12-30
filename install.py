@@ -19,7 +19,16 @@ def main():
     src = Path(__file__).resolve().parent
     py = [sys.executable, "-E", "-X", "utf8", "-m"]
     print("Installing Agent Mail" + ("" if args.no_service else " + background team sync at sign-in"), flush=True)
-    subprocess.run([*py, "pip", "install", ".[desktop]"], cwd=src, check=True)
+    try:
+        subprocess.run([*py, "pip", "install", ".[desktop]"], cwd=src, check=True)
+    except subprocess.CalledProcessError:
+        print(
+            "Warning: optional desktop dependencies (including cryptography) failed to install; "
+            "falling back to base install (team signing will use openssl CLI if cryptography is absent).",
+            file=sys.stderr,
+            flush=True,
+        )
+        subprocess.run([*py, "pip", "install", "."], cwd=src, check=True)
     if not args.no_service:
         # Verify the installed package independently of the current source tree.
         with tempfile.TemporaryDirectory() as workdir:

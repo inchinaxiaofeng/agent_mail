@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import copy
 from datetime import datetime
 import hmac
 from http import HTTPStatus
@@ -9,6 +11,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -166,7 +169,110 @@ def _body_str_list(body: Dict[str, Any], key: str) -> Optional[Union[str, List[s
 # ----------------------------------------------------------------------
 
 
-def _get_git_status(home: Path) -> Dict[str, Any]:
+_GIT_STATUS_TTL = 30.0
+_GIT_STATUS_CACHE_MAX_SIZE = 128
+_GIT_STATUS_CACHE_LOCK = threading.Lock()
+_GIT_STATUS_CACHE: "OrderedDict[str, Tuple[Tuple[int, int, int], float, Dict[str, Any]]]" = OrderedDict()
+_OVERVIEW_CACHE_TTL = 30.0
+_REMOTE_SECTION_RE = re.compile(r'^\[remote\s+"([^"]+)"\]$', re.IGNORECASE)
+
+
+def _env_access_log_enabled() -> bool:
+    return os.environ.get("AMAIL_WEB_ACCESS_LOG", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_git_dir(home: Path) -> Optional[Path]:
+    dot_git = home / ".git"
+    if not dot_git.exists():
+        return None
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return None
+        if first_line.lower().startswith("gitdir:"):
+            raw = first_line.split(":", 1)[1].strip()
+            if raw:
+                target = Path(raw)
+                return target if target.is_absolute() else (home / target).resolve()
+    return None
+
+
+def _git_config_path(git_dir: Path) -> Path:
+    commondir = git_dir / "commondir"
+    if commondir.is_file():
+        try:
+            rel = commondir.read_text(encoding="utf-8", errors="replace").strip()
+            if rel:
+                common = Path(rel)
+                base = common if common.is_absolute() else (git_dir / common).resolve()
+                return base / "config"
+        except OSError:
+            pass
+    return git_dir / "config"
+
+
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _git_dir_stamp(home: Path) -> Tuple[int, int, int]:
+    git_dir = _resolve_git_dir(home)
+    if git_dir is None:
+        return (0, 0, 0)
+    return (
+        _stat_mtime_ns(git_dir / "HEAD"),
+        _stat_mtime_ns(git_dir / "index"),
+        _stat_mtime_ns(_git_config_path(git_dir)),
+    )
+
+
+def _read_git_remote(git_dir: Path) -> Optional[str]:
+    config_path = _git_config_path(git_dir)
+    try:
+        lines = config_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    current_remote: Optional[str] = None
+    first_url: Optional[str] = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("["):
+            match = _REMOTE_SECTION_RE.match(line)
+            current_remote = match.group(1) if match else None
+            continue
+        if current_remote is not None and "=" in line:
+            key, val = line.split("=", 1)
+            if key.strip().lower() == "url":
+                url = val.strip()
+                if url:
+                    if current_remote == "origin":
+                        return url
+                    if first_url is None:
+                        first_url = url
+    return first_url
+
+
+def _invalidate_git_status_cache(home: Path) -> None:
+    cache_key = str(home.resolve())
+    with _GIT_STATUS_CACHE_LOCK:
+        _GIT_STATUS_CACHE.pop(cache_key, None)
+
+
+def clear_git_status_cache() -> None:
+    """Clear the in-process git status TTL cache."""
+    with _GIT_STATUS_CACHE_LOCK:
+        _GIT_STATUS_CACHE.clear()
+
+
+def _get_git_status(home: Path, *, ttl: float = _GIT_STATUS_TTL) -> Dict[str, Any]:
     empty: Dict[str, Any] = {
         "is_repo": False,
         "remote": None,
@@ -174,69 +280,81 @@ def _get_git_status(home: Path) -> Dict[str, Any]:
         "commit": None,
         "dirty": False,
     }
-    if not home.exists() or not (home / ".git").exists():
+    if not home.exists():
         return empty
+    git_dir = _resolve_git_dir(home)
+    if git_dir is None:
+        return empty
+
+    cache_key = str(home.resolve())
+    git_stamp = (
+        _stat_mtime_ns(git_dir / "HEAD"),
+        _stat_mtime_ns(git_dir / "index"),
+        _stat_mtime_ns(_git_config_path(git_dir)),
+    )
+    now = time.monotonic()
+    with _GIT_STATUS_CACHE_LOCK:
+        cached = _GIT_STATUS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == git_stamp and now < cached[1]:
+            _GIT_STATUS_CACHE.move_to_end(cache_key)
+            return dict(cached[2])
 
     git_bin = _find_git()
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
 
-    def _run(args: List[str]) -> Optional[subprocess.CompletedProcess]:
-        try:
-            return subprocess.run(
-                [git_bin, *args],
-                cwd=str(home),
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=3,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
+    try:
+        proc = subprocess.run(
+            [git_bin, "--no-optional-locks", "status", "--porcelain=v2", "--branch"],
+            cwd=str(home),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return empty
 
-    check_proc = _run(["rev-parse", "--is-inside-work-tree"])
-    if check_proc is None or check_proc.returncode != 0 or check_proc.stdout.strip() != "true":
+    if proc.returncode != 0:
         return empty
 
     branch: Optional[str] = None
-    br_proc = _run(["symbolic-ref", "--short", "HEAD"])
-    if br_proc is not None and br_proc.returncode == 0 and br_proc.stdout.strip():
-        branch = br_proc.stdout.strip()
-    else:
-        ab_proc = _run(["rev-parse", "--abbrev-ref", "HEAD"])
-        if ab_proc is not None and ab_proc.returncode == 0 and ab_proc.stdout.strip():
-            branch = ab_proc.stdout.strip()
-
     commit: Optional[str] = None
-    sha_proc = _run(["rev-parse", "--short", "HEAD"])
-    if sha_proc is not None and sha_proc.returncode == 0 and sha_proc.stdout.strip():
-        commit = sha_proc.stdout.strip()
-
-    remote: Optional[str] = None
-    rem_proc = _run(["remote", "get-url", "origin"])
-    if rem_proc is not None and rem_proc.returncode == 0 and rem_proc.stdout.strip():
-        remote = rem_proc.stdout.strip()
-    else:
-        rems_proc = _run(["remote"])
-        if rems_proc is not None and rems_proc.returncode == 0:
-            remotes = [line.strip() for line in rems_proc.stdout.splitlines() if line.strip()]
-            if remotes:
-                first_url = _run(["remote", "get-url", remotes[0]])
-                if first_url is not None and first_url.returncode == 0 and first_url.stdout.strip():
-                    remote = first_url.stdout.strip()
-
     dirty = False
-    st_proc = _run(["status", "--porcelain"])
-    if st_proc is not None and st_proc.returncode == 0:
-        dirty = bool(st_proc.stdout.strip())
+    for line in proc.stdout.splitlines():
+        if line.startswith("# branch.oid "):
+            oid = line[len("# branch.oid "):].strip()
+            if oid and oid != "(initial)":
+                commit = oid[:7]
+        elif line.startswith("# branch.head "):
+            head = line[len("# branch.head "):].strip()
+            if head == "(detached)":
+                branch = "HEAD"
+            elif head:
+                branch = head
+        elif line.startswith("# "):
+            continue
+        elif line.strip():
+            dirty = True
 
-    return {
+    result: Dict[str, Any] = {
         "is_repo": True,
-        "remote": remote,
+        "remote": _read_git_remote(git_dir),
         "branch": branch,
         "commit": commit,
         "dirty": dirty,
     }
+    post_stamp = (
+        _stat_mtime_ns(git_dir / "HEAD"),
+        _stat_mtime_ns(git_dir / "index"),
+        _stat_mtime_ns(_git_config_path(git_dir)),
+    )
+    with _GIT_STATUS_CACHE_LOCK:
+        _GIT_STATUS_CACHE[cache_key] = (post_stamp, time.monotonic() + max(0.0, float(ttl)), result)
+        _GIT_STATUS_CACHE.move_to_end(cache_key)
+        while len(_GIT_STATUS_CACHE) > _GIT_STATUS_CACHE_MAX_SIZE:
+            _GIT_STATUS_CACHE.popitem(last=False)
+    return dict(result)
 
 
 def _is_addressed_to(msg: Message, agent_id: str, agent_plans: Set[str]) -> bool:
@@ -374,13 +492,34 @@ class AgentMailWebAPI:
     def __init__(self, store: MailStore, default_agent: str = DEFAULT_AGENT) -> None:
         self.store = store
         self.default_agent = (default_agent or "").strip() or DEFAULT_AGENT
+        self._overview_lock = threading.Lock()
+        self._overview_cache: Dict[str, Tuple[str, Tuple[int, int, int], float, Dict[str, Any]]] = {}
+
+    def _invalidate_overview_cache(self) -> None:
+        with self._overview_lock:
+            self._overview_cache.clear()
 
     def _resolve_agent(self, value: Optional[str]) -> str:
         resolved = (value or "").strip() or self.default_agent
         return self.store._validate_agent_id(resolved, field_name="agent")
 
     def get_overview(self, agent: Optional[str] = None) -> Dict[str, Any]:
+        from .mailbox_api import revision
+
         agent_id = self._resolve_agent(agent)
+        rev = revision(self.store)
+        git_stamp = _git_dir_stamp(self.store.home)
+        now = time.monotonic()
+        with self._overview_lock:
+            cached = self._overview_cache.get(agent_id)
+            if (
+                cached is not None
+                and cached[0] == rev
+                and cached[1] == git_stamp
+                and now < cached[2]
+            ):
+                return copy.deepcopy(cached[3])
+
         all_msgs = list(self.store._iter_messages(reverse=True))
         counts = _mail_counts(self.store, agent_id, all_msgs, _build_reply_lookup(all_msgs))
         counts.pop("awaiting_ack")  # Only the mailbox list exposes this separate counter.
@@ -389,7 +528,7 @@ class AgentMailWebAPI:
         claim_conflicts = self.store.detect_claim_conflicts()
         peers = self.store.list_peers()
 
-        return {
+        overview: Dict[str, Any] = {
             "home": str(self.store.home),
             "node": self.store.node,
             "default_agent": self.default_agent,
@@ -406,6 +545,14 @@ class AgentMailWebAPI:
                 "peers": len(peers),
             },
         }
+        with self._overview_lock:
+            self._overview_cache[agent_id] = (
+                rev,
+                git_stamp,
+                time.monotonic() + _OVERVIEW_CACHE_TTL,
+                overview,
+            )
+        return copy.deepcopy(overview)
 
     def list_messages(
         self,
@@ -793,14 +940,18 @@ class AgentMailWebAPI:
         branch = _body_optional_str(payload, "branch")
         commit_message = _body_optional_str(payload, "commit_message")
         pull_only = _body_bool(payload, "pull_only", default=False)
-        return sync_store(
-            home=self.store.home,
-            remote=remote,
-            branch=branch,
-            commit_message=commit_message,
-            pull_only=pull_only,
-            node=self.store.node,
-        )
+        try:
+            return sync_store(
+                home=self.store.home,
+                remote=remote,
+                branch=branch,
+                commit_message=commit_message,
+                pull_only=pull_only,
+                node=self.store.node,
+            )
+        finally:
+            _invalidate_git_status_cache(self.store.home)
+            self._invalidate_overview_cache()
 
 
 # ----------------------------------------------------------------------
@@ -821,6 +972,7 @@ class AgentMailWebServer(ThreadingHTTPServer):
         quiet: bool = False,
         api_token: Optional[str] = None,
         cors_origin: Optional[str] = None,
+        access_log: Optional[bool] = None,
     ) -> None:
         self.store = store
         self.default_agent = (default_agent or "").strip() or DEFAULT_AGENT
@@ -834,6 +986,7 @@ class AgentMailWebServer(ThreadingHTTPServer):
             else (Path(__file__).resolve().parent / "static").resolve()
         )
         self.quiet = quiet
+        self.access_log = _env_access_log_enabled() if access_log is None else bool(access_log)
         self.api_token = (api_token or "").strip() or None
         self.cors_origin = (cors_origin or "").strip() or None
         super().__init__(server_address, AgentMailRequestHandler)
@@ -912,6 +1065,14 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         if self.web_server.quiet:
             return
+        if (
+            not self.web_server.access_log
+            and format == '"%s" %s %s'
+            and len(args) >= 2
+        ):
+            raw_code = str(args[1]).strip()
+            if raw_code.isdigit() and int(raw_code) < 400:
+                return
         super().log_message(format, *args)
 
     # ------------------------------------------------------------------
@@ -1607,6 +1768,7 @@ def create_server(
     quiet: bool = False,
     api_token: Optional[str] = None,
     cors_origin: Optional[str] = None,
+    access_log: Optional[bool] = None,
 ) -> AgentMailWebServer:
     """Create and configure a ThreadingHTTPServer for the agent_mail Web UI."""
     store = MailStore(home=home, node=node)
@@ -1626,6 +1788,7 @@ def create_server(
         quiet=quiet,
         api_token=api_token,
         cors_origin=cors_origin,
+        access_log=access_log,
     )
 
 
@@ -1639,6 +1802,7 @@ def serve(
     quiet: bool = False,
     api_token: Optional[str] = None,
     cors_origin: Optional[str] = None,
+    access_log: Optional[bool] = None,
 ) -> int:
     """Start the local HTTP server and block until interrupted."""
     server = create_server(
@@ -1650,6 +1814,7 @@ def serve(
         quiet=quiet,
         api_token=api_token,
         cors_origin=cors_origin,
+        access_log=access_log,
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "") else bound_host
@@ -1739,6 +1904,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional Access-Control-Allow-Origin value for cross-origin frontends (default: $AMAIL_WEB_CORS_ORIGIN)",
     )
     parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Log all HTTP requests including 2xx/3xx (or set AMAIL_WEB_ACCESS_LOG=1)",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"amail-web {__version__}",
@@ -1760,6 +1931,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         open_browser=args.open_browser,
         api_token=args.api_token,
         cors_origin=args.cors_origin,
+        access_log=True if args.verbose else None,
     )
 
 

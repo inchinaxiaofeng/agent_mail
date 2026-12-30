@@ -410,7 +410,7 @@ def _live_interval(box, tmp, now, idle):
     # probes update last-sync.json only, so they cannot keep a mailbox hot.
     anchor = tmp / "verified.json"
     recent_sync = anchor.exists() and now - anchor.stat().st_mtime < 180
-    return 5 if recent_reply or recent_sync else 20
+    return 5 if recent_reply or recent_sync else 60
 
 
 def _delay(box, live, now, idle=180):
@@ -463,7 +463,7 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, 
         if hasattr(select, "kqueue"):
             queue = select.kqueue()
             stack.callback(queue.close)
-            paths = [mb.config().parent] + [
+            paths = [mb.config().parent, mb.config().parent / "team-runtime"] + [
                 mb.location(b["store_id"]) / "tmp" for b in boxes
             ]
             for path in paths:
@@ -475,7 +475,7 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, 
                     flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
                     fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE)], 0, 0)
         now = time.time()
-        delays = [3 if managed else max(8, interval)]
+        delays = [max(8, interval)]
         for box in boxes:
             local = _local_delay(box, live, now)
             if local is not None:

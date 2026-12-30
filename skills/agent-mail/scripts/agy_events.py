@@ -43,7 +43,7 @@ from agent_mail.store import MailStore, resolve_home
 from agent_mail.watch import load_watch_config
 
 LABEL = "local.agent-mail.agy-events"
-DEFAULT_FALLBACK_INTERVAL = 60.0
+DEFAULT_FALLBACK_INTERVAL = 300.0
 DEFAULT_DEBOUNCE_SECONDS = 0.15
 
 LOGGER = logging.getLogger("agy_events")
@@ -373,7 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--fallback-interval",
         type=float,
         default=DEFAULT_FALLBACK_INTERVAL,
-        help="Periodic fallback refresh interval in seconds (default: 60.0)",
+        help="Periodic fallback refresh interval in seconds (default: 300.0)",
     )
     parser.add_argument(
         "--debounce-seconds",

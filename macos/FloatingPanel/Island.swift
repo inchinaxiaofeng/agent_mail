@@ -41,10 +41,17 @@ struct OwnerCounts: Decodable {
     var startup = true
     var presented = false
     var folded = false
+    static let keepaliveInterval: TimeInterval = 30
+    static let activeRefreshInterval: TimeInterval = 15
+    static let backgroundRefreshInterval: TimeInterval = 30
+    static let fullRefreshInterval: TimeInterval = 120
     var status = MailStatus()
     var lastPost: MailStatus?
+    var lastPublish = Date.distantPast
     var lastOverview = Date.distantPast
     var lastReviews = Date.distantPast
+    var lastFullRefresh = Date.distantPast
+    var lastRevision: String?
     var refreshing = false
     var pulse: Timer?
     var expiry: Timer?
@@ -109,7 +116,7 @@ extension PanelApp {
         let center = DistributedNotificationCenter.default()
         center.addObserver(self, selector:#selector(hostChanged(_:)), name:Island.host, object:nil, suspensionBehavior:.deliverImmediately)
         center.addObserver(self, selector:#selector(commandReceived(_:)), name:Island.command, object:nil, suspensionBehavior:.deliverImmediately)
-        let pulse = Timer(timeInterval:2, repeats:true) { [weak self] _ in
+        let pulse = Timer(timeInterval:5, repeats:true) { [weak self] _ in
             MainActor.assumeIsolated { self?.heartbeat() }
         }
         island.pulse = pulse
@@ -213,7 +220,9 @@ extension PanelApp {
         grip.isHidden = !island.panelDrag || !replacesIsland
         if grip.isHidden { island.dragAnchor = nil }
         if first {
+            let publishedBefore = island.lastPublish
             if island.folded { present(false) }
+            if island.lastPublish == publishedBefore { publish(force: true) }
         }
         if changed { resize(requested) }
     }
@@ -245,6 +254,9 @@ extension PanelApp {
         if booted {
             web.evaluateJavaScript("window.amSetFolded?.(\(fold))")
         }
+        #if !TEST
+        if !fold && island.presented { refreshIfStale() }
+        #endif
     }
 
     func present(_ visible: Bool) {
@@ -256,16 +268,18 @@ extension PanelApp {
         #if !TEST
         if visible {
             if !panel.isVisible { panel.orderFrontRegardless() }
+            refreshIfStale()
         } else { panel.orderOut(nil) }
         #endif
         publish()
     }
 
-    func publish(force: Bool = false) {
+    func publish(force: Bool = false, at now: Date = Date()) {
         island.status.expanded = island.presented && !island.folded
         let status = island.status
         guard force || status != island.lastPost else { return }
         island.lastPost = status
+        island.lastPublish = now
         #if TEST
         island.simulatedPosts.append(status.payload)
         #else
@@ -274,11 +288,20 @@ extension PanelApp {
         #endif
     }
 
-    func heartbeat() {
-        expire(at:Date())
-        publish(force:true)
+    func refreshIfStale() {
+        guard !island.refreshing,
+              Date().timeIntervalSince(min(island.lastOverview, island.lastReviews)) >= 5 else { return }
+        island.refreshing = true
+        Task { await refreshCount(force: true); island.refreshing = false }
+    }
+
+    func heartbeat(at now: Date = Date()) {
+        expire(at: now)
+        let keepalive = now.timeIntervalSince(island.lastPublish) >= Island.keepaliveInterval
+        publish(force: keepalive, at: now)
         // The web app skips overview refreshes when hidden or editing.
-        if Date().timeIntervalSince(min(island.lastOverview, island.lastReviews)) >= 5 && !island.refreshing {
+        let interval = (island.presented && !island.folded) ? Island.activeRefreshInterval : Island.backgroundRefreshInterval
+        if now.timeIntervalSince(min(island.lastOverview, island.lastReviews)) >= interval && !island.refreshing {
             island.refreshing = true
             Task { await refreshCount(); island.refreshing = false }
         }
@@ -327,14 +350,41 @@ extension PanelApp {
         return OwnerCounts(unread: total)
     }
 
-    func refreshCount() async {
+    static func mailRevision(fetch: (String) async throws -> (Int, Data)) async -> String? {
+        struct Revision: Decodable { let revision: String }
+        guard let (status, data) = try? await fetch("api/mail-revision"),
+              status == 200,
+              let rev = try? JSONDecoder().decode(Revision.self, from: data),
+              !rev.revision.isEmpty else { return nil }
+        return rev.revision
+    }
+
+    func refreshCount(force: Bool = false) async {
         let previous = island.lastOverview
         let reviewsAt = island.lastReviews
-        let count = try? await Self.ownerCounts { path in
+        let fetch: (String) async throws -> (Int, Data) = { [self] path in
             let url = URL(string:path, relativeTo:home)!.absoluteURL
             let request = URLRequest(url:url, cachePolicy:.reloadIgnoringLocalCacheData, timeoutInterval:4)
             let (data, response) = try await island.session.data(for:request)
             return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        }
+        let now = Date()
+        var rev: String? = nil
+        if !force && island.status.online && now.timeIntervalSince(island.lastFullRefresh) < Island.fullRefreshInterval {
+            rev = await Self.mailRevision(fetch: fetch)
+            if let rev, rev == island.lastRevision {
+                if previous == island.lastOverview { island.lastOverview = now }
+                if reviewsAt == island.lastReviews { island.lastReviews = now }
+                return
+            }
+        }
+        let count = try? await Self.ownerCounts(fetch: fetch)
+        if count != nil {
+            island.lastFullRefresh = Date()
+            if rev == nil { rev = await Self.mailRevision(fetch: fetch) }
+            if let rev { island.lastRevision = rev }
+        } else {
+            island.lastRevision = nil
         }
         if reviewsAt == island.lastReviews {
             island.lastReviews = Date()

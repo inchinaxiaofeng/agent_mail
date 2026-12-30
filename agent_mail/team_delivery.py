@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,7 +24,7 @@ from .live_platform import ensure_private_file
 from . import desktop, mailbox_events, mailboxes as mb, team_desktop
 from .frontmatter import parse_frontmatter
 from .models import Message
-from .store import ExternalStore, ValidationError
+from .store import ExternalStore, ValidationError, _clone_message
 from .sync import _file_lock, _sync_lock, fcntl
 from .team import address, directory, includes, is_broadcast_for, DIRECTORY
 from .team_signing import PUBLIC, SIGNATURE
@@ -624,6 +627,17 @@ def _dispatch(box, cfg, event, is_broadcast=False, *, store=None):
     raise ValidationError("Unsupported receiver")
 
 
+_VERIFIED_INBOX_CACHE_MAX_SIZE = 64
+_VERIFIED_INBOX_CACHE_LOCK = threading.Lock()
+_VERIFIED_INBOX_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
+
+
+def clear_verified_inbox_cache() -> None:
+    """Clear the in-process VerifiedInbox verification cache."""
+    with _VERIFIED_INBOX_CACHE_LOCK:
+        _VERIFIED_INBOX_CACHE.clear()
+
+
 class VerifiedInbox(ExternalStore):
     """Read only the exact bytes authenticated by Exchange, scoped before any MCP query."""
 
@@ -639,36 +653,83 @@ class VerifiedInbox(ExternalStore):
             return
         stamp = anchor.stat()
         self.generation = (stamp.st_ino, stamp.st_mtime_ns)
-        verified = json.loads(anchor.read_text(encoding="utf-8"))
-        # Older anchors have no store stamp. Never accept a different store's snapshot.
-        mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
-                   "Verified mailbox binding mismatch")
-        self.files = verified["files"]
-        keys = verified.get("keys", {})
-        for path in sorted(self.messages_dir.glob("*.md")):
-            raw = self._verified_blob(path)
-            if raw is None:
-                continue
-            meta, body = parse_frontmatter(raw.decode())
-            msg = Message.from_dict(meta, body=body)
-            mb.require(
-                mb.ID.fullmatch(msg.id)
-                and path.name.startswith(msg.id + "_")
-                and msg.id not in self.messages
-                and len(msg.to) == 1,
-                "Invalid verified mail",
-            )
-            # Anchors from older transports predate signature verification.
-            pub = keys.get(msg.from_agent.split("@")[-1])
-            if not (
-                pub
-                and len(msg.refs) >= 2
-                and msg.refs[-2] == PUBLIC + pub
-                and msg.refs[-1].startswith(SIGNATURE)
-            ):
-                continue
+        anchor_sig = (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+
+        md_entries = []
+        file_stamps = []
+        if self.messages_dir.is_dir():
+            for path in sorted(self.messages_dir.glob("*.md")):
+                try:
+                    lst = path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
+                md_entries.append(path)
+                file_stamps.append((path.name, lst.st_ino, lst.st_mtime_ns, lst.st_size))
+
+        cache_key = str(self.home)
+        cache_sig = (self.mailbox["store_id"], anchor_sig, tuple(file_stamps))
+        cached_snapshot = None
+        with _VERIFIED_INBOX_CACHE_LOCK:
+            entry = _VERIFIED_INBOX_CACHE.get(cache_key)
+            if entry is not None and entry[0] == cache_sig:
+                _VERIFIED_INBOX_CACHE.move_to_end(cache_key)
+                cached_snapshot = entry[1]
+
+        if cached_snapshot is not None:
+            self.files = dict(cached_snapshot["files"])
+            keys = cached_snapshot["keys"]
+            verified_all = cached_snapshot["messages"]
+        else:
+            verified = json.loads(anchor.read_text(encoding="utf-8"))
+            # Older anchors have no store stamp. Never accept a different store's snapshot.
+            mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
+                       "Verified mailbox binding mismatch")
+            self.files = verified["files"]
+            keys = verified.get("keys", {})
+            verified_all = []
+            seen_ids = set()
+            for path in md_entries:
+                raw = self._verified_blob(path)
+                if raw is None:
+                    continue
+                meta, body = parse_frontmatter(raw.decode())
+                msg = Message.from_dict(meta, body=body)
+                mb.require(
+                    mb.ID.fullmatch(msg.id)
+                    and path.name.startswith(msg.id + "_")
+                    and msg.id not in seen_ids
+                    and len(msg.to) == 1,
+                    "Invalid verified mail",
+                )
+                # Anchors from older transports predate signature verification.
+                pub = keys.get(msg.from_agent.split("@")[-1])
+                if not (
+                    pub
+                    and len(msg.refs) >= 2
+                    and msg.refs[-2] == PUBLIC + pub
+                    and msg.refs[-1].startswith(SIGNATURE)
+                ):
+                    continue
+                seen_ids.add(msg.id)
+                verified_all.append((msg, path))
+            with _VERIFIED_INBOX_CACHE_LOCK:
+                _VERIFIED_INBOX_CACHE[cache_key] = (
+                    cache_sig,
+                    {
+                        "files": dict(self.files),
+                        "keys": dict(keys),
+                        "messages": verified_all,
+                    },
+                )
+                _VERIFIED_INBOX_CACHE.move_to_end(cache_key)
+                while len(_VERIFIED_INBOX_CACHE) > _VERIFIED_INBOX_CACHE_MAX_SIZE:
+                    _VERIFIED_INBOX_CACHE.popitem(last=False)
+
+        for msg, path in verified_all:
             if not identity or msg.from_agent == identity or includes(msg.to[0], identity, msg.refs):
-                self.messages[msg.id] = (msg, path)
+                self.messages[msg.id] = (_clone_message(msg), path)
         owner = self.mailbox["me"].split("@")[1]
         if owner in keys:
             users, _ = directory(self._iter_messages())

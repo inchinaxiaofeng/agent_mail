@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import fnmatch
@@ -7,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from .frontmatter import dump_frontmatter, parse_frontmatter
@@ -30,6 +32,42 @@ from .models import (
 )
 
 _GLOB_CHARS = set("*?[")
+
+_MESSAGE_CACHE_MAX_SIZE = 10_000
+_MESSAGE_CACHE_LOCK = threading.Lock()
+_MESSAGE_CACHE: "OrderedDict[Tuple[str, int, int, int], Message]" = OrderedDict()
+
+
+def _clone_message(msg: Message) -> Message:
+    """Return an isolated copy of ``msg`` so callers cannot mutate cached entries."""
+    return Message(
+        id=msg.id,
+        type=msg.type,
+        from_agent=msg.from_agent,
+        to=list(msg.to),
+        cc=list(msg.cc),
+        subject=msg.subject,
+        body=msg.body,
+        created_at=msg.created_at,
+        node=msg.node,
+        thread_id=msg.thread_id,
+        reply_to=msg.reply_to,
+        plan_id=msg.plan_id,
+        priority=msg.priority,
+        expects_reply=msg.expects_reply,
+        repo=msg.repo,
+        branch=msg.branch,
+        commit=msg.commit,
+        touched_files=list(msg.touched_files),
+        refs=list(msg.refs),
+        target_session=msg.target_session,
+    )
+
+
+def clear_message_cache() -> None:
+    """Clear the in-process parsed message file cache."""
+    with _MESSAGE_CACHE_LOCK:
+        _MESSAGE_CACHE.clear()
 
 
 class AgentMailError(Exception):
@@ -916,8 +954,21 @@ class MailStore:
     # ------------------------------------------------------------------
 
     def _load_message_file(self, path: Path) -> Message:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+        with _MESSAGE_CACHE_LOCK:
+            cached = _MESSAGE_CACHE.get(key)
+            if cached is not None:
+                _MESSAGE_CACHE.move_to_end(key)
+                return _clone_message(cached)
         meta, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-        return Message.from_dict(meta, body=body)
+        msg = Message.from_dict(meta, body=body)
+        with _MESSAGE_CACHE_LOCK:
+            _MESSAGE_CACHE[key] = msg
+            _MESSAGE_CACHE.move_to_end(key)
+            while len(_MESSAGE_CACHE) > _MESSAGE_CACHE_MAX_SIZE:
+                _MESSAGE_CACHE.popitem(last=False)
+        return _clone_message(msg)
 
     def _iter_messages(self, reverse: bool = False) -> Iterable[Message]:
         for msg, _ in self._iter_message_files(reverse):

@@ -3398,6 +3398,8 @@
     await Promise.allSettled(tasks);
   }
 
+  const FULL_REFRESH_INTERVAL_MS = 180000;
+  const PEERS_REFRESH_INTERVAL_MS = 30000;
   let lastRevision = "", lastCheck = 0;
   async function pollTick() {
     if (state.pollingPaused || document.hidden || state.isPolling || hasOpenModal()) return;
@@ -3406,10 +3408,11 @@
     updatePollIndicator("syncing");
     try {
       let revision = "";
-      if (state.section === "mail" && !window.amFixture) {
+      if (!window.amFixture) {
         const res = await apiRequest("/api/mail-revision").catch(() => null);
         revision = res?.revision || "";
-        if (revision && revision === lastRevision && Date.now() - lastCheck < 60000) return;
+        const maxAge = state.section === "peers" ? PEERS_REFRESH_INTERVAL_MS : FULL_REFRESH_INTERVAL_MS;
+        if (revision && revision === lastRevision && Date.now() - lastCheck < maxAge) return;
       }
       await loadOverview();
       if (!typing) {
@@ -3428,13 +3431,15 @@
               renderThreadDetail({ scrollToBottom: false });
             }
           }
-          lastRevision = revision;
-          lastCheck = Date.now();
         } else if (state.section === "plans") {
           await loadPlans();
         } else if (state.section === "peers") {
           await loadPeersAndClaims();
         }
+        lastRevision = revision;
+        lastCheck = Date.now();
+      } else if (revision && revision === lastRevision) {
+        lastCheck = Date.now();
       }
     } catch (_) {
       // Silent during background poll
@@ -3444,11 +3449,22 @@
     }
   }
 
+  function stopTimers() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (ttlTimer) {
+      clearInterval(ttlTimer);
+      ttlTimer = null;
+    }
+  }
+
   function startTimers() {
-    if (pollTimer) clearInterval(pollTimer);
+    stopTimers();
+    if (document.hidden) return;
     pollTimer = setInterval(pollTick, POLL_INTERVAL_MS);
 
-    if (ttlTimer) clearInterval(ttlTimer);
     ttlTimer = setInterval(() => {
       if (document.hidden) return;
       $$("[data-claim-expires]").forEach((el) => {
@@ -4061,10 +4077,15 @@
     });
     $("btn-claim-force").addEventListener("click", () => submitAcquireClaim(true));
 
-    // Visibility change: immediately poll when returning to tab
+    // Visibility change: pause timers while hidden, resume and poll immediately when visible
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !state.pollingPaused) {
-        pollTick();
+      if (document.hidden) {
+        stopTimers();
+      } else {
+        startTimers();
+        if (!state.pollingPaused) {
+          pollTick();
+        }
       }
     });
 
