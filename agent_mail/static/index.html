@@ -334,6 +334,24 @@
                 </div>
               </div>
 
+              <details id="thread-coop" hidden>
+                <summary aria-live="polite"></summary>
+                <div class="coop-controls">
+                  <p id="coop-info"></p>
+                  <label>负责会话<select id="coop-session"></select></label>
+                  <label>授权范围<select id="coop-mode">
+                    <option value="brief">只做简报</option>
+                    <option value="once">只答一次</option>
+                    <option value="auto">自主协作</option>
+                  </select></label>
+                  <textarea id="coop-goal" aria-label="协作目标" maxlength="600" rows="2" placeholder="谈到什么结果就停止？哪些决定留给你？"></textarea>
+                  <label id="coop-include" hidden><input type="checkbox"> 同时处理这封未读来信</label>
+                  <p id="coop-why"></p>
+                  <div><button id="coop-save" type="button">确认交接</button>
+                    <button id="coop-take" type="button">本人接管</button>
+                    <button id="coop-stop" type="button">停止协作</button></div>
+                </div>
+              </details>
               <div id="thread-messages" class="thread-messages"></div>
 
               <!-- Inline Quick Reply Composer -->
@@ -591,6 +609,7 @@
           <div class="quick-recipients" id="compose-quick-to"></div>
           <input class="input input-sm" id="team-to-filter" type="search" placeholder="搜索用户名、Agent、能力或群组" aria-label="搜索收件人" autocomplete="off" hidden>
           <select class="input" id="mb-recipient" aria-label="外部收件人"></select>
+          <label id="coop-after" hidden><input type="checkbox"> 发送后选择 Desktop 负责会话</label>
           <span id="mb-compose-note" class="mb-notice" hidden></span>
           <div class="chip-field chip-field-full">
             <div id="compose-to-chips" class="chip-list"></div>

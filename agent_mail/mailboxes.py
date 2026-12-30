@@ -262,6 +262,9 @@ def validate_outgoing(store, msg):
         return
     require(get(box["alias"]) == box, "Mailbox changed")
     require(not box.get("observe") and not box.get("mounting"), "Read-only device")
+    if team(box) and (msg.reply_to or msg.thread_id != msg.id):
+        from . import cooperation
+        cooperation.guard(store, msg)
     require(
         msg.from_agent in senders(box)
         and len(msg.to) == 1

@@ -98,7 +98,8 @@ def _database():
     db = sqlite3.connect(path, timeout=10)
     db.row_factory = sqlite3.Row
     try:
-        db.executescript(desktop.QUESTION_SCHEMA + """
+        from . import cooperation
+        db.executescript(desktop.QUESTION_SCHEMA + cooperation.SCHEMA + """
             CREATE TABLE IF NOT EXISTS receivers (
                 store TEXT, identity TEXT, session TEXT, config TEXT, expires REAL,
                 PRIMARY KEY(store, identity, session));
@@ -844,7 +845,10 @@ def _drain_locked(box, store, scopes):
                     router = any((box.get(k) or {}).get("identity") == identity
                                  for k in ("codex_router", "agy_router"))
                     fallback = _choose(db, scope, msg, desktop_router=router)
-                    decision = team_desktop.choose(db, box, scope, snapshot, msg, old, fallback)
+                    from . import cooperation
+                    decision = cooperation.choose(db, box, scope, snapshot, msg, fallback)
+                    if decision is None:
+                        decision = team_desktop.choose(db, box, scope, snapshot, msg, old, fallback)
                     if isinstance(decision, str):
                         sid, cfg, reason, state = None, None, "desktop-filter", decision
                     else:
@@ -854,6 +858,12 @@ def _drain_locked(box, store, scopes):
                         state = "reserved" if sid else "waiting"
                         if reason == "client-disabled":
                             state = "quiet"
+                    if reason == "cooperation":
+                        key = (*scope, msg["thread_id"])
+                        owner = cooperation.read(db, key)
+                        if owner.get("current") != mid:
+                            owner.update(current=mid, status="working" if owner["mode"] != "brief" else "waiting")
+                            cooperation.write(db, key, owner)
                     if not sid and old and old["reason"] == reason and identity == box["me"]:
                         continue  # No new routing event for an unchanged human inbox.
                     db.execute(
@@ -861,6 +871,8 @@ def _drain_locked(box, store, scopes):
                         (*scope, mid, msg["thread_id"], sid, state, reason, time.time()),
                     )
                 event = dict(store_id=scope[0], identity=identity, message_id=mid, session=sid)
+                if reason == "cooperation":
+                    event.update(thread=msg["thread_id"], generation=owner["version"])
                 if sid:
                     try:
                         _scope(box, identity)

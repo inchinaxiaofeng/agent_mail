@@ -443,7 +443,10 @@ def dispatch(box, event, reason):
     mb.require(entry, "Session revoked")
     amail = _command(agent)
     cmd = f"{amail} --mailbox {box['alias']} check {mid} --as {identity}"
-    if reason in ("router", "broadcast"):
+    if reason == "cooperation":
+        from . import cooperation
+        prompt = cooperation.prompt(box, event, entry)
+    elif reason in ("router", "broadcast"):
         info = _workspace(box, identity) / "ROUTER_INFO.md"
         mb.require(
             router(sessions, cfg) == sid
@@ -493,6 +496,11 @@ def dispatch(box, event, reason):
     def ready():
         nonlocal snapshot
         _scope(box, identity)
+        if reason == "cooperation":
+            row = cooperation.saved(box, identity, event["thread"])
+            if (row.get("version") != event["generation"] or row.get("current") != mid
+                    or not cooperation.allowed(row, box, identity, sid, entry)):
+                return False
         if can_reply and not direct_replies(box, identity):
             return False
         mb.require(registry(agent).sessions().get(sid) == entry, "Session changed")
@@ -510,7 +518,7 @@ def dispatch(box, event, reason):
             and not msg.get("target_session"),
             "Mail changed",
         )
-        if reason == "answer":
+        if reason in ("answer","cooperation"):
             from .team_delivery import _database
             with _database() as db:
                 if desktop.stopped(db, _scope(box, identity), msg.get("reply_to")):

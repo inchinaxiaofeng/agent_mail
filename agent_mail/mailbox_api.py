@@ -11,7 +11,7 @@ from . import team, team_client
 from .store import MailStore, ValidationError
 from .web_reviews import ACTIONS
 
-CONTROL_ACTIONS = ("live-settings", *ACTIONS)
+CONTROL_ACTIONS = ("live-settings", "coop", *ACTIONS)
 
 
 def revision(store):
@@ -225,6 +225,14 @@ def request(server, body, method):
             and not box.get("observe"),
             "请选择本机邮箱所有者",
         )
+        if action == "coop":
+            from . import cooperation
+            actor, mid = body.get("receiver"), body.get("id")
+            if body.get("mode") == "show":
+                return cooperation.describe(store, actor, mid)
+            mb.require(body.get("confirm") is True, "请确认本次交接")
+            return cooperation.configure(store, actor, mid, body.get("mode"), body.get("session", ""),
+                                         body.get("goal", ""), body.get("version"), web=True, include=body.get("include",False))
         if action == "live-settings":
             from .team_delivery import update_live_receiver
 
@@ -280,15 +288,17 @@ def request(server, body, method):
             kind in ("handoff", "status", "decision", "note", "question"),
             "Invalid mail type",
         )
-        return store.send_message(
-            me,
-            [body["to"]],
-            body.get("subject", ""),
-            body["body"],
-            msg_type=kind,
-            reply_to=body.get("reply_to"),
-            expects_reply=kind == "handoff" or bool(body.get("expects_reply")),
-        )
+        from .cooperation import owner_composer
+        with owner_composer(store):
+            return store.send_message(
+                me,
+                [body["to"]],
+                body.get("subject", ""),
+                body["body"],
+                msg_type=kind,
+                reply_to=body.get("reply_to"),
+                expects_reply=kind == "handoff" or bool(body.get("expects_reply")),
+            )
     if action == "mark":
         mb.require(body["flag"] in ("read", "archive", "ack"), "Unknown flag")
         store.read_message(body["id"])
