@@ -79,6 +79,20 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
   margin:12px 0 0; color:var(--accent-text); font-size:12px; overflow-wrap:anywhere;
 }
 #team-rows h3:first-child { margin-top:0 }
+.team-member-header {
+  display:flex; align-items:flex-start; justify-content:space-between; gap:8px;
+  margin:12px 0 2px;
+}
+.team-member-header:first-child { margin-top:0 }
+.team-member-heading { flex:1; min-width:0; display:grid; gap:2px }
+.team-member-title { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+.team-member-title h3 { margin:0 }
+.team-display-name {
+  font-size:12px; font-weight:600; color:var(--text-primary);
+}
+.team-member-bio {
+  color:var(--text-secondary); font-size:12px; line-height:1.45; overflow-wrap:anywhere;
+}
 .team-row { padding:10px 0; border-bottom:1px solid var(--border-subtle) }
 .team-row:last-child { border:0 }
 .team-info { flex:1; min-width:0; display:grid; gap:3px }

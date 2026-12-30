@@ -77,6 +77,12 @@ def entries():
             validate_members(box["me"], box["peers"], box.get("local_agents", []))
             if "transport" in box and box["transport"] is not None:
                 validate_transport(box["transport"])
+            if "display_name" in box and box["display_name"] is not None:
+                require(isinstance(box["display_name"], str), "Invalid profile display_name")
+            if "bio" in box and box["bio"] is not None:
+                require(isinstance(box["bio"], str), "Invalid profile bio")
+            if "profile" in box and box["profile"] is not None:
+                require(isinstance(box["profile"], dict), "Invalid profile metadata")
             for key in ("store_id", "repository_id", "repository"):
                 value = str(box[key]).lower()
                 require(value not in seen, "duplicate mailbox binding")

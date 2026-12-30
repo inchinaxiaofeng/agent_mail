@@ -14,6 +14,21 @@ MODES = ("github-agent-v1", MODE)
 DIRECTORY = "amail:directory:v1"
 MEMBER = "amail:member:"
 BROADCASTS = ("all@all", "human@all", "agents@all")
+MAX_DISPLAY_NAME = 60
+MAX_BIO = 200
+
+
+def _clean_profile_text(value, field, max_len):
+    if value is None:
+        return ""
+    check(isinstance(value, str), f"Invalid {field}")
+    cleaned = value.strip()
+    check(len(cleaned) <= max_len, f"{field} must be <= {max_len} characters")
+    check(
+        not any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned),
+        f"Invalid {field}",
+    )
+    return cleaned
 
 
 def check(ok, message):
@@ -60,8 +75,10 @@ def is_broadcast_for(msg, identity):
     )
 
 
-def profile(username, specs):
+def profile(username, specs, *, display_name="", bio=""):
     check(address("human@" + username), "Invalid GitHub username")
+    clean_display_name = _clean_profile_text(display_name, "display_name", MAX_DISPLAY_NAME)
+    clean_bio = _clean_profile_text(bio, "bio", MAX_BIO)
     agents = []
     for spec in specs:
         name = spec["name"]
@@ -88,11 +105,16 @@ def profile(username, specs):
         "human" in names and len(names) == len(agents) <= 100,
         "Duplicate or missing owner",
     )
-    return {
+    result = {
         "kind": "profile",
         "username": username,
         "agents": sorted(agents, key=lambda a: a["name"]),
     }
+    if clean_display_name:
+        result["display_name"] = clean_display_name
+    if clean_bio:
+        result["bio"] = clean_bio
+    return result
 
 
 def group(name, members):
@@ -127,7 +149,14 @@ def view(box, store, roster=None):
             dict(a, address=a["name"] + "@" + username, status="unknown")
             for a in row["agents"]
         ]
-        members.append({"username": username, "agents": agents})
+        members.append(
+            {
+                "username": username,
+                "display_name": row.get("display_name", ""),
+                "bio": row.get("bio", ""),
+                "agents": agents,
+            }
+        )
     return {"team": True, "members": members, "groups": list(groups.values())}
 
 
@@ -158,7 +187,46 @@ def local_profile(box):
             name, user = a.split("@")
             if user == owner and name != "human":
                 specs.append({"name": name, "type": "custom"})
-    return profile(owner, specs)
+    meta = box.get("profile") if isinstance(box.get("profile"), dict) else {}
+    display_name = box["display_name"] if "display_name" in box else meta.get("display_name", "")
+    bio = box["bio"] if "bio" in box else meta.get("bio", "")
+    return profile(owner, specs, display_name=display_name, bio=bio)
+
+
+def update_profile(alias, *, display_name=None, bio=None):
+    """Persist the local owner's self-published display_name and bio in mailboxes.json."""
+    from . import mailboxes as mb
+    from .sync import _sync_lock
+
+    with _sync_lock(mb.config().parent):
+        boxes = mb.entries()
+        mb.require(alias in boxes, "Unknown mailbox")
+        box = boxes[alias]
+        check(
+            box["enabled"]
+            and not box.get("observe")
+            and mb.team(box)
+            and box["me"].startswith("human@"),
+            "Select the team account owner",
+        )
+        own = local_profile(box)
+        next_name = own.get("display_name", "") if display_name is None else display_name
+        next_bio = own.get("bio", "") if bio is None else bio
+        validated = profile(
+            own["username"],
+            own["agents"],
+            display_name=next_name,
+            bio=next_bio,
+        )
+        box["display_name"] = validated.get("display_name", "")
+        box["bio"] = validated.get("bio", "")
+        if "profile" in box:
+            box["profile"] = {
+                "display_name": box["display_name"],
+                "bio": box["bio"],
+            }
+        mb.save(boxes)
+        return box
 
 
 def configure(alias, name, adapter, capabilities=(), enabled=True, mount=True):
@@ -316,7 +384,15 @@ def directory_entry(m, users, owners):
         )
         if row["kind"] == "profile":
             check(owner == row["username"], "Wrong profile owner")
-            return profile(owner, row["agents"]), "profile"
+            return (
+                profile(
+                    owner,
+                    row["agents"],
+                    display_name=row.get("display_name", ""),
+                    bio=row.get("bio", ""),
+                ),
+                "profile",
+            )
         check(row["kind"] == "group" and owner in users, "Unknown directory event")
         spec = group(row["name"], row["members"])
         check(owners.setdefault(row["name"], owner) == owner, "Wrong group owner")

@@ -11,7 +11,7 @@ from . import team, team_client
 from .store import MailStore, ValidationError
 from .web_reviews import ACTIONS
 
-CONTROL_ACTIONS = ("live-settings", "coop", *ACTIONS)
+CONTROL_ACTIONS = ("live-settings", "coop", "update-profile", *ACTIONS)
 
 
 def revision(store):
@@ -105,6 +105,19 @@ def request(server, body, method):
 
                 status = presence(b)
                 row.update(team.view(b, store, roster))
+                owner_user = b["me"].split("@")[1]
+                published_self = (roster[0] or {}).get(owner_user) if roster else None
+                own_local = team.local_profile(b)
+                row["display_name"] = (
+                    published_self.get("display_name", "")
+                    if published_self is not None
+                    else own_local.get("display_name", "")
+                )
+                row["bio"] = (
+                    published_self.get("bio", "")
+                    if published_self is not None
+                    else own_local.get("bio", "")
+                )
                 for member in row["members"]:
                     for agent in member["agents"]:
                         agent["status"] = status.get(agent["address"], "unknown")
@@ -225,6 +238,18 @@ def request(server, body, method):
             and not box.get("observe"),
             "请选择本机邮箱所有者",
         )
+        if action == "update-profile":
+            display_name = body.get("display_name") if "display_name" in body else None
+            bio = body.get("bio") if "bio" in body else None
+            mb.require(
+                display_name is not None or bio is not None,
+                "请提供昵称或简介",
+            )
+            return team_client.update_profile(
+                box,
+                display_name=display_name,
+                bio=bio,
+            )
         if action == "coop":
             from . import cooperation
             actor, mid = body.get("receiver"), body.get("id")

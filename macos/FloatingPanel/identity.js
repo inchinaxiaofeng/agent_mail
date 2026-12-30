@@ -103,6 +103,10 @@
               Object.keys(payload.levels).length === 2 && ['issues','discussions'].every(k =>
                 (box.observe ? ['off','read'] : ['off','read','write']).includes(payload.levels[k]))) ||
             (owner && payload.action === 'autosync') ||
+            (owner && !box.observe && payload.action === 'update-profile' && payload.identity === box.me &&
+              (!('display_name' in payload) || typeof payload.display_name === 'string') &&
+              (!('bio' in payload) || typeof payload.bio === 'string') &&
+              Object.keys(payload).every(k => ['store_id','identity','action','display_name','bio'].includes(k))) ||
             (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :
         url.pathname === '/api/policy' ?
         (['save','reset'].includes(payload.action) &&

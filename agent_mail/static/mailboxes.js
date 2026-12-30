@@ -107,7 +107,7 @@ function createMailboxes(api, onSelect, onMount) {
       if ((id === "internal" && action !== "contact-note") || (id === "all" && action !== "list"))
         throw Error("请选择目标邮箱");
       const ctx = id === "all" || id === "internal" || ["mount", "discover"].includes(action) ? null : mb.context(id);
-      if (ctx?.observe && ["send", "register-agent", "group"].includes(action)) throw Error("本机只读");
+      if (ctx?.observe && ["send", "register-agent", "group", "update-profile"].includes(action)) throw Error("本机只读");
       const scoped = ctx?.team ? { identity: ctx.me } : {};
       if (args.identity && args.identity !== ctx?.me) throw Error("当前邮箱身份已变更，请重新打开");
       return api("/api/mailboxes", {

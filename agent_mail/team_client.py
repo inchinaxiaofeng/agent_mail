@@ -116,6 +116,8 @@ def mount(
     observe=False,
     transport=None,
     announce=True,
+    display_name=None,
+    bio=None,
 ):
     username = username.lower()
     is_http = isinstance(transport, dict) and transport.get("kind") == "http-sqlite"
@@ -136,7 +138,12 @@ def mount(
         )
     mb.require(not (observe and create), "Read-only clients cannot create workspaces")
     me = "human@" + username
-    roster = team.profile(username, [{"name": "human", "type": "human"}, *agents])
+    roster = team.profile(
+        username,
+        [{"name": "human", "type": "human"}, *agents],
+        display_name="" if display_name is None else display_name,
+        bio="" if bio is None else bio,
+    )
     peers = [
         a["name"] + "@" + username for a in roster["agents"] if a["name"] != "human"
     ]
@@ -245,9 +252,21 @@ def mount(
                 all(store.read_message(mid)["from"] in [me, *enabled] for mid in queue),
                 "Restore local senders before unmounting pending mail",
             )
+        final_display_name = (
+            roster.get("display_name", "")
+            if display_name is None
+            else team._clean_profile_text(display_name, "display_name", team.MAX_DISPLAY_NAME)
+        )
+        final_bio = (
+            roster.get("bio", "")
+            if bio is None
+            else team._clean_profile_text(bio, "bio", team.MAX_BIO)
+        )
         box = mb.update(
             alias,
             agents=roster["agents"],
+            display_name=final_display_name,
+            bio=final_bio,
             peers=peers,
             local_agents=enabled,
             observe=observe,
@@ -289,6 +308,20 @@ def register(box, name, adapter, capabilities, enabled=True, mount_local=True):
         box["alias"], name, adapter, capabilities, enabled, mount_local
     )
     return team.announce(box)
+
+
+def update_profile(box, *, display_name=None, bio=None):
+    mb.require(not box.get("observe"), "Read-only device")
+    updated = team.update_profile(
+        box["alias"], display_name=display_name, bio=bio
+    )
+    result = team.announce(updated)
+    return dict(
+        result,
+        username=updated["me"].split("@")[1],
+        display_name=updated.get("display_name", ""),
+        bio=updated.get("bio", ""),
+    )
 
 
 def _refresh_remote(alias):
@@ -683,6 +716,30 @@ def cli(sub, common):
     mount_cmd.add_argument(
         "--local", action="append", default=[], help="Enable local sender, repeatable"
     )
+    mount_cmd.add_argument(
+        "--display-name",
+        default=None,
+        help="Self-published display name shown in the team directory (max 60 chars)",
+    )
+    mount_cmd.add_argument(
+        "--bio",
+        default=None,
+        help="Self-published role/bio remark shown in the team directory (max 200 chars)",
+    )
+    profile_cmd = ops.add_parser(
+        "profile", help="View or update your self-published team profile card"
+    )
+    profile_cmd.add_argument("alias")
+    profile_cmd.add_argument(
+        "--display-name",
+        default=None,
+        help="Self-published display name (max 60 chars, empty string to clear)",
+    )
+    profile_cmd.add_argument(
+        "--bio",
+        default=None,
+        help="Self-published role/bio remark (max 200 chars, empty string to clear)",
+    )
     for name in ("directory", "clients", "register", "group", "autosync", "refresh"):
         p = ops.add_parser(name)
         p.add_argument("alias")
@@ -808,6 +865,8 @@ def dispatch(args):
                 observe=args.observe,
                 transport=transport,
                 announce=(join_mode != "none"),
+                display_name=args.display_name,
+                bio=args.bio,
             )
         else:
             mb.require(args.repository, "Specify a GitHub repository or --endpoint")
@@ -842,11 +901,28 @@ def dispatch(args):
                 local=args.local,
                 resume=args.resume,
                 observe=args.observe,
+                display_name=args.display_name,
+                bio=args.bio,
             )
     else:
         box = mb.get(args.alias)
         mb.require(mb.team(box), "Select a team workspace")
-        if op == "clients":
+        if op == "profile":
+            if args.display_name is None and args.bio is None:
+                own = team.local_profile(box)
+                result = {
+                    "username": own["username"],
+                    "display_name": own.get("display_name", ""),
+                    "bio": own.get("bio", ""),
+                    "agents": own["agents"],
+                }
+            else:
+                result = update_profile(
+                    box,
+                    display_name=args.display_name,
+                    bio=args.bio,
+                )
+        elif op == "clients":
             from .team_delivery import clients
             result = {"clients": clients(box)}
         elif op == "register":

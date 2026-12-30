@@ -226,6 +226,8 @@ def _list_contacts(
                 enriched = dict(
                     agent,
                     username=member.get("username", ""),
+                    display_name=member.get("display_name", ""),
+                    bio=member.get("bio", ""),
                     local_alias=entry.get("alias", ""),
                     local_note=entry.get("note", ""),
                 )

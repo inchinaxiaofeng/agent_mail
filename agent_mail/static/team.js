@@ -7,6 +7,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   const groupName = name => "#" + name.replace(/^#/, "");
   const groupTarget = address => address.startsWith("#") || address.startsWith("all@") || address.endsWith("@all");
   const agents = box => (box.members || []).flatMap(member => member.agents || []);
+  const memberByUser = (box, username) => (box?.members || []).find(member => member.username === username) || null;
   const contactNote = (box, address) => box?.contact_notes?.[address] || null;
   const isOwner = () => ctx && ctx.me === ctx.owner && ctx.me.startsWith("human@");
   const canEdit = () => isOwner() && !ctx.observe;
@@ -56,7 +57,11 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   function addressLabel(address, box = ctx) {
     const label = broadcastLabels[address] || (address.startsWith("all@") ? "该用户全部身份" : "");
     const alias = contactNote(box, address)?.alias || "";
-    const parts = [alias, label, address].filter(Boolean);
+    const user = address.includes("@") ? address.split("@")[1] : "";
+    const member = user && user !== "all" ? memberByUser(box, user) : null;
+    const displayName = member?.display_name || "";
+    const shownName = displayName && displayName !== alias ? displayName : "";
+    const parts = [alias, shownName, label, address].filter(Boolean);
     return parts.join(" · ");
   }
   function renderTargets(box, selected) {
@@ -72,20 +77,33 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       }
       return;
     }
-    const terms = new Map(agents(box).map(a => {
-      const note = contactNote(box, a.address);
-      return [a.address, [a.type, ...(a.capabilities || []), a.local_alias, a.local_note, note?.alias, note?.note].filter(Boolean).join(" ")];
-    }));
+    const terms = new Map();
+    for (const member of box.members || []) {
+      const profileTerms = [member.username, member.display_name, member.bio].filter(Boolean);
+      terms.set("all@" + member.username, profileTerms.join(" "));
+      for (const a of member.agents || []) {
+        const note = contactNote(box, a.address);
+        terms.set(a.address, [
+          ...profileTerms, a.type, ...(a.capabilities || []),
+          a.local_alias, a.local_note, note?.alias, note?.note,
+        ].filter(Boolean).join(" "));
+      }
+    }
     const note = $("mb-compose-note");
     recipient.onchange = () => {
       const target = recipient.value;
       const bulk = groupTarget(target);
       const group = box.groups?.find(g => groupName(g.name) === target);
+      const targetUser = target.includes("@") ? target.split("@")[1] : "";
+      const targetMember = targetUser && targetUser !== "all" ? memberByUser(box, targetUser) : null;
       const scope = group ? target + " · " + group.members.length + " 个地址" : addressLabel(target, box);
       note.classList.toggle("team-wide", bulk);
       const peopleOnly = target === "human@all" || group?.members?.every(m => m.startsWith("human@"));
       const hint = peopleOnly ? "仅发给人" : "按收件端设置唤醒，已启用的 Agent 自行决定是否回复";
-      note.textContent = [box.repository, scope, "全仓可见", bulk && hint, bulk && "只回原发件人"].filter(Boolean).join(" · ");
+      note.textContent = [
+        box.repository, scope, targetMember?.bio || "", "全仓可见",
+        bulk && hint, bulk && "只回原发件人",
+      ].filter(Boolean).join(" · ");
       $("btn-compose-submit").textContent = bulk ? "群发到 " + target : "发送到 " + box.name;
     };
     const options = value => {
@@ -138,8 +156,8 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       row.append(label);
     }
     if (noteAction) {
-      const nb = button(localNote?.alias || localNote?.note ? "改备注" : "备注", noteAction);
-      nb.setAttribute("aria-label", "本地备注 " + address);
+      const nb = button(localNote?.alias || localNote?.note ? "改本机备注" : "本机备注", noteAction);
+      nb.setAttribute("aria-label", "本机备注 " + address);
       row.append(nb);
     }
     if (edit) row.append(button("编辑", edit));
@@ -168,18 +186,33 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
           null, canEdit() && own ? () => edit(g) : null, null, null);
       }
     } else {
+      const ownUser = ctx.me.split("@")[1];
       for (const member of ctx.members) {
         const visible = member.agents.filter(a => {
           const cn = contactNote(ctx, a.address);
           return [
-            member.username, a.address, a.type, ...(a.capabilities || []),
+            member.username, member.display_name || "", member.bio || "",
+            a.address, a.type, ...(a.capabilities || []),
             a.local_alias || "", a.local_note || "", cn?.alias || "", cn?.note || "",
           ].join(" ").toLowerCase().includes(q);
         });
         if (!visible.length) continue;
-        rows.append(element("h3", "", "@" + member.username));
+        const header = element("div", "team-member-header");
+        const heading = element("div", "team-member-heading");
+        const titleLine = element("div", "team-member-title");
+        titleLine.append(element("h3", "", "@" + member.username));
+        if (member.display_name) titleLine.append(element("span", "team-display-name", member.display_name));
+        heading.append(titleLine);
+        if (member.bio) heading.append(element("small", "team-member-bio", member.bio));
+        header.append(heading);
+        if (canEdit() && member.username === ownUser) {
+          const pb = button("编辑个人名片", () => editProfile(member));
+          pb.setAttribute("aria-label", "编辑个人名片");
+          header.append(pb);
+        }
+        rows.append(header);
         for (const a of visible) {
-          const local = a.address.endsWith("@" + ctx.me.split("@")[1]);
+          const local = a.address.endsWith("@" + ownUser);
           const cn = contactNote(ctx, a.address) || (a.local_alias || a.local_note
             ? { alias: a.local_alias || "", note: a.local_note || "" } : null);
           addRow(a.address, [a.type, ...(a.capabilities || [])].filter(Boolean).join(" · "),
@@ -257,9 +290,37 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     $("team-title").textContent = mode === "group" ? "群组" : "通讯录";
     $("team-new").hidden = !canEdit();
     $("team-new").textContent = mode === "group" ? "新建群组" : "注册 Agent";
-    query.placeholder = mode === "group" ? "搜索群组或成员" : "搜索用户、Agent、能力或本地备注";
+    query.placeholder = mode === "group" ? "搜索群组或成员" : "搜索用户、名片、简介、Agent、能力或本机备注";
     renderRows();
     query.focus();
+  }
+  function editProfile(member) {
+    mode = "update-profile";
+    error();
+    fields.replaceChildren();
+    $("team-editor").hidden = false;
+    $("team-browser").hidden = true;
+    $("team-title").textContent = "编辑个人名片";
+    $("team-cancel").textContent = "返回";
+    $("team-submit").textContent = "发布名片";
+    const nameInput = field(
+      "display_name",
+      "显示名称（团队可见）",
+      member?.display_name ?? ctx?.display_name ?? "",
+      "例如 张宇驰（可留空）",
+      false,
+    );
+    nameInput.maxLength = 60;
+    const bioInput = field(
+      "bio",
+      "个人简介 / 职责（团队可见）",
+      member?.bio ?? ctx?.bio ?? "",
+      "例如 Core DE / DTE & amail（可留空）",
+      false,
+    );
+    bioInput.maxLength = 200;
+    $("team-editor-hint").textContent = "个人名片会通过签名目录广播给全仓成员；仅本机可见的私人备注请使用「本机备注」。";
+    nameInput.focus();
   }
   function editNote(address, existing) {
     mode = "contact-note";
@@ -268,7 +329,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     fields.replaceChildren();
     $("team-editor").hidden = false;
     $("team-browser").hidden = true;
-    $("team-title").textContent = "本地备注";
+    $("team-title").textContent = "本机备注";
     $("team-cancel").textContent = "返回";
     $("team-submit").textContent = "保存备注";
     const addrInput = field("address", "联系人地址", address, "", false);
@@ -598,6 +659,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         switchMailbox(id, mail.context(id).me);
         if (setup && id === mail.id) open("hub-settings");
       } else {
+        if (mode === "update-profile") mode = "register-agent";
         ctx = mail.context(id);
         query.value = "";
         refresh();
@@ -620,7 +682,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   $("team-new").onclick = () => edit();
   $("team-cancel").onclick = () => {
     if (mode === "mount") return closeModal("modal-team");
-    if (mode === "hub-settings" || mode === "contact-note") mode = "register-agent";
+    if (mode === "hub-settings" || mode === "contact-note" || mode === "update-profile") mode = "register-agent";
     noteTarget = "";
     browse();
   };
@@ -629,9 +691,12 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     if (!message.refs.includes("amail:directory:v1")) return "";
     try {
       const d = JSON.parse(message.body);
-      if (d.kind === "profile")
-        return d.agents.map(a => [a.name + "@" + d.username, a.type,
-          ...a.capabilities, a.enabled ? "" : "已停用"].filter(Boolean).join(" · ")).join("\n");
+      if (d.kind === "profile") {
+        const header = [d.display_name, d.bio].filter(Boolean).join(" · ");
+        const lines = d.agents.map(a => [a.name + "@" + d.username, a.type,
+          ...a.capabilities, a.enabled ? "" : "已停用"].filter(Boolean).join(" · "));
+        return header ? [header, ...lines].join("\n") : lines.join("\n");
+      }
       if (d.kind === "group") return groupName(d.name) + " · " + d.members.join("、");
     } catch (_) { /* Keep the original text when a card is unavailable. */ }
     return "";

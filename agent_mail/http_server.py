@@ -895,6 +895,8 @@ class MailboxDatabase:
         contacts_map: Dict[str, Dict[str, Any]] = {}
         members: List[Dict[str, Any]] = []
         for username, row in sorted(users.items()):
+            display_name = row.get("display_name", "")
+            bio = row.get("bio", "")
             agents_out: List[Dict[str, Any]] = []
             for ag in row.get("agents", []):
                 addr = f"{ag['name']}@{username}"
@@ -902,11 +904,20 @@ class MailboxDatabase:
                     ag,
                     address=addr,
                     username=username,
+                    display_name=display_name,
+                    bio=bio,
                     source="directory",
                 )
                 agents_out.append(entry)
                 contacts_map[addr] = entry
-            members.append({"username": username, "agents": agents_out})
+            members.append(
+                {
+                    "username": username,
+                    "display_name": display_name,
+                    "bio": bio,
+                    "agents": agents_out,
+                }
+            )
 
         for msg in messages:
             candidates = [msg.from_agent, *msg.to, *msg.cc]
