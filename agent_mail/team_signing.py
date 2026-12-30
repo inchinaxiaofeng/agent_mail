@@ -10,10 +10,29 @@ from pathlib import Path
 from .team import address, check
 from .live_platform import private_directory, private_file
 
+try:
+    from cryptography.exceptions import InvalidSignature as _InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _Ed25519PrivateKey,
+        Ed25519PublicKey as _Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding as _Encoding,
+        NoEncryption as _NoEncryption,
+        PrivateFormat as _PrivateFormat,
+        PublicFormat as _PublicFormat,
+        load_pem_private_key as _load_pem_private_key,
+    )
+
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:
+    _HAS_CRYPTOGRAPHY = False
+
 PUBLIC = "amail:key:"
 SIGNATURE = "amail:sig:"
 # RFC 8410 SubjectPublicKeyInfo prefix for a 32-byte Ed25519 public key.
 SPKI = bytes.fromhex("302a300506032b6570032100")
+_KEY_CACHE = {}
 
 
 def b64(data):
@@ -61,6 +80,23 @@ def has_registered_key(owner, public):
     return os.path.lexists(_key_path(owner)) and account_key(owner, create=False)[1] == public
 
 
+def _load_ed25519_private(key):
+    st = os.stat(key)
+    cache_key = (str(key), st.st_mtime_ns, st.st_size)
+    priv = _KEY_CACHE.get(cache_key)
+    if priv is not None:
+        return priv
+    try:
+        priv = _load_pem_private_key(Path(key).read_bytes(), password=None)
+    except Exception:
+        check(False, "Team signature failed. Check identity or OpenSSL 3+.")
+    check(isinstance(priv, _Ed25519PrivateKey), "Wrong signing key type")
+    if len(_KEY_CACHE) >= 64:
+        _KEY_CACHE.clear()
+    _KEY_CACHE[cache_key] = priv
+    return priv
+
+
 def account_key(owner, *, create=True):
     from .sync import _sync_lock
 
@@ -71,7 +107,13 @@ def account_key(owner, *, create=True):
     private_directory(root)
     with _sync_lock(root):
         if create and not key.exists():
-            data = openssl("genpkey", "-algorithm", "Ed25519")
+            if _HAS_CRYPTOGRAPHY:
+                priv = _Ed25519PrivateKey.generate()
+                data = priv.private_bytes(
+                    _Encoding.PEM, _PrivateFormat.PKCS8, _NoEncryption()
+                )
+            else:
+                data = openssl("genpkey", "-algorithm", "Ed25519")
             with os.fdopen(
                 os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
             ) as f:
@@ -80,6 +122,10 @@ def account_key(owner, *, create=True):
             private_file(key),
             "Unsafe signing key permissions",
         )
+        if _HAS_CRYPTOGRAPHY:
+            priv = _load_ed25519_private(key)
+            raw_pub = priv.public_key().public_bytes(_Encoding.Raw, _PublicFormat.Raw)
+            return key, b64(raw_pub)
         pub = openssl("pkey", "-in", key, "-pubout", "-outform", "DER")
         check(
             pub.startswith(SPKI) and len(pub) == len(SPKI) + 32,
@@ -117,6 +163,8 @@ def payload(sid, m, refs):
 
 
 def sign_bytes(key, raw):
+    if _HAS_CRYPTOGRAPHY:
+        return _load_ed25519_private(key).sign(raw)
     with tempfile.TemporaryDirectory(dir=key.parent if os.name == "nt" else None) as tmp:
         data = Path(tmp) / "payload"
         data.write_bytes(raw)
@@ -143,10 +191,17 @@ def verify(sid, m):
     raw = base64.b64decode(pub, validate=True)
     sig = base64.b64decode(m.refs[-1][len(SIGNATURE) :], validate=True)
     check(len(raw) == 32 and len(sig) == 64, "Invalid team key or signature")
+    msg_bytes = payload(sid, m, m.refs[:-1])
+    if _HAS_CRYPTOGRAPHY:
+        try:
+            _Ed25519PublicKey.from_public_bytes(raw).verify(sig, msg_bytes)
+        except (_InvalidSignature, ValueError):
+            check(False, "Team signature failed. Check identity or OpenSSL 3+.")
+        return pub
     with tempfile.TemporaryDirectory() as tmp:
         key, data, signature = [Path(tmp) / x for x in ("pub", "mail", "sig")]
         key.write_bytes(SPKI + raw)
-        data.write_bytes(payload(sid, m, m.refs[:-1]))
+        data.write_bytes(msg_bytes)
         signature.write_bytes(sig)
         openssl(
             "pkeyutl",
