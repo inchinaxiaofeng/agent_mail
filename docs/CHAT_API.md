@@ -39,7 +39,7 @@ Returns server status and capabilities:
 ```json
 {
   "ok": true,
-  "version": "1.9.19",
+  "version": "1.20.0",
   "api_version": "v1",
   "auth_required": false,
   "capabilities": ["mailboxes", "messages", "threads", "contacts", "contact_notes", "sync", "events_poll", "events_sse"]
