@@ -4,15 +4,17 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from unittest.mock import patch
 
-from agent_mail import cli, waiting
+from agent_mail import cli, team_client, waiting
 from agent_mail import cooperation as co
+from agent_mail import mailboxes as mb
 from agent_mail import team_delivery as td
 from agent_mail import team_desktop as bridge
 from agent_mail.store import ValidationError
 from tests import test_team_desktop as base
+from tests.test_team_live import _profile
 
 ME, PEER = base.ME, base.PEER
 
@@ -199,3 +201,59 @@ class Conversation(unittest.TestCase):
         self.assertEqual(self.live.drain(), [])
         self.assertEqual(self.show()["status"], "cancelled")
         self.assertEqual(self.fix.calls, [])
+
+    def test_three_rounds_two_signed_accounts_with_extra_syncs(self):
+        other = "codex@bob"
+
+        @contextmanager
+        def bob():
+            with (
+                patch.dict(os.environ, _profile(self.live.root / "two")),
+                patch.object(team_client, "github_user", return_value="bob"),
+            ):
+                yield
+
+        with bob():
+            team_client.mount(
+                "work",
+                "owner/repo",
+                1,
+                "bob",
+                self.live.box["store_id"],
+                agents=[{"name": "codex"}],
+                local=["codex"],
+            )
+            other_store = mb.open_box(mb.get("work"))
+        mb.sync(self.live.box, pull_only=True)
+        self.live.box = mb.get("work")
+        self.store = mb.open_box(self.live.box)
+        self.store.on_saved = bridge.remember
+        q = self.store.send_message(
+            ME, [other], "Sample", "choose a criterion", msg_type="question", expects_reply=True
+        )
+        del self.store.on_saved
+        self.assertEqual(q["delivery"], "verified")
+        self.q = q["id"]
+        self.config()
+        parent = self.q
+        for i, sample in enumerate(["repeated sync", "one wake", "agreed"]):
+            with bob():
+                mb.sync(other_store.mailbox, pull_only=True)
+                incoming = td.VerifiedInbox(other_store, other)
+                self.assertTrue(incoming.unchanged(parent))
+                ans = other_store.send_message(other, [ME], "", sample, reply_to=parent, msg_type="note")
+                self.assertEqual(ans["delivery"], "verified")
+            mb.sync(self.live.box, pull_only=True)
+            self.assertEqual(self.live.drain(), ["completed"])
+            for n in range(3):
+                mb.sync(self.live.box, pull_only=True)
+                self.assertEqual(self.live.drain(), [])
+            if i < 2:
+                out = self.act(ans["id"], "ask", ["Acceptance?", "Confirm one wake?"][i])
+                self.assertEqual(out["delivery"], "verified")
+                parent = out["id"]
+            else:
+                self.assertEqual(self.act(ans["id"], "done", "Criteria agreed")["status"], "done")
+        self.assertEqual(len(self.fix.calls), 3)
+        self.assertEqual(self.show()["turns"], 2)
+        self.assertEqual(self.live.drain(), [])
