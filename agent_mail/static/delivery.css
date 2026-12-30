@@ -292,3 +292,21 @@
   overflow-wrap: anywhere; padding: 10px; font: inherit; background: var(--bg-pre);
 }
 .review-answer:empty { display: none; }
+
+#thread-coop {
+  flex: 0 1 auto; max-height: 48%; overflow: auto; padding: 7px 14px;
+  font-size: 13px; border-bottom: 1px solid #8895ab42; overflow-wrap: anywhere;
+}
+#thread-coop summary {cursor: pointer; font-weight: 600; color: inherit}
+#thread-coop .coop-controls {display: grid; gap: 8px; padding: 8px 0}
+#thread-coop p {margin: 0; line-height: 1.5}
+#thread-coop label {display: flex; gap: 8px; align-items: center}
+#thread-coop select {flex: 1; min-width: 0}
+#thread-coop :is(select,textarea,button) {
+  font: inherit; border-radius: 7px; padding: 6px; border: 1px solid #8895ab77;
+  background: transparent; color: inherit; min-width: 0;
+}
+#thread-coop button {cursor: pointer}
+#thread-coop button:disabled {opacity: .55; cursor: default}
+#thread-coop #coop-save {background: #484bbc; color: white}
+#thread-coop [hidden], #coop-after[hidden] {display:none!important}

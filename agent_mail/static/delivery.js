@@ -974,3 +974,113 @@ function deliveryControls(mail, {
   };
   return { refresh, close };
 }
+
+// A grant belongs to the local human. Reading mail as a team Agent does not
+// change that Agent's sender identity or grant it the controls below.
+function conversationControls(mail, api, toast, persona) {
+  const $ = id => document.getElementById("coop-" + id);
+  const panel = document.getElementById("thread-coop");
+  const summary = panel.querySelector("summary");
+  const mode = $("mode"), session = $("session"), goal = $("goal");
+  const modes = {brief:"只做简报", once:"只答一次", auto:"自主协作", take:"本人接管", stop:"已停止"};
+  const states = {queued:"等待会话空闲", review:"投递待核对", cancelled:"已取消等待", expired:"等待已过期", waiting:"等来信", working:"处理中", decide:"等你决定", paused:"无进展，已暂停", done:"已结束"};
+  let epoch = 0, key = "", expandId = "", saving = false;
+  function supported(ctx) {
+    return !window.amFixture && persona() === "human" && ctx.team && !ctx.observe &&
+      ctx.owner?.startsWith("human@") && /^(codex|agy)@/.test(ctx.me);
+  }
+  function clear() {
+    epoch++;
+    key = "";
+    panel.hidden = true;
+    panel.open = saving = false;
+    goal.value = "";
+    session.replaceChildren();
+    summary.textContent = $("info").textContent = "";
+  }
+  function explain() {
+    goal.hidden = mode.value !== "auto";
+    $("why").textContent = ({
+      brief:"只读简报，不发信。",
+      once:"最多回复一封，随后结束。",
+      auto:"仅在原线程与这个人交流。连续三轮无进展暂停，最多发八封。"
+    })[mode.value] + " 默认从下封来信开始。换人后旧会话不能再发信。";
+    $("save").disabled = saving || !session.value || (mode.value === "auto" && !goal.value.trim());
+  }
+  goal.oninput = session.onchange = mode.onchange = explain;
+  async function draw(messages) {
+    const m = messages.at(-1);
+    if (!m || mail.source === "internal") return clear();
+    const ctx = mail.context(mail.source);
+    if (!supported(ctx) || m.pending || m.cc.length || m.to.length !== 1 ||
+        (m.from_agent !== ctx.me && m.to[0] !== ctx.me) || m.to[0].endsWith("@all") ||
+        /^(all@|#)/.test(m.to[0])) return clear();
+    const next = [ctx.id, ctx.me, m.thread_id].join("/");
+    if (key === next && (panel.open || saving)) return;
+    if (key !== next) clear();
+    key = next;
+    const ticket = ++epoch;
+    const valid = () => ticket === epoch && mail.source === ctx.id &&
+      mail.context(ctx.id).me === ctx.me && supported(mail.context(ctx.id));
+    const request = fields => api("/api/mailboxes", {
+      method:"POST", headers:{"X-Amail":"mailboxes"},
+      body:{action:"coop", store_id:ctx.id, identity:ctx.owner, receiver:ctx.me, id:m.id, ...fields}
+    });
+    const expand = expandId === m.id;
+    if (expand) expandId = "";
+    try {
+      const s = await request({mode:"show"});
+      if (!valid() || panel.open || s.receiver !== ctx.me || s.thread !== m.thread_id) return;
+      const who = s.choices.find(c => c.sid === s.session);
+      const name = c => c.project + " · " + c.sid.slice(-6) + (c.original ? "（原会话）" : "");
+      const active = states[s.status] && s.status !== "done";
+      summary.textContent = [modes[s.mode] || "默认路由", who && name(who),
+        active && (!s.available || (!s.enabled && s.mode !== "brief")) ? "授权或会话已失效" : states[s.status]
+      ].filter(Boolean).join(" · ") + "　管理";
+      $("info").textContent = ["本人管理 " + ctx.me + " 与 " + s.peer + " 的对话",
+        s.mode && "已发 " + s.turns + " 封", s.out && (s.verified ? "最近发信已核验" : "最近发信待核验"),
+        s.summary, !s.enabled && "本机未开放直信回复", !s.choices.length && "请先登记 Desktop 工作会话"
+      ].filter(Boolean).join(" · ");
+      session.replaceChildren(new Option("选择 Desktop 会话",""),
+        ...s.choices.map(c => new Option(name(c),c.sid)));
+      session.value = who?.sid || "";
+      for (const o of mode.options) o.disabled = o.value !== "brief" && !s.enabled;
+      mode.value = s.enabled && ["auto","once"].includes(s.mode) ? s.mode : "brief";
+      goal.value = s.goal || "";
+      $("include").hidden = m.from_agent !== s.peer || m.is_read || m.is_archived || m.is_acked || m.is_replied;
+      $("include").querySelector("input").checked = false;
+      $("take").disabled = $("stop").disabled = false;
+      explain();
+      async function change(action) {
+        if (!valid() || saving) return;
+        saving = true;
+        $("take").disabled = $("stop").disabled = $("save").disabled = true;
+        const assign = action !== "stop" && action !== "take";
+        try {
+          await request({mode:action, confirm:true, version:s.version, session:assign ? session.value : "",
+            include:assign && !$("include").hidden && $("include").querySelector("input").checked,
+            goal:action === "auto" ? goal.value.trim() : ""});
+          if (valid()) toast(modes[action] + " · 已保存", "success");
+        } catch (e) {
+          if (valid()) toast(e.message + "，请核对最新状态", "warn");
+        } finally {
+          if (valid()) {
+            panel.open = saving = false;
+            draw(messages);
+          }
+        }
+      }
+      $("save").onclick = () => change(mode.value);
+      $("take").onclick = () => change("take");
+      $("stop").onclick = () => change("stop");
+      panel.hidden = false;
+      panel.open = expand;
+    } catch (e) {
+      if (valid() && !panel.open) {
+        clear();
+        if (expand) toast("邮件已提交，未授权协作 · " + e.message, "warn");
+      }
+    }
+  }
+  return {draw, clear, supported, expand(id) { expandId = id; }};
+}

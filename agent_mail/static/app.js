@@ -87,6 +87,7 @@
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
   const mail = createMailboxes(apiRequest, switchMailbox, () => team.mount());
+  const coop = conversationControls(mail, apiRequest, showToast, () => state.persona);
   const team = teamControls(mail, { switchMailbox, openModal, closeModal, openComposeModal, showToast });
   const delivery = deliveryControls(mail, {
     apiRequest, openModal, closeModal, closeMobileSidebar, showToast, openReviewThread,
@@ -119,6 +120,7 @@
   }
 
   function resetDetail() {
+    coop.clear();
     saveReplyDraft();
     $("quarantine-detail").hidden = true;
     $("quarantine-body").textContent = "";
@@ -1734,6 +1736,7 @@
 
   function renderThreadDetail({ scrollToBottom = false, preserveScroll = false } = {}) {
     const msgs = state.threadMessages;
+    coop.draw(msgs);
     if (!msgs.length) {
       $("thread-empty-state").hidden = false;
       $("thread-active-shell").hidden = true;
@@ -2953,6 +2956,8 @@
     mail.picker.disabled = true;
     $("compose-form").classList.toggle("mb-external", external);
     $("mb-compose-note").hidden = !external;
+    $("coop-after").hidden = !coop.supported(ctx);
+    $("coop-after").querySelector("input").checked = false;
     $("compose-quick-to").hidden = external;
     $("btn-compose-submit").textContent = external ? "发送到 " + ctx.name : "发送";
     for (const o of $("compose-type").options)
@@ -3059,7 +3064,10 @@
         mail.sending.delete(ctx.key);
         btn.disabled = false;
         closeModal("modal-compose", true);
-        if (ctx.id === mail.id) openThread(res.thread_id, res.id, { markRead: false, source: ctx.id });
+        if (ctx.id === mail.id) {
+          if (coop.supported(ctx) && $("coop-after").querySelector("input").checked) coop.expand(res.id);
+          openThread(res.thread_id, res.id, { markRead: false, source: ctx.id });
+        }
       } catch (err) {
         showToast("发送未确认，请先核对已发送 · " + err.message, "error");
       } finally {
@@ -3429,7 +3437,7 @@
             if (prevSig !== nextSig) {
               state.threadMessages = incoming;
               renderThreadDetail({ scrollToBottom: false });
-            }
+            } else coop.draw(incoming);
           }
         } else if (state.section === "plans") {
           await loadPlans();

@@ -104,7 +104,7 @@ def _status(store, agent, mid, cancel, timeout):
                 not answer
                 or (
                     job
-                    and job["reason"] == "answer"
+                    and job["reason"] in ("answer", "cooperation")
                     and (
                         job["state"] in ("busy", "waiting") or (ended and job["state"] == "handled")
                     )
@@ -170,7 +170,7 @@ def _status(store, agent, mid, cancel, timeout):
         _matches(response, answer, tid, peer, agent) and response.reply_to == mid,
         "回信不匹配，请核对原线程。",
     )
-    state = STATES.get(job["state"], "review") if job and job["reason"] == "answer" else "review"
+    state = STATES.get(job["state"], "review") if job and job["reason"] in ("answer", "cooperation") else "review"
     return {"id": mid, "state": state, "answer": answer, **extra}
 
 

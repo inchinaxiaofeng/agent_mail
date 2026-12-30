@@ -130,6 +130,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     from . import board, comparison, discovery, hub, invitations, rollup
+    from . import cooperation
+    cooperation.register(sub, common)
     board.register(sub)
     rollup.register(sub)
     comparison.register(sub)
@@ -1207,7 +1209,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         mb.require(cmd == "inbox", "Aggregate is read-only")
     elif alias is not None and alias != "internal":
         box = mb.get(alias)
-        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack","check","wait","invite"),
+        mb.require(cmd in ("inbox","read","thread","send","reply","sync","mark-read","ack","check","wait","invite","coop"),
                    "Operation unavailable in external mailbox")
         if cmd == "sync":
             mb.require(args.remote=="origin" and args.branch in (None,"main") and not args.commit_message,
@@ -1223,6 +1225,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             mb.require(args.agent_id in mb.senders(box), "Wrong identity")
         mb.require(not getattr(args,"ack",False), "Use explicit local ack")
 
+    if cmd == "coop":
+        from . import cooperation
+        mb.require(store.mailbox and mb.team(store.mailbox), "请选择团队邮箱")
+        result = cooperation.command(store, args)
+        _emit_json(result)
+        return 3 if result.get("delivery") in ("pending", "review") else 0
     if cmd == "invite":
         from . import invitations
         result = invitations.dispatch(store, args)

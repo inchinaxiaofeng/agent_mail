@@ -63,6 +63,8 @@ async function exercise(browser, float, narrow = false) {
     }, readFileSync(join(panelDir, "panel.css"), "utf8"));
     await page.addInitScript({ path: join(panelDir, "identity.js") });
   }
+  const grant = {thread:review.thread_id, peer:contact, receiver, available:true, enabled:true,
+    version:0, session:"first", choices:[{sid:"first", project:"Demo", original:true}, {sid:"second", project:"Mail"}]};
   await page.route("**/*", route => {
     const req = route.request(), path = new URL(req.url()).pathname;
     if (path === "/") return route.fulfill({ path: join(staticDir, "index.html") });
@@ -74,6 +76,18 @@ async function exercise(browser, float, narrow = false) {
     const p = req.postDataJSON();
     posts.push(p);
     const target = boxes.find(b => b.store_id === p.store_id);
+    if (p.action === "coop") {
+      assert.equal(p.identity, human);
+      assert.equal(p.receiver, receiver);
+      assert.equal(p.id, review.id);
+      if (p.mode !== "show") {
+        assert.equal(p.confirm, true);
+        assert.equal(p.version, grant.version);
+        Object.assign(grant, {mode:p.mode, session:p.session, goal:p.goal, version:p.version+1, turns:0,
+          status:p.session ? "waiting" : p.mode});
+      }
+      return route.fulfill({json:grant});
+    }
     if (p.action === "live-settings") {
       const config = target.live_receivers[0];
       assert.equal(p.version, config.version);
@@ -406,6 +420,23 @@ async function exercise(browser, float, narrow = false) {
   assert.equal(last("thread").identity, receiver);
   assert.match(await $("#thread-msg-count").textContent(), /预览/);
   assert.match(await $("#mb-reply-note").innerText(), /codex@alice → cc@bob/);
+  const summary = $("#thread-coop summary");
+  await summary.click();
+  assert.equal(await $("#coop-session").inputValue(), "first");
+  await $("#coop-session").selectOption("second");
+  await $("#coop-mode").selectOption("auto");
+  assert(await $("#coop-save").isDisabled());
+  await $("#coop-goal").fill("Agree on a sample");
+  assert(await $("#thread-coop").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await $("#coop-save").click();
+  await summary.filter({hasText:"自主协作"}).waitFor();
+  assert.equal(grant.session,"second");
+  assert.equal(grant.goal,"Agree on a sample");
+  await summary.click();
+  await $("#coop-take").click();
+  await summary.filter({hasText:"本人接管"}).click();
+  await $("#coop-stop").click();
+  await summary.filter({hasText:"已停止"}).waitFor();
   if (float) await $("#btn-thread-back").click();
   await act.selectOption(human);
   await preview();
@@ -466,7 +497,8 @@ async function exercise(browser, float, narrow = false) {
   assert(await $(float ? "#am-compose" : "#btn-compose").isDisabled());
   await $("#team-people").click();
   assert(await $("#team-new").isHidden());
-  assert.equal(await $("#team-rows button").count(), 0);
+  // Observation still permits private contact notes, never edits or mail.
+  assert.equal(await $('#team-rows button:not([aria-label^="本地备注 "])').count(), 0);
   assert(await $("#team-sync").isChecked());
   await $("#team-sync").uncheck();
   await page.waitForFunction(() => !document.querySelector("#team-browser").inert);

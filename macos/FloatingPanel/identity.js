@@ -43,10 +43,14 @@
         'review-assign','review-cover','review-reply'].includes(payload.action) && (payload.action !== 'review-reply' ||
           (payload.confirm === true && payload.from_agent === payload.receiver &&
            payload.reply_to === payload.id && !payload.cc));
+      const coop = payload.action === 'coop' && typeof payload.id === 'string' &&
+        (payload.mode === 'show' || (payload.confirm === true && Number.isInteger(payload.version) &&
+          ['auto','brief','once','stop','take'].includes(payload.mode))) &&
+        Object.keys(payload).every(k => ['action','store_id','identity','receiver','id','version','session','mode','goal','include','confirm'].includes(k));
       const controls = payload.store_id === 'internal'
         ? review && actor === 'human' && ['codex','agy'].includes(payload.receiver)
         : owner && !box.observe && payload.identity === box.me && box.identities.includes(payload.receiver)
-          && (review || payload.action === 'live-settings');
+          && (review || coop || payload.action === 'live-settings');
       const allowed = url.pathname === '/api/room/invite' ?
         ((payload.store_id === 'internal' ? actor === 'human' : owner && !box.observe) &&
           ['list','open','accept','decline','defer','narrow','cancel','finish','leave'].includes(payload.op) &&

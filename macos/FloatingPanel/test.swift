@@ -68,11 +68,10 @@ extension PanelApp {
                 try await wait("I('room').open && innerHeight>400","I('am-room').click()")
                 try await wait("Q('#room-feed article') && !I('room-reply').hidden",
                     "I('room-url').value='https://github.com/example/project/issues/42';I('room-open').requestSubmit()")
-                try await wait("!I('room-back').hidden && I('room-target').textContent.includes('researcher')",
-                    "Q('#room-feed article button').click()")
+                try await wait("Q('.room-back-btn') && Q('#room-feed .room-comment .room-comment-author')?.textContent==='researcher'")
                 try await wait("I('room').scrollWidth<=innerWidth && I('room-copy').getBoundingClientRect().bottom<=innerHeight")
                 try await wait("getComputedStyle(I('app')).visibility==='hidden' && getComputedStyle(I('room')).visibility==='visible'")
-                try await wait("I('room-signals').innerText.includes('fixture-live') && I('room-signals').innerText.includes('只生成一次草稿')")
+                try await wait("Q('#room-feed .room-comment .room-comment-body').innerText.includes('离线恢复后只投递一次') && Q('#room-feed .room-comment .room-comment-link').href.endsWith('#issuecomment-88')")
                 try await snap("room")
                 try await wait("!I('hub').hidden", "I('hub-toggle').click()")
                 try await wait("I('hub-feed').innerText.includes('researcher')",
