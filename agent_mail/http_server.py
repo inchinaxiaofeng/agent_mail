@@ -48,6 +48,7 @@ CHAT_CAPABILITIES = [
     "events_sse",
 ]
 VALID_CHAT_VIEWS = ("all", "inbox", "attention", "sent", "archived")
+SERVER_UI_PATH = Path(__file__).resolve().parent / "static" / "server.html"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stores (
@@ -1444,6 +1445,20 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
     def _handle_get(self, *, head_only: bool = False) -> None:
         parts, query = self._parse_path()
         try:
+            if parts == [] or parts == ["index.html"]:
+                if not SERVER_UI_PATH.is_file():
+                    raise StoreNotFoundError("Server UI not found")
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    SERVER_UI_PATH.read_bytes(),
+                    content_type="text/html; charset=utf-8",
+                    extra_headers={
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                    head_only=head_only,
+                )
+                return
             if len(parts) >= 2 and parts[0] == "api" and parts[1] == "v1":
                 self._handle_chat_api_get(parts, query, head_only=head_only)
                 return

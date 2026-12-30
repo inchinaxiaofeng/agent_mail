@@ -416,6 +416,31 @@ class TestHttpServerChatApi(unittest.TestCase):
         self.assertTrue(global_ev["changed"])
         self.assertEqual(global_ev["revision"], "1")
 
+    def test_server_html_ui_served_without_auth(self) -> None:
+        for path in ("/", "/index.html"):
+            status, headers, raw = _raw_http(self.port, "GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
+            self.assertEqual(headers.get("cache-control"), "no-store")
+            self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+            self.assertIn("AgentMail Server", raw)
+            self.assertIn("/api/v1/mailboxes", raw)
+            self.assertIn("/api/v1/events", raw)
+            self.assertNotIn("innerHTML", raw)
+
+            head_status, head_headers, head_raw = _raw_http(self.port, "HEAD", path)
+            self.assertEqual(head_status, 200, f"HEAD {path}")
+            self.assertEqual(head_headers.get("content-type"), "text/html; charset=utf-8")
+            self.assertEqual(head_headers.get("cache-control"), "no-store")
+            self.assertEqual(head_headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(head_raw, "")
+            self.assertEqual(int(head_headers.get("content-length", "0")), len(raw.encode("utf-8")))
+
+        # Data routes still require Bearer auth
+        status, headers, _ = _raw_http(self.port, "GET", "/api/v1/mailboxes")
+        self.assertEqual(status, 401)
+        self.assertEqual(headers.get("www-authenticate"), "Bearer")
+
 
 if __name__ == "__main__":
     unittest.main()
