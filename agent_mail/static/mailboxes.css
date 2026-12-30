@@ -53,13 +53,10 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
   #btn-refresh-mail[aria-busy=true] svg {animation:mb-rotate 1.5s linear infinite}
 }
 
-/* The same controls occupy one compact row in both the Web and Float lists. */
-.mb-team .persona-control { display:none }
-.web #team-tools { padding: 10px 18px; }
-#team-tools {
-  flex:none; display:flex; align-items:center; gap:6px;
-  padding:8px 14px; border-bottom:1px solid var(--border-subtle);
-}
+/* Unified identity picker lives in the topbar; team-tools stays hidden. */
+#team-tools { display: none !important; }
+html.mb-scoped .internal-only { display: none !important; }
+html:not(.mb-team) .team-only { display: none !important; }
 #team-tools label { color:var(--text-secondary); font-size:12px; white-space:nowrap }
 #team-identity {
   flex:1; min-width:0; max-width:none; height:28px; text-overflow:ellipsis;
@@ -144,7 +141,7 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
   color:var(--text-primary); border-left:3px solid var(--warning);
 }
 .mb-scoped :is(#compose-from-pill,.thread-msg-card .agent-badge,.msg-participants:not(.thread-people) .agent-badge) {
-  white-space:normal; min-width:0; overflow-wrap:anywhere;
+  white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; max-width:200px;
 }
 .mb-scoped .modal-header-left, .mb-scoped .modal-footer .btn { min-width:0; overflow-wrap:anywhere; white-space:normal }
 @media(max-width:600px) {

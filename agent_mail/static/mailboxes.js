@@ -8,6 +8,8 @@ function createMailboxes(api, onSelect, onMount) {
   const labels = { internal: "内部", all: "所有邮箱" };
   const mb = {
     picker, id: "internal", source: "internal", drafts: new Map(), sending: new Set(),
+    internalContactNotes: {},
+    allBoxes() { return boxes; },
     observed(id = mb.id) {
       return !!boxes.find(b => b.store_id === id)?.observe;
     },
@@ -64,6 +66,7 @@ function createMailboxes(api, onSelect, onMount) {
       const previous = boxes.find(b => b.store_id === mb.id);
       const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
+      mb.internalContactNotes = data.internal_contact_notes || {};
       mb.inviteAlerts = data.invite_alerts || [];
       internalReviews = data.internal_reviews;
       internalHistory = data.internal_history || [];

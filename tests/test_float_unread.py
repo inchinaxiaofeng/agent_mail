@@ -56,9 +56,9 @@ class FloatUnread(unittest.TestCase, _LiveWebServerMixin):
         mb.update("work", enabled=True)
         self.totals(1, 2, 0)
         mb.update("work", me="other@alice")
-        # An agent owner counts its directory broadcast, but cannot see team reviews.
-        self.total(2)
-        self.totals(2, 1, 0)
+        # System directory broadcasts are excluded from unread counts, and an agent owner cannot see team reviews.
+        self.total(1)
+        self.totals(1, 1, 0)
 
     def test_feedback_arrival_and_resolution_invalidate_both_badges(self):
         store = self.server.store

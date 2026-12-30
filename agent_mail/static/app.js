@@ -20,7 +20,7 @@
     released: "已释放", expired: "已过期",
   };
   const VIEW_TITLES = {
-    attention: "待处理",
+    attention: "待办",
     inbox: "收件箱",
     all: "全部邮件",
     sent: "已发送",
@@ -35,7 +35,7 @@
     persona: savedPersona || "human",
     hasSavedPersona: Boolean(savedPersona),
     section: "mail", // "mail" | "plans" | "peers"
-    mailView: "attention", // "attention" | "inbox" | "all" | "sent" | "archived"
+    mailView: "inbox", // "inbox" | "attention" | "all" | "sent" | "archived"
     filters: {
       q: "",
       type: "",
@@ -46,6 +46,9 @@
     overview: null,
     messages: [],
     messageTotal: 0,
+    systemNoticeCount: 0,
+    systemNotices: [],
+    systemNoticesOpen: false,
     selectedThreadId: null,
     selectedMsgId: null,
     previewing: false,
@@ -193,7 +196,11 @@
     $("mail-search-input").value = "";
     state.messages = [];
     state.messageTotal = 0;
+    state.systemNoticeCount = 0;
+    state.systemNotices = [];
+    state.systemNoticesOpen = false;
     renderPersonaSelect();
+    renderSystemNotices();
     renderMailList();
     navigate("mail:" + state.mailView);
     loadOverview().catch(err => showToast(err.message, "error"));
@@ -297,11 +304,57 @@
     return `hsl(${hue}, 68%, 52%)`;
   }
 
+  function resolveAgentDisplayName(agentId) {
+    const raw = String(agentId || "unknown").trim();
+    if (!raw || raw === "unknown") return raw || "unknown";
+    const checkBox = (box) => {
+      if (!box) return "";
+      const noteAlias = box.contact_notes?.[raw]?.alias;
+      if (noteAlias) return noteAlias;
+      for (const member of box.members || []) {
+        for (const a of member.agents || []) {
+          if (a.address === raw && a.local_alias) return a.local_alias;
+        }
+      }
+      if (raw.includes("@")) {
+        const [role, user] = raw.split("@");
+        if (user && user !== "all") {
+          const member = (box.members || []).find((m) => m.username === user);
+          if (member?.display_name) {
+            return role === "human" ? member.display_name : `${role} · ${member.display_name}`;
+          }
+        }
+      }
+      return "";
+    };
+    if (mail.id === "internal") {
+      const internalAlias = mail.internalContactNotes?.[raw]?.alias;
+      if (internalAlias) return internalAlias;
+      const peer = (state.peers || []).find((p) => p.agent_id === raw);
+      if (peer?.local_alias) return peer.local_alias;
+      if (peer?.display_name) return peer.display_name;
+    } else if (mail.id === "all") {
+      const internalAlias = mail.internalContactNotes?.[raw]?.alias;
+      if (internalAlias) return internalAlias;
+      for (const box of mail.allBoxes()) {
+        const found = checkBox(box);
+        if (found) return found;
+      }
+    } else {
+      try {
+        const found = checkBox(mail.context(mail.id));
+        if (found) return found;
+      } catch (_) {}
+    }
+    return raw;
+  }
+
   function renderAgentBadge(agentId, extraClass = "") {
-    const name = String(agentId || "unknown");
-    const info = getAgentStyle(name);
-    const initial = String.fromCodePoint(name.codePointAt(0)).toUpperCase();
-    return `<span class="agent-badge ${info.className} ${extraClass}" ${info.styleAttr} data-initial="${escapeHtml(initial)}">${escapeHtml(name)}</span>`;
+    const raw = String(agentId || "unknown");
+    const label = resolveAgentDisplayName(raw);
+    const info = getAgentStyle(raw);
+    const initial = String.fromCodePoint(label.codePointAt(0)).toUpperCase();
+    return `<span class="agent-badge ${info.className} ${extraClass}" ${info.styleAttr} data-initial="${escapeHtml(initial)}" title="${escapeHtml(raw)}">${escapeHtml(label)}</span>`;
   }
 
   function getMsgTypeClass(msgType) {
@@ -1127,15 +1180,30 @@
 
   function renderPersonaSelect() {
     const sel = $("persona-select");
-    sel.disabled = mail.id !== "internal" || !!$("am-bar") || !!window.webkit?.messageHandlers?.agentMailFloat;
+    const isFloat = !!$("am-bar") || !!window.webkit?.messageHandlers?.agentMailFloat;
     if (mail.id !== "internal") {
-      const me = mail.id === "all" ? "human" : mail.context(mail.id).me;
-      sel.replaceChildren(new Option(me, me));
-      $("persona-dot").style.background = getAgentDotColor(me);
-      $("persona-dot").textContent = Array.from(me)[0].toUpperCase();
-      sel.title = me;
+      if (mail.id === "all") {
+        sel.disabled = true;
+        sel.replaceChildren(new Option("human", "human"));
+        $("persona-dot").style.background = getAgentDotColor("human");
+        $("persona-dot").textContent = "H";
+        sel.title = "human";
+        return;
+      }
+      const box = mail.context(mail.id);
+      const identities = box.team && Array.isArray(box.identities) && box.identities.length ? box.identities : [box.me];
+      const options = identities.map((id) => new Option(id.includes("@") ? id.split("@")[0] : id, id));
+      sel.replaceChildren(...options);
+      sel.value = box.me;
+      sel.disabled = isFloat || identities.length < 2;
+      const role = box.me.includes("@") ? box.me.split("@")[0] : box.me;
+      $("persona-dot").style.background = getAgentDotColor(role);
+      $("persona-dot").textContent = Array.from(role)[0].toUpperCase();
+      sel.title = [box.me, box.repository, box.autosync ? "自动同步" : "手动同步", box.observe ? "本机只读" : ""].filter(Boolean).join(" · ");
+      updateReplyHint();
       return;
     }
+    sel.disabled = isFloat;
     const discovered = state.peers.map((p) => p.agent_id).filter(Boolean);
     const opts = dedupeList([...KNOWN_AGENTS, state.persona, ...discovered]);
     sel.innerHTML =
@@ -1234,6 +1302,10 @@
       const unreadCount = Number(c.unread || 0);
       markAllBtn.hidden = unreadCount <= 0;
       markAllBtn.title = unreadCount > 0 ? `将当前邮箱 ${unreadCount} 封未读标为已读` : "暂无未读邮件";
+    }
+    const menuMarkAllBtn = $("menu-mark-all-read");
+    if (menuMarkAllBtn) {
+      menuMarkAllBtn.disabled = Number(c.unread || 0) <= 0;
     }
 
     // Overlapping active claim conflicts banner
@@ -1456,6 +1528,8 @@
     ]);
     if (ticket !== listTicket || id !== mail.id) return;
     state.messages = (data.messages || []).map(normMessage);
+    state.systemNoticeCount = Number(data.system_notice_count || 0);
+    state.systemNotices = Array.isArray(data.system_notices) ? data.system_notices : [];
     const isTask = m => ["handoff", "status", "decision"].includes(m.msg_type);
     if (threaded) {
       const hits = search && new Set(search.messages.map(m => `${m.store_id || "internal"}/${m.id}`));
@@ -1481,8 +1555,56 @@
       });
     }
     state.messageTotal = threaded || tasks ? state.messages.length : (data.total ?? state.messages.length);
+    renderSystemNotices();
     renderMailList();
     updateFilterIndicators();
+    const first = state.messages[0];
+    if (
+      isWeb &&
+      desktop.matches &&
+      first &&
+      !first.isolated &&
+      state.section === "mail" &&
+      (state.mailView === "inbox" || state.mailView === "attention") &&
+      !state.selectedThreadId &&
+      !state.selectedMsgId &&
+      !hasMailFilters()
+    ) {
+      openThread(first.thread_id, first.id, { markRead: false, preview: true, source: first.store_id }).catch(() => {});
+    }
+  }
+
+  function renderSystemNotices() {
+    const wrap = $("system-notices-wrap");
+    const label = $("system-notices-label");
+    const toggle = $("btn-system-notices-toggle");
+    const drawer = $("system-notices-drawer");
+    if (!wrap || !label || !toggle || !drawer) return;
+    const show = state.systemNoticeCount > 0 && (state.mailView === "inbox" || state.mailView === "all");
+    wrap.hidden = !show;
+    if (!show) {
+      drawer.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+      return;
+    }
+    label.textContent = `已折叠 ${state.systemNoticeCount} 条系统动态（新成员加入 / 群组变更）`;
+    toggle.setAttribute("aria-expanded", String(state.systemNoticesOpen));
+    drawer.hidden = !state.systemNoticesOpen;
+    if (!state.systemNoticesOpen) return;
+    drawer.innerHTML = state.systemNotices
+      .map((n) => {
+        const summary = team.directorySummary(n) || n.subject || n.body_preview || "系统动态";
+        const sender = resolveAgentDisplayName(n.from_agent || "");
+        const ts = relativeTime(n.created_at || n.timestamp || "");
+        return `<div class="system-notice-item">
+          <div class="system-notice-meta">
+            <span class="system-notice-sender" title="${escapeHtml(n.from_agent || "")}">${escapeHtml(sender)}</span>
+            <span class="system-notice-time">${escapeHtml(ts)}</span>
+          </div>
+          <div class="system-notice-text">${escapeHtml(summary)}</div>
+        </div>`;
+      })
+      .join("");
   }
 
   function hasMailFilters() {
@@ -3706,14 +3828,64 @@
       $("btn-policy-preview").addEventListener("click", togglePolicyPreview);
     }
     $("btn-compose").addEventListener("click", () => openComposeModal());
-    $("btn-mobile-compose").addEventListener("click", () => openComposeModal());
-    $("brand-home").addEventListener("click", () => navigate("mail:attention"));
+    if ($("btn-mobile-compose")) $("btn-mobile-compose").addEventListener("click", () => openComposeModal());
+    $("brand-home").addEventListener("click", () => navigate("mail:inbox"));
 
-    $("btn-sidebar-toggle").addEventListener("click", () => {
-      if ($("sidebar").classList.contains("open")) closeMobileSidebar();
-      else openMobileSidebar();
-    });
-    $("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
+    // More menu popover
+    const moreBtn = $("btn-more-menu");
+    const moreMenu = $("more-menu-popover");
+    const closeMoreMenu = () => {
+      if (!moreMenu || moreMenu.hidden) return;
+      moreMenu.hidden = true;
+      if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+    };
+    if (moreBtn && moreMenu) {
+      moreBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const nextOpen = moreMenu.hidden;
+        moreMenu.hidden = !nextOpen;
+        moreBtn.setAttribute("aria-expanded", String(nextOpen));
+      });
+      moreMenu.addEventListener("click", (e) => {
+        const navBtn = e.target.closest("[data-menu-nav]");
+        if (navBtn) {
+          closeMoreMenu();
+          navigate(navBtn.dataset.menuNav);
+          return;
+        }
+        if (e.target.closest(".more-menu-item")) {
+          closeMoreMenu();
+        }
+      });
+      document.addEventListener("click", (e) => {
+        if (!moreMenu.hidden && !moreMenu.contains(e.target) && !moreBtn.contains(e.target)) {
+          closeMoreMenu();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !moreMenu.hidden) closeMoreMenu();
+      });
+    }
+    if ($("menu-mark-all-read")) {
+      $("menu-mark-all-read").addEventListener("click", markAllRead);
+    }
+    if ($("menu-team-profile")) {
+      $("menu-team-profile").addEventListener("click", () => team.openProfile());
+    }
+    if ($("btn-system-notices-toggle")) {
+      $("btn-system-notices-toggle").addEventListener("click", () => {
+        state.systemNoticesOpen = !state.systemNoticesOpen;
+        renderSystemNotices();
+      });
+    }
+
+    if ($("btn-sidebar-toggle")) {
+      $("btn-sidebar-toggle").addEventListener("click", () => {
+        if ($("sidebar").classList.contains("open")) closeMobileSidebar();
+        else openMobileSidebar();
+      });
+    }
+    if ($("sidebar-backdrop")) $("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
 
     $("btn-poll-toggle").addEventListener("click", () => {
       state.pollingPaused = !state.pollingPaused;
@@ -3722,8 +3894,14 @@
       if (!state.pollingPaused) pollTick();
     });
 
-    // Persona switcher
+    // Persona & Team Identity unified switcher
     $("persona-select").addEventListener("change", (e) => {
+      if (mail.id !== "internal" && mail.id !== "all") {
+        const selected = e.target.value;
+        const current = mail.context(mail.id).me;
+        if (selected && selected !== current) switchMailbox(mail.id, selected);
+        return;
+      }
       if (e.target.value === "__custom__") {
         $("custom-persona-wrap").hidden = false;
         $("custom-persona-input").value = "";
@@ -4275,16 +4453,16 @@
       }
       // The combined list is a read-only entry point. Do not open a thread on arrival.
       const first = state.messages[0];
-      if (location.hash === "#all-mail" && state.mailView === "attention" && !state.selectedThreadId) {
+      if (location.hash === "#all-mail" && !state.selectedThreadId) {
         if (mail.picker.isConnected) {
           state.mailView = "all";
           switchMailbox("all");
         } else {
           navigate("mail:all");
         }
-      } else if (isWeb && desktop.matches && first && state.section === "mail" &&
-          state.mailView === "attention" && mail.id === "internal" && !state.selectedMsgId && !hasMailFilters()) {
-        await openThread(first.thread_id, first.id, { markRead: false, preview: true });
+      } else if (isWeb && desktop.matches && first && !first.isolated && state.section === "mail" &&
+          (state.mailView === "inbox" || state.mailView === "attention") && !state.selectedMsgId && !hasMailFilters()) {
+        await openThread(first.thread_id, first.id, { markRead: false, preview: true, source: first.store_id });
       }
       const sp = new URLSearchParams(location.search);
       if (sp.get("open") === "policy" && $("btn-policy-open")) {

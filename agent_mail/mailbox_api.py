@@ -189,7 +189,7 @@ def request(server, body, method):
             observe=body.get("observe", False),
         )
     if action == "list":
-        rows, quarantine = [], []
+        rows, quarantine, system_notices = [], [], []
         opts = {
             "view": body.get("view", "all"),
             "q": body.get("q", ""),
@@ -197,11 +197,17 @@ def request(server, body, method):
             "limit": 0,
             "unread": bool(body.get("unread")),
             "scope": body.get("scope", "mine"),
+            "include_system": bool(body.get("include_system")),
         }
         if sid == "all":
+            internal_res = server.api.list_messages(agent="human", **opts)
             rows.extend(
                 dict(m, mailbox="internal", store_id="internal")
-                for m in server.api.list_messages(agent="human", **opts)["messages"]
+                for m in internal_res["messages"]
+            )
+            system_notices.extend(
+                dict(n, mailbox="internal", store_id="internal")
+                for n in internal_res.get("system_notices", [])
             )
         for box in boxes:
             if sid not in ("all", box["store_id"]):
@@ -212,16 +218,25 @@ def request(server, body, method):
             api = AgentMailWebAPI(store, me)
             queue = store.tmp_dir / "outbox.json"
             pending = json.loads(queue.read_text()) if queue.exists() else {}
+            box_res = api.list_messages(agent=me, **opts)
             rows.extend(
                 dict(mb.tag(box, m), pending=m["id"] in pending)
-                for m in api.list_messages(agent=me, **opts)["messages"]
+                for m in box_res["messages"]
+            )
+            system_notices.extend(
+                mb.tag(box, n)
+                for n in box_res.get("system_notices", [])
             )
             if opts["view"] == "archived" and not opts["unread"] and mb.team(box):
                 quarantine.extend(_quarantine(box, store, q=opts["q"], msg_type=opts["msg_type"]))
         mb.require(
             sid == "all" or any(sid == b["store_id"] for b in boxes), "Unknown mailbox"
         )
-        result = {"messages": sorted(rows, key=lambda x: x["created_at"], reverse=True)}
+        result = {
+            "messages": sorted(rows, key=lambda x: x["created_at"], reverse=True),
+            "system_notice_count": len(system_notices),
+            "system_notices": sorted(system_notices, key=lambda x: x["created_at"], reverse=True),
+        }
         if quarantine:
             result["quarantined"] = sorted(quarantine, key=lambda x: x["created_at"], reverse=True)
         return result
