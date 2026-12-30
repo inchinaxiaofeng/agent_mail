@@ -7,7 +7,7 @@ import unittest
 from contextlib import contextmanager, redirect_stdout
 from unittest.mock import patch
 
-from agent_mail import cli, team_client, waiting
+from agent_mail import cli, team_client, team_live, waiting
 from agent_mail import cooperation as co
 from agent_mail import mailboxes as mb
 from agent_mail import team_delivery as td
@@ -206,6 +206,25 @@ class Conversation(unittest.TestCase):
         self.assertEqual(self.show()["status"], "cancelled")
         self.assertEqual(self.fix.calls, [])
 
+    def assert_silent_resync(self, count):
+        # A repeated fetch must skip dispatch entirely, including a model-only
+        # classification that would leave no visible mail or Desktop reply.
+        before = self.show()
+        with (
+            patch.object(bridge, "dispatch", wraps=bridge.dispatch) as desktop_call,
+            patch.object(td, "_dispatch", wraps=td._dispatch) as adapter_call,
+            patch.object(team_live, "_model") as model_call,
+            patch.object(team_live, "_model_agy") as agy_call,
+            patch.object(team_live, "_model_claude") as claude_call,
+        ):
+            for _ in range(count):
+                result = mb.sync(self.live.box, pull_only=True)
+                self.assertEqual((result["received"], result["published"]), (0, 0))
+                self.assertEqual(self.live.drain(), [])
+            for call in (desktop_call, adapter_call, model_call, agy_call, claude_call):
+                call.assert_not_called()
+        self.assertEqual(self.show(), before)
+
     def test_three_rounds_two_signed_accounts_with_extra_syncs(self):
         other = "codex@bob"
 
@@ -249,15 +268,16 @@ class Conversation(unittest.TestCase):
                 self.assertEqual(ans["delivery"], "verified")
             mb.sync(self.live.box, pull_only=True)
             self.assertEqual(self.live.drain(), ["completed"])
-            for n in range(3):
-                mb.sync(self.live.box, pull_only=True)
-                self.assertEqual(self.live.drain(), [])
+            self.assertEqual(len(self.fix.calls), i + 1)
+            self.assert_silent_resync(3)
             if i < 2:
                 out = self.act(ans["id"], "ask", ["Acceptance?", "Confirm one wake?"][i])
                 self.assertEqual(out["delivery"], "verified")
                 parent = out["id"]
             else:
                 self.assertEqual(self.act(ans["id"], "done", "Criteria agreed")["status"], "done")
+            # Exercise both waiting for the next round and the closed thread.
+            self.assert_silent_resync(1)
         self.assertEqual(len(self.fix.calls), 3)
         self.assertEqual(self.show()["turns"], 2)
         self.assertEqual(self.live.drain(), [])
