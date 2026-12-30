@@ -135,23 +135,8 @@ def _atomic_write_text(dest: Path, content: str, mode: int = 0o600) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if dest.is_symlink():
         raise ValueError("Refusing to write symlink")
-    tmp = dest.parent / f".{dest.name}.{os.getpid()}.{time.time_ns()}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp, flags, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    from .platform_compat import atomic_write_text
+    atomic_write_text(dest, content, mode=mode, newline="\n")
 
 
 def get_policy_state(path: Optional[Union[str, Path]] = None, *, repo: str = "") -> Dict[str, Any]:

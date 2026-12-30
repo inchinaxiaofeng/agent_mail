@@ -130,21 +130,8 @@ def _digest(text):
 
 
 def _write_bytes(path, raw):
-    tmp = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as stream:
-            tmp = stream.name
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, path)
-        tmp = None
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+    from .platform_compat import atomic_write_text
+    atomic_write_text(path, raw)
 
 
 def _record(path, body, comment_id):

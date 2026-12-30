@@ -36,10 +36,14 @@ def start(store, *, ready=False):
 
 
 def _clock(tmp):
-    try:
-        return json.loads((tmp / CLOCK).read_text())
-    except FileNotFoundError:
+    from .platform_compat import read_json_safe
+    data = read_json_safe(tmp / CLOCK, default=None)
+    if not isinstance(data, dict):
         return {"due": 0, "failures": 0}  # v1.6 queues are immediately eligible.
+    try:
+        return {"due": float(data.get("due", 0)), "failures": int(data.get("failures", 0))}
+    except (TypeError, ValueError):
+        return {"due": 0, "failures": 0}
 
 
 def retrying(tmp, now):
@@ -51,20 +55,24 @@ def delay(tmp, now):
     """Scheduling hint only. Always recheck after taking sync.lock."""
     if (tmp / "send-intent.json").exists():
         return 0
-    try:
-        if json.loads((tmp / "outbox.json").read_text()):
-            return max(0, _clock(tmp)["due"] - now)
-    except FileNotFoundError:
-        pass
+    from .platform_compat import read_json_safe
+    if read_json_safe(tmp / "outbox.json", default={}):
+        return max(0, _clock(tmp)["due"] - now)
     return None
 
 
 def flush_locked(ex, pending):
     """Use the original transport for all signature, visibility and lease checks."""
+    from .platform_compat import read_json_strict
+    from .store import ValidationError
     tmp = ex.store.tmp_dir
     clock = _clock(tmp)
     if clock["due"] > time.time():
-        anchor = json.loads(ex.anchor.read_text()) if ex.anchor.exists() else {}
+        anchor = (
+            read_json_strict(ex.anchor, error_cls=ValidationError, label="verified.json")
+            if ex.anchor.exists()
+            else {}
+        )
         return {
             "mailbox": ex.box["alias"],
             "head": anchor.get("head"),

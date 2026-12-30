@@ -39,7 +39,8 @@ def owner():
         with (root / "owner.lock").open("r+b") as stream:
             if _lock(stream):
                 return {}
-            return json.loads((root / "owner.json").read_text(encoding="utf-8"))
+            from .platform_compat import read_json_safe
+            return read_json_safe(root / "owner.json", default={})
     except FileNotFoundError:
         return {}
 
@@ -54,14 +55,9 @@ def stop():
     if state.get("auto"):
         # Publish complete bytes and a directory event even when a stale
         # marker exists. A truncate/write can wake kqueue before the write.
+        from .platform_compat import atomic_write_text
         root = _dir()
-        f = tempfile.NamedTemporaryFile(dir=root, prefix="stop-", delete=False)
-        try:
-            with f:
-                f.write(state["instance"].encode("ascii"))
-            os.replace(f.name, root / "stop")
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        atomic_write_text(root / "stop", state["instance"].encode("ascii"))
 
 
 @contextmanager
@@ -72,11 +68,10 @@ def lease(auto, aliases):
         raise mb.ValidationError("Unsafe team lock")
     with (root / "owner.lock").open("a+b") as stream:
         mb.require(_lock(stream), "Team sync already running. Check amail team service status")
+        from .platform_compat import atomic_write_text
         instance = os.urandom(16).hex()
         state = dict(instance=instance, auto=auto, only=list(aliases), started=int(time.time()))
-        tmp = root / ("owner-" + instance)
-        tmp.write_text(json.dumps(state), encoding="utf-8")
-        os.replace(tmp, root / "owner.json")
+        atomic_write_text(root / "owner.json", json.dumps(state), mode=0o600)
 
         def stopping():
             if not auto:

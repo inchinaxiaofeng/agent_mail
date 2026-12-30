@@ -1943,7 +1943,7 @@ class TestWatchRecoveryAndBrokenPipe(unittest.TestCase):
             subject="Timed-out running",
             body="Should recover when started_at exceeded timeout + grace.",
         )
-        watcher = self._make_watcher(timeout_seconds=1)
+        watcher = self._make_watcher(timeout_seconds=60)
         watcher.state_path.parent.mkdir(parents=True, exist_ok=True)
         seeded = {
             "version": 1,

@@ -72,8 +72,9 @@ class Mailboxes(unittest.TestCase):
         self.assertEqual(news["delivery"], "verified", news)
         direct = store.send_message("codex@alice", "cc@alice", "direct", "test")
         self.assertEqual(direct["delivery"], "verified", direct)
-        self.assertEqual([m["id"] for m in store.list_inbox("agy@alice")], [news["id"],intro["id"]])
-        self.assertEqual({m["id"] for m in store.list_inbox("cc@alice")}, {news["id"], direct["id"],intro["id"]})
+        self.assertEqual([m["id"] for m in store.list_inbox("agy@alice")], [news["id"]])
+        self.assertEqual({m["id"] for m in store.list_inbox("cc@alice")}, {news["id"], direct["id"]})
+        self.assertEqual([m["id"] for m in store.list_inbox("agy@alice", include_system=True)], [news["id"], intro["id"]])
         for sender, target in [("cc@bob", "all@all"), ("agy@alice", "all@all"), ("codex@alice", "cc")]:
             with self.assertRaises(ValidationError):
                 store.send_message(sender, target, "test", "test")
@@ -81,7 +82,8 @@ class Mailboxes(unittest.TestCase):
             b = mb.bind("de", "owner/de", 88, "human@bob", ["cc@bob"], box["store_id"], ["cc@bob"])
             self.assertEqual(mb.sync(b, True)["received"], 3)
             peer = mb.open_box(b)
-            self.assertEqual([m["id"] for m in peer.list_inbox("cc@bob")], [news["id"],intro["id"]])
+            self.assertEqual([m["id"] for m in peer.list_inbox("cc@bob")], [news["id"]])
+            self.assertEqual([m["id"] for m in peer.list_inbox("cc@bob", include_system=True)], [news["id"], intro["id"]])
             self.assertEqual(team.announce(b)["delivery"],"verified")
             self.assertIn("codex@alice", mb.contacts(b, peer))
             response = peer.send_message("cc@bob", None, "", "ok", reply_to=news["id"])

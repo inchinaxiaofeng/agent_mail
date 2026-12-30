@@ -48,8 +48,9 @@ def _registration(store, msg, row):
                 or view.messages[msg.id][0].to_dict() != msg.to_dict()):
             return
         scope = td._scope(box, identity)
+        from .platform_compat import connect_sqlite
         database = mb.config().parent / "receivers.sqlite3"
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(connect_sqlite(database, timeout=10, readonly=True)) as db:
             db.row_factory = sqlite3.Row
             _, receiver, reason = td._choose(db, scope, msg.to_dict(), desktop_router=True)
             if receiver or reason not in ("client-disabled", "unmatched"):

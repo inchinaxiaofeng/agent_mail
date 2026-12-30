@@ -68,7 +68,8 @@ def _status(store, agent, mid, cancel, timeout):
             "请在原 Desktop 会话操作",
         )
     uri = path.absolute().as_uri() + ("?mode=rw" if editing else "?mode=ro")
-    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db, db:
+    from .platform_compat import connect_sqlite
+    with closing(connect_sqlite(uri, timeout=2, uri=True)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE" if editing else "BEGIN")
         q = db.execute(

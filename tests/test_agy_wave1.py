@@ -529,19 +529,28 @@ class AgyGateWave1Tests(unittest.TestCase):
             self.assertEqual(req.full_url, "http://127.0.0.1:59999/product.v1.ConversationService/GetConversation")
             self.assertEqual(req.get_header("X-antigravity-csrf-token"), "hub-secret")
 
+        class _FakeOpener:
+            def __init__(self) -> None:
+                self.req = None
+
+            def open(self, req, timeout=None):
+                self.req = req
+                return _FakeResp({"conversation": {"id": SID}})
+
+        fake_opener = _FakeOpener()
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(agy_desktop, "_hubs", return_value=iter([fake_hub])),
             patch.object(
                 project_router.urllib.request,
-                "urlopen",
-                return_value=_FakeResp({"conversation": {"id": SID}}),
-            ) as mock_open,
+                "build_opener",
+                return_value=fake_opener,
+            ),
         ):
             res = project_router.create_conversation_in_project("proj-abc", "hello")
             self.assertTrue(res["ok"])
             self.assertEqual(res["conversation_id"], SID)
-            req = mock_open.call_args.args[0]
+            req = fake_opener.req
             self.assertEqual(req.full_url, "http://127.0.0.1:59999/product.v1.ConversationService/CreateConversation")
 
 

@@ -6,6 +6,7 @@ import argparse
 from collections import OrderedDict
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -23,11 +24,17 @@ from . import codex_transport
 from .live_platform import ensure_private_file
 from . import desktop, mailbox_events, mailboxes as mb, team_desktop
 from .frontmatter import parse_frontmatter
-from .models import Message
-from .store import ExternalStore, ValidationError, _clone_message
+from .models import Message, is_receipt_text
+from .platform_compat import connect_sqlite, read_json_strict
+from .store import ExternalStore, ValidationError, _clone_message, message_requires_reply
 from .sync import _file_lock, _sync_lock, fcntl
-from .team import address, directory, includes, is_broadcast_for, DIRECTORY
+from .team import address, directory, includes, is_broadcast_for, is_directory_message, DIRECTORY
 from .team_signing import PUBLIC, SIGNATURE
+
+_LOGGER = logging.getLogger("agent_mail.team_delivery")
+MAX_THREAD_WAKES_PER_WINDOW = 6
+THREAD_WAKE_WINDOW_SECONDS = 600
+_WAKE_COUNT_STATES = ("completed", "delegated", "triaged", "queued", "reserved", "replied")
 
 ADAPTERS = (
     "human",
@@ -80,7 +87,13 @@ def clients(box, identity=None):
     for row in registered:
         if row["identity"] not in mb.senders(box) or (identity and row["identity"] != identity):
             continue
-        cfg = json.loads(row["config"])
+        try:
+            cfg = json.loads(row["config"])
+        except (ValueError, TypeError):
+            _LOGGER.warning("Skipping corrupt receiver config for %s/%s", row["identity"], row["session"])
+            continue
+        if not isinstance(cfg, dict) or "adapter" not in cfg:
+            continue
         expired = bool(row["expires"] and row["expires"] <= time.time())
         rows.append(dict(identity=row["identity"], client=client_kind(cfg["adapter"]),
                          adapter=cfg["adapter"], enabled=client_enabled(cfg) and not expired,
@@ -95,7 +108,7 @@ SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 def _database():
     path = mb.config().parent / "receivers.sqlite3"
     ensure_private_file(path)
-    db = sqlite3.connect(path, timeout=10)
+    db = connect_sqlite(path, timeout=10)
     db.row_factory = sqlite3.Row
     try:
         from . import cooperation
@@ -148,7 +161,12 @@ def presence(box):
         deadlines = {}
         for row in db.execute("SELECT * FROM receivers WHERE store=? AND expires>0", (box["store_id"],)):
             identity = row["identity"]
-            if identity in mb.senders(box) and client_enabled(json.loads(row["config"])):
+            try:
+                cfg = json.loads(row["config"])
+            except (ValueError, TypeError):
+                _LOGGER.warning("Skipping corrupt receiver config for presence %s/%s", identity, row["session"])
+                continue
+            if identity in mb.senders(box) and isinstance(cfg, dict) and client_enabled(cfg):
                 deadlines[identity] = max(row["expires"], deadlines.get(identity, 0))
         return {
             identity: ("online" if until > now else "offline")
@@ -222,8 +240,17 @@ def live_receivers(snapshot):
         rows = db.execute(
             "SELECT * FROM receivers WHERE store=? ORDER BY identity,session", (box["store_id"],)
         ).fetchall()
-    receivers = [(row, json.loads(row["config"])) for row in rows
-                 if row["identity"] in mb.senders(box)]
+    receivers = []
+    for row in rows:
+        if row["identity"] not in mb.senders(box):
+            continue
+        try:
+            cfg = json.loads(row["config"])
+        except (ValueError, TypeError):
+            _LOGGER.warning("Skipping corrupt receiver config in live_receivers %s/%s", row["identity"], row["session"])
+            continue
+        if isinstance(cfg, dict) and "adapter" in cfg:
+            receivers.append((row, cfg))
     live = [(row, cfg) for row, cfg in receivers if cfg["adapter"] in LIVE_ADAPTERS]
     if not live:
         return []
@@ -410,7 +437,16 @@ def _choose(db, scope, msg, desktop_router=False):
         r["session"]: r
         for r in db.execute("SELECT * FROM receivers WHERE store=? AND identity=?", scope)
     }
-    configs = {s: json.loads(r["config"]) for s, r in sessions.items()}
+    configs = {}
+    for s, r in sessions.items():
+        try:
+            cfg = json.loads(r["config"])
+        except (ValueError, TypeError):
+            _LOGGER.warning("Skipping corrupt receiver config in _choose %s/%s", scope[1], s)
+            continue
+        if isinstance(cfg, dict) and "adapter" in cfg:
+            configs[s] = cfg
+    sessions = {s: sessions[s] for s in configs}
     # Unaddressed mail stays with Desktop even if the chosen Desktop is offline.
     desktop_bound = desktop_router or any(
         cfg["adapter"] in DESKTOP_ADAPTERS and (cfg["default"] or cfg["new"])
@@ -683,7 +719,7 @@ class VerifiedInbox(ExternalStore):
             keys = cached_snapshot["keys"]
             verified_all = cached_snapshot["messages"]
         else:
-            verified = json.loads(anchor.read_text(encoding="utf-8"))
+            verified = read_json_strict(anchor, error_cls=ValidationError, label="verified.json")
             # Older anchors have no store stamp. Never accept a different store's snapshot.
             mb.require(verified.get("verified_store", self.mailbox["store_id"]) == self.mailbox["store_id"],
                        "Verified mailbox binding mismatch")
@@ -774,6 +810,66 @@ def drain(box, store, identities):
         return _drain_locked(box, store, scopes)
 
 
+def _coalesce_direct_bursts(pending_items, identity):
+    """Merge same-thread direct bursts inside one drain pass into a single leader wake.
+
+    Returns (leaders, coalesced_pairs) where coalesced_pairs maps each skipped
+    (msg, item) to the leader message ID. Broadcasts and distinct question replies
+    are never merged.
+    """
+    groups = {}
+    for idx, entry in enumerate(pending_items):
+        _msg, item, is_broadcast = entry
+        if is_broadcast or item.reply_to or is_receipt_text(item.body):
+            continue
+        key = (item.thread_id, item.from_agent, item.target_session or "")
+        groups.setdefault(key, []).append(idx)
+
+    skip_indices = {}
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        # Only coalesce when at least one message in the burst is actionable.
+        if not any(
+            message_requires_reply(pending_items[idx][1], identity)
+            or pending_items[idx][1].priority == "urgent"
+            for idx in indices
+        ):
+            continue
+        # Prefer the newest actionable/urgent message in the burst; else the newest message.
+        leader_idx = indices[-1]
+        for idx in reversed(indices):
+            _msg, item, _bc = pending_items[idx]
+            if message_requires_reply(item, identity) or item.priority == "urgent":
+                leader_idx = idx
+                break
+        leader_id = pending_items[leader_idx][0]["id"]
+        for idx in indices:
+            if idx != leader_idx:
+                skip_indices[idx] = leader_id
+
+    leaders = []
+    coalesced = []
+    for idx, entry in enumerate(pending_items):
+        if idx in skip_indices:
+            coalesced.append((entry[0], entry[1], skip_indices[idx]))
+        else:
+            leaders.append(entry)
+    return leaders, coalesced
+
+
+def _thread_wake_limit_hit(db, scope, thread_id, *, now=None):
+    cutoff = (time.time() if now is None else now) - THREAD_WAKE_WINDOW_SECONDS
+    placeholders = ",".join("?" for _ in _WAKE_COUNT_STATES)
+    row = db.execute(
+        f"SELECT COUNT(*) FROM deliveries WHERE store=? AND identity=? AND thread=? "
+        f"AND updated>=? AND state IN ({placeholders}) "
+        "AND reason NOT IN ('answer','cooperation','burst-merged')",
+        (*scope, thread_id, cutoff, *_WAKE_COUNT_STATES),
+    ).fetchone()
+    return bool(row and row[0] >= MAX_THREAD_WAKES_PER_WINDOW)
+
+
 def _drain_locked(box, store, scopes):
     from .invitations import PREFIX
     snapshot = VerifiedInbox(store)
@@ -786,9 +882,15 @@ def _drain_locked(box, store, scopes):
             if identity not in snapshot.local:
                 continue
             pending = snapshot.list_inbox(identity, unread_only=True, unacked_only=True, limit=0)
+            stageable = [
+                m for m in pending
+                if m["id"] in snapshot.messages
+                and not snapshot.messages[m["id"]][0].cc
+                and not is_directory_message(snapshot.messages[m["id"]][0])
+            ]
             from . import quiet
-            quiet.stage(snapshot, identity, pending)
-            pending_ids = {msg["id"] for msg in pending if not msg.get("is_replied")}
+            quiet.stage(snapshot, identity, stageable)
+            pending_ids = {msg["id"] for msg in stageable if not msg.get("is_replied")}
             with db:
                 if fcntl is not None or os.name == "nt":
                     db.execute(
@@ -817,16 +919,47 @@ def _drain_locked(box, store, scopes):
                             "identity=? AND message_id=? AND state='waiting'",
                             (time.time(), *scope, row["message_id"]),
                         )
-            for msg in reversed(pending):
+            eligible = []
+            for msg in reversed(stageable):
                 mid = msg["id"]
                 if not mb.ID.fullmatch(mid) or msg["from"] == identity or msg.get("is_replied"):
                     continue
                 item = snapshot.messages[mid][0]
-                if item.cc or DIRECTORY in item.refs or item.subject.startswith(PREFIX):
+                if item.subject.startswith(PREFIX):
                     continue
                 is_broadcast = is_broadcast_for(item, identity)
                 if item.to != [identity] and not is_broadcast:
                     continue
+                existing = db.execute(
+                    "SELECT state FROM deliveries WHERE store=? AND identity=? AND message_id=?",
+                    (*scope, mid),
+                ).fetchone()
+                if existing and existing["state"] != "waiting":
+                    continue
+                eligible.append((msg, item, is_broadcast))
+
+            leaders, coalesced = _coalesce_direct_bursts(eligible, identity)
+            if coalesced:
+                with db:
+                    for c_msg, _c_item, leader_id in coalesced:
+                        db.execute(
+                            "INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
+                            (*scope, c_msg["id"], c_msg["thread_id"], None, "coalesced", "burst-merged", time.time()),
+                        )
+                        results.append(
+                            dict(
+                                store_id=scope[0],
+                                identity=identity,
+                                message_id=c_msg["id"],
+                                session=None,
+                                state="coalesced",
+                                reason="burst-merged",
+                                merged_into=leader_id,
+                            )
+                        )
+
+            for msg, item, is_broadcast in leaders:
+                mid = msg["id"]
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     old = db.execute(
@@ -858,6 +991,12 @@ def _drain_locked(box, store, scopes):
                         state = "reserved" if sid else "waiting"
                         if reason == "client-disabled":
                             state = "quiet"
+                    if (
+                        sid
+                        and reason not in ("answer", "cooperation")
+                        and _thread_wake_limit_hit(db, scope, msg["thread_id"])
+                    ):
+                        sid, cfg, state, reason = None, None, "review", "thread-wake-limit"
                     if reason == "cooperation":
                         key = (*scope, msg["thread_id"])
                         owner = cooperation.read(db, key)

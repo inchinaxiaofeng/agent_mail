@@ -299,7 +299,7 @@ class Integration(unittest.TestCase):
             query("human"), {("internal", origin["id"]), ("one", published["id"])}
         )
         self.assertEqual(query("human@alice"), {("one", published["id"])})
-        self.assertEqual(query("bot@alice"), {("one", self.result["introduction"])})
+        self.assertEqual(query("bot@alice"), set())
 
     def test_validation(self):
         import copy

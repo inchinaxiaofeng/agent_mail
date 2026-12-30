@@ -1,13 +1,13 @@
 """Local registry. The shared git history contains only the manifest and messages."""
 
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
 
 from . import team as directory
 from .ids import generate_id
+from .platform_compat import atomic_write_text, read_json_strict
 from .store import ExternalStore, ValidationError, resolve_home
 from .sync import _sync_lock
 
@@ -181,7 +181,8 @@ def bind(
         original = resolve_home() / ".agent_mail.json"
         if original.exists():
             require(
-                json.loads(original.read_text())["store_id"] != sid, "Internal store ID"
+                read_json_strict(original, error_cls=ValidationError, label=".agent_mail.json")["store_id"] != sid,
+                "Internal store ID",
             )
         box = {
             "alias": alias,
@@ -197,7 +198,7 @@ def bind(
         home.mkdir(parents=True, mode=0o700)
         store = ExternalStore(home, node="local")
         store.init()
-        meta = json.loads(store.meta_path.read_text())
+        meta = read_json_strict(store.meta_path, error_cls=ValidationError, label=".agent_mail.json")
         meta.update(store_id=sid, external=True, repository_id=str(repository_id))
         if team(box):
             if mounting:
@@ -211,11 +212,7 @@ def bind(
 
 
 def save(boxes):
-    p = config()
-    tmp = p.with_suffix("." + generate_id())
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), "w") as f:
-        json.dump(boxes, f, indent=2)
-    os.replace(tmp, p)
+    atomic_write_text(config(), json.dumps(boxes, indent=2), mode=0o600)
 
 
 def update(alias, *, expected=None, **fields):
@@ -242,7 +239,7 @@ def open_box(box):
     store = ExternalStore(root, node="local")
     require(
         store.meta_path.is_file()
-        and json.loads(store.meta_path.read_text())["store_id"] == box["store_id"],
+        and read_json_strict(store.meta_path, error_cls=ValidationError, label=".agent_mail.json")["store_id"] == box["store_id"],
         "Wrong local store",
     )
     store.mailbox = box
@@ -338,7 +335,11 @@ def sync(box, pull_only=False, bootstrap=False):
             from .publish import flush_locked
 
             ex = Exchange(box, store)
-            pending = json.loads(ex.queue.read_text()) if ex.queue.exists() else {}
+            pending = (
+                read_json_strict(ex.queue, error_cls=ValidationError, label="outbox.json")
+                if ex.queue.exists()
+                else {}
+            )
             if pending:
                 return flush_locked(ex, pending)
         return Exchange(box, store).run(
@@ -351,7 +352,7 @@ def read_intent(store):
     if not intent.exists():
         return None
     require(not intent.is_symlink(), "Unsafe send intent")
-    record = json.loads(intent.read_text())
+    record = read_json_strict(intent, error_cls=ValidationError, label="send-intent.json")
     name = record["name"]
     mid = name.split("_", 1)[0]
     require(record["store_id"] == store.mailbox["store_id"] and ID.fullmatch(mid)
@@ -372,7 +373,11 @@ def recover_intent(store, *, ready=False):
     if path.exists():
         require(path.is_file() and digest(path.read_bytes()) == expected, "Pending message changed")
         queue = store.tmp_dir / "outbox.json"
-        pending = json.loads(queue.read_text()) if queue.exists() else {}
+        pending = (
+            read_json_strict(queue, error_cls=ValidationError, label="outbox.json")
+            if queue.exists()
+            else {}
+        )
         require(pending.get(mid, expected) == expected, "Conflicting send intent")
         if not pending and team(store.mailbox):
             from .publish import start

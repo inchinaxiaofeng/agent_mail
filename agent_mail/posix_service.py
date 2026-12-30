@@ -126,9 +126,8 @@ def install():
     path.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
         (Path.home() / "Library/Logs/AgentMail").mkdir(mode=0o700, exist_ok=True, parents=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(definition)
-    os.replace(f.name, path)
+    from .platform_compat import atomic_write_text
+    atomic_write_text(path, definition, mode=0o644)
     if sys.platform == "darwin":
         domain = f"gui/{os.getuid()}"
         _run("launchctl", "bootstrap", domain, str(path))

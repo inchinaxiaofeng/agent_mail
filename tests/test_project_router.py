@@ -372,7 +372,11 @@ class ProjectRouterUnitTests(unittest.TestCase):
             captured["body"] = json.loads(req.data.decode("utf-8"))
             return FakeResp()
 
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return fake_urlopen(req, timeout=timeout)
+
+        with patch("urllib.request.build_opener", return_value=FakeOpener()):
             res = pr.create_conversation_in_project(
                 "9d69ae29-c162-40ca-9c6f-55b6ab511394",
                 "Inspect PPTB",

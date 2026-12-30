@@ -11,6 +11,7 @@ from typing import Any
 
 from . import hub, hub_access, mailboxes
 from .hub import require
+from .platform_compat import connect_sqlite
 from .store import ValidationError
 
 STATUSES = ("discovered", "joined", "muted")
@@ -64,7 +65,7 @@ def db_path() -> Path:
 def _connect():
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=15)
+    conn = connect_sqlite(path, timeout=15)
     conn.row_factory = sqlite3.Row
     try:
         conn.executescript(SCHEMA)

@@ -134,9 +134,14 @@ def _update_cursor_remove(
     with _file_lock(store.tmp_dir / "cursor.lock"):
         cursor_file = store._cursor_path(clean_agent)
         if cursor_file.exists():
-            state = CursorState.from_dict(store._read_json(cursor_file))
-            state.agent_id = clean_agent
-            state.node = store.node
+            try:
+                state = CursorState.from_dict(store._read_json(cursor_file))
+                state.agent_id = clean_agent
+                state.node = store.node
+            except (ValidationError, ValueError, TypeError):
+                from .platform_compat import quarantine_corrupt_file
+                quarantine_corrupt_file(cursor_file)
+                state = CursorState(agent_id=clean_agent, node=store.node)
         else:
             state = CursorState(agent_id=clean_agent, node=store.node)
         read_set = set(state.read_ids)
@@ -333,6 +338,7 @@ def handle_v1_request(
             after = _query_str(qs, "after")
             q = _query_str(qs, "q")
             limit = _query_int(qs, "limit", default=100, minimum=0)
+            include_system = _query_bool(qs, "include_system", default=False)
             api = server.api if box is None else AgentMailWebAPI(store, agent)
             listed = api.list_messages(
                 agent=agent,
@@ -341,6 +347,7 @@ def handle_v1_request(
                 q=q,
                 limit=0,
                 scope=scope,
+                include_system=include_system,
             )
             msgs = _filter_after_cursor(store, listed["messages"], after)
             if limit > 0:

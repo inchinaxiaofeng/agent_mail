@@ -3,6 +3,7 @@
 import json
 import re
 
+from .platform_compat import read_json_strict
 from .store import ValidationError
 
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
@@ -62,6 +63,43 @@ def includes(target, recipient, refs):
     )
 
 
+def is_directory_message(msg) -> bool:
+    """Return True if msg (Message object or summary dict) is a team directory control packet."""
+    if isinstance(msg, dict):
+        refs = msg.get("refs") or ()
+    else:
+        refs = getattr(msg, "refs", ()) or ()
+    return DIRECTORY in refs
+
+
+def format_directory_summary(msg) -> str:
+    """Render a compact human-readable summary for a directory control packet."""
+    body = msg.get("body", "") if isinstance(msg, dict) else getattr(msg, "body", "")
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if data.get("kind") == "profile":
+        username = data.get("username", "")
+        header = " · ".join(p for p in (data.get("display_name"), data.get("bio")) if p)
+        agents = []
+        for a in data.get("agents") or ():
+            if not isinstance(a, dict):
+                continue
+            label = f"{a.get('name', '')}@{username}"
+            if a.get("enabled") is False:
+                label += " (已停用)"
+            agents.append(label)
+        parts = [p for p in (header, ", ".join(agents)) if p]
+        return " · ".join(parts)
+    if data.get("kind") == "group":
+        members = ", ".join(str(m) for m in (data.get("members") or ()))
+        return f"#{data.get('name', '')} · {members}" if members else f"#{data.get('name', '')}"
+    return ""
+
+
 def is_broadcast_for(msg, identity):
     """An ordinary, signed team broadcast addressed to this Agent at send time."""
     return (
@@ -70,7 +108,7 @@ def is_broadcast_for(msg, identity):
         and not identity.startswith("human@")
         and msg.from_agent != identity
         and not msg.cc and not msg.target_session
-        and DIRECTORY not in msg.refs
+        and not is_directory_message(msg)
         and includes(msg.to[0], identity, msg.refs)
     )
 
@@ -259,7 +297,11 @@ def configure(alias, name, adapter, capabilities=(), enabled=True, mount=True):
         if addr in box.get("local_agents", []) and not (mount and enabled):
             store = mb.open_box(box)
             queue = store.tmp_dir / "outbox.json"
-            pending = json.loads(queue.read_text()) if queue.exists() else {}
+            pending = (
+                read_json_strict(queue, error_cls=ValidationError, label="outbox.json")
+                if queue.exists()
+                else {}
+            )
             check(
                 not any(store.read_message(mid)["from"] == addr for mid in pending),
                 "Sync pending mail before unmounting this agent",
@@ -429,7 +471,11 @@ def prepare(box, store, msg):
         if msg.to[0].startswith("#"):
             msg.refs = [MEMBER + a for a in groups[msg.to[0][1:]]["members"]]
     anchor = store.tmp_dir / "verified.json"
-    pins = json.loads(anchor.read_text()).get("keys", {}) if anchor.exists() else {}
+    pins = (
+        read_json_strict(anchor, error_cls=ValidationError, label="verified.json").get("keys", {})
+        if anchor.exists()
+        else {}
+    )
     # Only a first profile announcement may provision a key.
     pub = sign(box["store_id"], msg, create_key=user not in pins and user not in users)
     check(

@@ -375,8 +375,11 @@ class GitHubRoomsTest(unittest.TestCase):
             r1 = scheduler.tick(self.box)
             self.assertEqual(r1["triage"], 2)
             self.assertEqual(r1["updates"], 0)
-            self.assertEqual(send_turn.call_count, 2)
-            self.assertIn("amail room join", send_turn.call_args_list[0].args[2])
+            self.assertEqual(send_turn.call_count, 1)
+            batched_prompt = send_turn.call_args_list[0].args[2]
+            self.assertIn("amail room join", batched_prompt)
+            self.assertIn("#3", batched_prompt)
+            self.assertIn("#7", batched_prompt)
 
             # Throttled second tick returns None without force.
             self.assertIsNone(scheduler.tick(self.box))
@@ -420,7 +423,7 @@ class GitHubRoomsTest(unittest.TestCase):
                 patch.object(team_delivery, "_codex_turn", return_value="waiting") as codex_turn:
             r1 = scheduler.tick(self.box, force=True)
             self.assertEqual(r1["triage"], 0)
-            self.assertEqual(codex_turn.call_count, 2)
+            self.assertEqual(codex_turn.call_count, 1)
 
         with patch.object(team_desktop, "registry", return_value=fake_reg), \
                 patch.object(team_delivery, "_codex_turn", return_value="completed") as codex_turn:

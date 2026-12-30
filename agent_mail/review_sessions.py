@@ -25,8 +25,9 @@ def _workers(store, msg, row):
             return
         # The team registry may also contain CLI, model, webhook, or offer-only
         # receivers. None of those can confirm a turn in an existing session.
+        from .platform_compat import connect_sqlite
         database = mb.config().parent / "receivers.sqlite3"
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(connect_sqlite(database, timeout=10, readonly=True)) as db:
             db.row_factory = sqlite3.Row
             sid, cfg, reason = td._choose(db, scope, msg.to_dict())
             if reason in (

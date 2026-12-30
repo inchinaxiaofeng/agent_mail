@@ -45,7 +45,8 @@ def path():
 def database(*, fast=False):
     file = path()
     ensure_private_file(file)
-    with closing(sqlite3.connect(file, timeout=0.08 if fast else 3)) as db, db:
+    from .platform_compat import connect_sqlite
+    with closing(connect_sqlite(file, timeout=0.08 if fast else 3)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         if not fast:

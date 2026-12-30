@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from . import mailboxes as mb
-from .ids import generate_id
 from .models import utc_now_iso
+from .platform_compat import atomic_write_text
 from .store import ValidationError
 from .sync import _sync_lock
 
@@ -101,23 +101,8 @@ def _read_unlocked(path: Path) -> Dict[str, Dict[str, Dict[str, str]]]:
 
 
 def _write_atomic(path: Path, data: Dict[str, Dict[str, Dict[str, str]]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix("." + generate_id() + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    rendered = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    atomic_write_text(path, rendered, mode=0o600)
 
 
 def load_all() -> Dict[str, Dict[str, Dict[str, str]]]:

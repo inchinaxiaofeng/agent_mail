@@ -29,7 +29,8 @@ import urllib.request
 
 from . import __version__
 from .ids import sanitize_token
-from .models import Message, parse_iso, parse_recipient_address, utc_now, utc_now_iso
+from .models import Message, is_receipt_text, parse_iso, parse_recipient_address, utc_now, utc_now_iso
+from .platform_compat import quarantine_corrupt_file
 from .router import MailRouter, UNMATCHED_POLICIES
 from .store import AgentMailError, MailStore, NotFoundError, ValidationError, resolve_home
 from .sync import SyncError, sync_store
@@ -1193,10 +1194,20 @@ class MailWatcher:
             return self._empty_state()
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return self._empty_state()
+        except (OSError, json.JSONDecodeError) as exc:
+            backup = quarantine_corrupt_file(self.state_path)
+            detail = f" (backed up to {backup})" if backup else ""
+            self._log(f"[watch] corrupt state file {self.state_path}{detail}: {exc}")
+            raise ValidationError(
+                f"Corrupt watch state file {self.state_path}{detail}; "
+                "refusing to reset silently to avoid replaying historical mail"
+            ) from exc
         if not isinstance(raw, dict):
-            return self._empty_state()
+            backup = quarantine_corrupt_file(self.state_path)
+            detail = f" (backed up to {backup})" if backup else ""
+            raise ValidationError(
+                f"Invalid watch state file {self.state_path}{detail}: expected JSON object"
+            )
         state = self._empty_state()
         state["updated_at"] = str(raw.get("updated_at") or state["updated_at"])
         if isinstance(raw.get("dispatched"), dict):
@@ -1560,6 +1571,9 @@ class MailWatcher:
         state: Dict[str, Any],
         plan_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
     ) -> bool:
+        if bool(msg_summary.get("is_system", False)) or "amail:directory:v1" in (msg_summary.get("refs") or ()):
+            return False
+
         from_agent = str(msg_summary.get("from") or "")
         if from_agent == agent_id:
             return False
@@ -1594,7 +1608,15 @@ class MailWatcher:
             if str(s).strip()
         }
         if from_agent.strip().lower() in always_trigger_from:
-            return self._is_agent_in_to(msg_summary, agent_id, plan_cache=plan_cache)
+            if not self._is_agent_in_to(msg_summary, agent_id, plan_cache=plan_cache):
+                return False
+            if (
+                msg_type in ("note", "status")
+                and str(msg_summary.get("priority") or "normal") != "urgent"
+                and is_receipt_text(str(msg_summary.get("body") or msg_summary.get("body_preview") or ""))
+            ):
+                return False
+            return True
 
         return False
 
@@ -1986,11 +2008,17 @@ class MailWatcher:
                 state = self._load_state_unlocked()
                 if dry_run:
                     self._apply_stale_recovery_to_state(state, recover_missing_pid=False)
-                if adapter == "agy-desktop":
+                try:
                     current = self.store.read_message(msg_id, agent_id=agent_id, mark_read=False)
-                    if any(current.get(k) for k in ("is_replied", "is_acked", "is_archived")):
-                        return {"msg_id": msg_id, "thread_id": thread_id, "plan_id": plan_id,
-                                "agent": agent_id, "status": "skipped_already_dispatched"}
+                except NotFoundError:
+                    return {"msg_id": msg_id, "thread_id": thread_id, "plan_id": plan_id,
+                            "agent": agent_id, "status": "skipped_already_dispatched"}
+                if (
+                    "amail:directory:v1" in (current.get("refs") or ())
+                    or any(current.get(k) for k in ("is_replied", "is_acked", "is_archived"))
+                ):
+                    return {"msg_id": msg_id, "thread_id": thread_id, "plan_id": plan_id,
+                            "agent": agent_id, "status": "skipped_already_dispatched"}
                 # Re-check idempotency inside lock
                 if key in (state.get("dispatched") or {}):
                     return {

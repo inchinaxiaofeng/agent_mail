@@ -54,9 +54,8 @@ def _deliveries(store, box):
     if not path.is_file():
         return []
     mb.require(not path.is_symlink(), "Unsafe review database")
-    with closing(
-        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
-    ) as db:
+    from .platform_compat import connect_sqlite
+    with closing(connect_sqlite(path, timeout=10, readonly=True)) as db:
         db.row_factory = sqlite3.Row
         if not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'"
@@ -126,7 +125,13 @@ def _hash(value):
 
 def _events(path):
     mb.require(not path.is_symlink(), "Unsafe review state")
-    return json.loads(path.read_text(encoding="utf-8"))["events"] if path.exists() else []
+    if not path.exists():
+        return []
+    from .platform_compat import read_json_strict
+    data = read_json_strict(path, error_cls=mb.ValidationError, label=path.name)
+    events = data.get("events")
+    mb.require(isinstance(events, list), "Invalid review state events")
+    return events
 
 
 def _record(store, path, state, **detail):

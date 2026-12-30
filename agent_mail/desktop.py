@@ -11,7 +11,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .live_platform import ensure_private_file
-from .models import REPLY_REQUIRED_TYPES, parse_recipient_address
+from .models import REPLY_REQUIRED_TYPES, is_receipt_text, parse_recipient_address
+from .platform_compat import connect_sqlite, read_json_strict
 from .store import AgentMailError, ValidationError
 
 ID = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
@@ -113,11 +114,7 @@ def explicit(msg, agent):
 
 def receipt(msg):
     # Only suppress whole receipts, never short answers such as "6", "yes" or "no".
-    text = msg.get("body", msg.get("body_preview", ""))
-    compact = re.sub(r"[\s,，.。！!、]+", "", text).casefold()
-    return not compact or bool(re.fullmatch(
-        r"(?:已?收到|收悉|好的?|明白|了解|谢谢|多谢|ack|ok|thanks?|thankyou|gotit)+", compact
-    ))
+    return is_receipt_text(msg.get("body", msg.get("body_preview", "")))
 
 
 def invitation(msg):
@@ -150,7 +147,7 @@ def context(msg, sessions):
 class Desktop:
     def __init__(self, store, agent, *, readonly=False):
         require(agent in ENV and not store.mailbox, "Internal Desktop identity required")
-        meta = json.loads(store.meta_path.read_text(encoding="utf-8"))
+        meta = read_json_strict(store.meta_path, error_cls=ValidationError, label=".agent_mail.json")
         require(
             not meta.get("external") and ID.fullmatch(meta.get("store_id", "")),
             "Invalid internal store",
@@ -170,10 +167,7 @@ class Desktop:
             db.executescript(SCHEMA)
 
     def connect(self):
-        if self.readonly:
-            db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
-        else:
-            db = sqlite3.connect(self.path, timeout=10)
+        db = connect_sqlite(self.path, timeout=10, readonly=self.readonly)
         db.row_factory = sqlite3.Row
         return db
 

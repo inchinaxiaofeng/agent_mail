@@ -273,11 +273,8 @@ def alerts(view, identities, alias, now=None):
         if discovery.path().is_file() and not discovery.path().is_symlink():
             from contextlib import closing
 
-            with closing(
-                sqlite3.connect(
-                    discovery.path().as_uri() + "?mode=ro", uri=True, timeout=0.08
-                )
-            ) as db:
+            from .platform_compat import connect_sqlite
+            with closing(connect_sqlite(discovery.path(), timeout=0.08, readonly=True)) as db:
                 if db.execute(
                     "SELECT 1 FROM sqlite_master WHERE name='quiet_mail'"
                 ).fetchone():

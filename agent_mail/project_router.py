@@ -681,7 +681,8 @@ def create_conversation_in_project(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=float(timeout_seconds)) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:

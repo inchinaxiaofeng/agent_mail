@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
+import unicodedata
 
 PROTOCOL_VERSION = "0.1"
 
@@ -21,6 +22,21 @@ MESSAGE_TYPES: Tuple[str, ...] = (
 )
 
 REPLY_REQUIRED_TYPES: Tuple[str, ...] = ("question", "review.request", "blocker")
+
+RECEIPT_RE = re.compile(
+    r"(?:(?:收到|已收到|收悉|好的?|明白|了解|谢谢|多谢|ok|ack|thanks?|thankyou|gotit)[。！!,.，、]*)+",
+    re.IGNORECASE,
+)
+
+
+def normalize_receipt_text(text: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
+
+
+def is_receipt_text(text: str) -> bool:
+    """Return True only when text is empty or solely a short acknowledgment/receipt."""
+    compact = normalize_receipt_text(text)
+    return not compact or bool(RECEIPT_RE.fullmatch(compact))
 
 PRIORITIES: Tuple[str, ...] = ("low", "normal", "high", "urgent")
 

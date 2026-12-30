@@ -99,11 +99,15 @@ class GitBareTransport:
 
     def retry_at(self):
         # A different credential has its own quota. Never cache a successful privacy check.
+        from .platform_compat import read_json_safe
         path = self.cache.parent / "visibility-retry.json"
         if path.is_file():
-            retry = json.loads(path.read_text())
-            if retry["authenticated"] == bool(_token(self.box)):
-                return retry["until"]
+            retry = read_json_safe(path, default=None)
+            if isinstance(retry, dict) and retry.get("authenticated") == bool(_token(self.box)):
+                try:
+                    return float(retry.get("until", 0) or 0)
+                except (TypeError, ValueError):
+                    return 0
         return 0
 
     def _check_backoff(self):
@@ -322,8 +326,9 @@ class _SyncCache:
         conn = getattr(self._local, "conn", None)
         if conn is not None:
             return conn
-        conn = sqlite3.connect(
-            str(self.db_path),
+        from .platform_compat import connect_sqlite
+        conn = connect_sqlite(
+            self.db_path,
             timeout=10.0,
             isolation_level=None,
             check_same_thread=False,
@@ -785,7 +790,12 @@ class SyncEngine:
         ).to_dict()
 
     def run(self, pull_only=False, bootstrap=False):
-        pending = json.loads(self.queue.read_text()) if self.queue.exists() else {}
+        from .platform_compat import read_json_strict
+        pending = (
+            read_json_strict(self.queue, error_cls=ValidationError, label="outbox.json")
+            if self.queue.exists()
+            else {}
+        )
         # A writer checks immediately before push in commit(). Read-only syncs
         # check before fetch. Staged SSH data stays private until checked.
         deferred = not pull_only and (bootstrap or bool(pending))
@@ -794,7 +804,11 @@ class SyncEngine:
         else:
             self.transport.check_access()
         self.transport.prepare_local()
-        prev = json.loads(self.anchor.read_text()) if self.anchor.exists() else {}
+        prev = (
+            read_json_strict(self.anchor, error_cls=ValidationError, label="verified.json")
+            if self.anchor.exists()
+            else {}
+        )
 
         # Fast append-only push path: publish pending outbox messages directly
         # without downloading all other writers' messages first.

@@ -17,7 +17,8 @@ from . import mailboxes as mb
 from .store import ValidationError
 from .live_platform import agy_command as _agy_live_command, runtime_env
 from .sync import _sync_lock
-from .team import DIRECTORY, is_broadcast_for
+from .models import RECEIPT_RE as RECEIPT, normalize_receipt_text as _normal
+from .team import DIRECTORY, is_broadcast_for, is_directory_message
 from .team_delivery import VerifiedInbox, _database, active_addresses, client_enabled
 
 # The CLI gets no mailbox connection. Only this module can choose a destination.
@@ -44,17 +45,10 @@ SCHEMA = {
     "required": ["answer"],
     "properties": {"answer": {"type": "string"}},
 }
-RECEIPT = re.compile(
-    r"(?:(?:收到|已收到|收悉|好的?|明白|了解|谢谢|多谢|ok|ack|thanks?|thankyou|gotit)[。！!,.，]*)+", re.IGNORECASE
-)
 PRIVATE = re.compile(
     r"(/Users/|/home/|[.]codex/|[.]gemini/|[.]agent_mail|-----BEGIN |Bearer\s|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_|github_pat_|(?:password|api[_-]?key|token|secret)\s*[:=])",
     re.IGNORECASE,
 )
-
-
-def _normal(text):
-    return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 def _instructions(rows):
@@ -425,7 +419,7 @@ def respond(box, cfg, event):
         or (not broadcast and (msg["to"] != [identity] or not msg["expects_reply"]))
         or msg["cc"]
         or msg["type"] not in LIVE_TYPES
-        or DIRECTORY in (msg.get("refs") or ())
+        or is_directory_message(msg)
         or msg.get("target_session") not in (None, "", event["session"])
     ):
         return "quiet"

@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from .models import utc_now_iso
+from .platform_compat import atomic_write_text, read_json_safe
 from .sync import _file_lock
 
 COMMANDS = {"/afk:on": True, "/afk:off": False}
@@ -17,12 +16,9 @@ NOTICE = (
 
 
 def status(home: Path) -> dict:
-    try:
-        data = json.loads((home / "tmp" / "afk.json").read_text(encoding="utf-8"))
-        if isinstance(data, dict) and type(data.get("enabled")) is bool:
-            return {"enabled": data["enabled"], "changed_at": data.get("changed_at")}
-    except (OSError, ValueError):
-        pass
+    data = read_json_safe(home / "tmp" / "afk.json", default=None)
+    if isinstance(data, dict) and type(data.get("enabled")) is bool:
+        return {"enabled": data["enabled"], "changed_at": data.get("changed_at")}
     return {"enabled": False, "changed_at": None}
 
 
@@ -36,15 +32,5 @@ def switch(home: Path, command: str) -> dict:
         if current["enabled"] == COMMANDS[command]:
             return current
         updated = {"enabled": COMMANDS[command], "changed_at": utc_now_iso()}
-        name = None
-        try:
-            with NamedTemporaryFile(dir=folder, mode="w", delete=False) as temp:
-                name = Path(temp.name)
-                json.dump(updated, temp)
-                temp.flush()
-                os.fsync(temp.fileno())
-            os.replace(name, folder / "afk.json")
-        finally:
-            if name:
-                name.unlink(missing_ok=True)
+        atomic_write_text(folder / "afk.json", json.dumps(updated), mode=0o600)
         return updated

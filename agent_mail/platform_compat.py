@@ -1,14 +1,18 @@
 """Lightweight cross-platform compatibility helpers for macOS, Linux, and Windows."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
 import select
+import sqlite3
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import uuid
 
 try:
     import fcntl
@@ -361,13 +365,164 @@ class DirectoryWatcher:
         self.close()
 
 
-def wait_for_changes(
-    paths: Iterable[Path | str],
-    timeout: float,
+def atomic_write_text(
+    target: Path | str,
+    content: str | bytes,
     *,
-    poll_interval: float = 0.25,
-    stop_check: Optional[Callable[[], bool]] = None,
-) -> bool:
-    """Convenience one-shot wrapper around :class:`DirectoryWatcher`."""
-    with DirectoryWatcher(paths, poll_interval=poll_interval) as watcher:
-        return watcher.wait(timeout, stop_check=stop_check)
+    mode: Optional[int] = None,
+    tmp_dir: Optional[Path | str] = None,
+    newline: Optional[str] = None,
+) -> None:
+    """Atomically write text or bytes via a unique temp file + fsync + os.replace."""
+    dest = Path(target)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tmp_dir) if tmp_dir is not None else dest.parent
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = stage_dir / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    is_bytes = isinstance(content, (bytes, bytearray))
+    open_mode = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    create_mode = 0o600 if mode is None else mode
+    try:
+        fd = os.open(tmp_path, open_mode, create_mode)
+        if is_bytes:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def quarantine_corrupt_file(path: Path | str, *, logger: Optional[logging.Logger] = None) -> Optional[Path]:
+    """Move a corrupt JSON state file aside as ``<name>.corrupt-<ts>`` for forensics."""
+    src = Path(path)
+    if not src.exists() or src.is_symlink():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = src.with_name(f"{src.name}.corrupt-{stamp}-{uuid.uuid4().hex[:6]}")
+    try:
+        os.replace(src, dest)
+        if logger is not None:
+            logger.warning("Quarantined corrupt state file %s -> %s", src, dest)
+        return dest
+    except OSError:
+        return None
+
+
+def read_json_safe(
+    path: Path | str,
+    *,
+    default: Any = None,
+    expected_type: Optional[type] = dict,
+    quarantine: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> Any:
+    """Read a recoverable JSON cache/hint file; never crash on missing or corrupt data."""
+    target = Path(path)
+    try:
+        raw = target.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError, TypeError) as exc:
+        if quarantine:
+            quarantine_corrupt_file(target, logger=logger)
+        if logger is not None:
+            logger.warning("Ignoring unreadable JSON file %s: %s", target, exc)
+        return default
+    if expected_type is not None and not isinstance(data, expected_type):
+        if quarantine:
+            quarantine_corrupt_file(target, logger=logger)
+        if logger is not None:
+            logger.warning(
+                "Ignoring unexpected JSON root type in %s (expected %s)",
+                target,
+                expected_type.__name__,
+            )
+        return default
+    return data
+
+
+def read_json_strict(
+    path: Path | str,
+    *,
+    error_cls: type[Exception] = ValueError,
+    label: str = "",
+    expected_type: Optional[type] = dict,
+) -> Any:
+    """Read an authoritative JSON file (anchor/queue/metadata); fail closed on corruption."""
+    target = Path(path)
+    name = label or target.name
+    try:
+        raw = target.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError, TypeError) as exc:
+        raise error_cls(f"Corrupted or unreadable {name} ({target}): {exc}") from exc
+    if expected_type is not None and not isinstance(data, expected_type):
+        raise error_cls(
+            f"Invalid {name} ({target}): expected {expected_type.__name__}"
+        )
+    return data
+
+
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def connect_sqlite(
+    target: Path | str,
+    *,
+    timeout: float = 10.0,
+    busy_timeout_ms: Optional[int] = None,
+    readonly: bool = False,
+    retries: int = 3,
+    retry_base_delay: float = 0.05,
+    **kwargs: Any,
+) -> sqlite3.Connection:
+    """Open SQLite with consistent timeout, PRAGMA busy_timeout, and lock-contention retry."""
+    use_uri = bool(kwargs.pop("uri", False))
+    if isinstance(target, str) and target.startswith("file:"):
+        dsn: str | Path = target
+        use_uri = True
+    elif readonly:
+        dsn = Path(target).absolute().as_uri() + "?mode=ro"
+        use_uri = True
+    else:
+        dsn = str(target)
+    wait_ms = max(1, int(timeout * 1000)) if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
+    attempts = max(1, int(retries) + 1)
+    last_exc: Optional[sqlite3.OperationalError] = None
+    for attempt in range(attempts):
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(dsn, timeout=timeout, uri=use_uri, **kwargs)
+            conn.execute(f"PRAGMA busy_timeout = {wait_ms}")
+            return conn
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if not _is_sqlite_lock_error(exc) or attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+            time.sleep(retry_base_delay * (2 ** attempt))
+    assert last_exc is not None  # pragma: no cover
+    raise last_exc

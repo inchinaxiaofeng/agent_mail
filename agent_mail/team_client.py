@@ -158,7 +158,9 @@ def mount(
     if resume:
         # Resume an interrupted bootstrap or renamed repository, never a different mailbox.
         home = mb.location(store_id)
-        meta = json.loads((home / ".agent_mail.json").read_text())
+        from .platform_compat import read_json_strict
+        from .store import ValidationError
+        meta = read_json_strict(home / ".agent_mail.json", error_cls=ValidationError, label=".agent_mail.json")
         mb.require(
             meta.get("external") is True
             and meta["store_id"] == store_id
@@ -243,11 +245,15 @@ def mount(
             if not observe:
                 from .team_signing import has_registered_key
 
-                anchor = json.loads((store.tmp_dir / "verified.json").read_text())
+                from .platform_compat import read_json_strict
+                from .store import ValidationError
+                anchor = read_json_strict(store.tmp_dir / "verified.json", error_cls=ValidationError, label="verified.json")
                 observe = not has_registered_key(username, anchor["keys"][username])
         mb.validate_members(me, peers, enabled)
         if result["pending"]:
-            queue = json.loads((store.tmp_dir / "outbox.json").read_text())
+            from .platform_compat import read_json_strict
+            from .store import ValidationError
+            queue = read_json_strict(store.tmp_dir / "outbox.json", error_cls=ValidationError, label="outbox.json")
             mb.require(
                 all(store.read_message(mid)["from"] in [me, *enabled] for mid in queue),
                 "Restore local senders before unmounting pending mail",
@@ -330,11 +336,17 @@ def _refresh_remote(alias):
     mb.require(mb.team(box), "Team workspace required")
     store = mb.open_box(box)
     transport = Exchange(box, store)
+    from .platform_compat import read_json_strict
+    from .store import ValidationError
     verified = (
-        json.loads(transport.anchor.read_text()) if transport.anchor.exists() else {}
+        read_json_strict(transport.anchor, error_cls=ValidationError, label="verified.json")
+        if transport.anchor.exists()
+        else {}
     )
     pending = (
-        json.loads(transport.queue.read_text()) if transport.queue.exists() else {}
+        read_json_strict(transport.queue, error_cls=ValidationError, label="outbox.json")
+        if transport.queue.exists()
+        else {}
     )
     out = {
         "mailbox": alias,
@@ -374,8 +386,10 @@ def refresh(alias):
         out.update(_route_verified(box, store))
         if set(out["route_states"]) & {"replied", "pending-sync"}:
             # A live reply has its own push, after the original fetch.
-            out["head"] = json.loads(transport.anchor.read_text())["head"]
-            out["pending"] = len(json.loads(transport.queue.read_text()))
+            from .platform_compat import read_json_strict
+            from .store import ValidationError
+            out["head"] = read_json_strict(transport.anchor, error_cls=ValidationError, label="verified.json")["head"]
+            out["pending"] = len(read_json_strict(transport.queue, error_cls=ValidationError, label="outbox.json"))
             out["published"] += out["route_states"].get("replied", 0)
     return out
 
@@ -398,36 +412,68 @@ def _local_delay(box, live, now, *, after_poll=False):
     stamp = _generation(tmp)
     if stamp is None:
         return None
-    try:
-        previous = json.loads((tmp / "last-route.json").read_text())
-        if previous.get("generation") != stamp:
-            return 0
-        if "retry_at" in previous:
-            return max(0, previous["retry_at"] - now)
-        if after_poll:
-            # Keep periodic retries for existing mail without scanning the
-            # entire inbox or retrying an adapter on every five-second probe.
-            return max(0, previous.get("checked_at", 0) + 20 - now)
-        return None
-    except (FileNotFoundError, ValueError, AttributeError, TypeError):
+    from .platform_compat import read_json_safe
+    previous = read_json_safe(tmp / "last-route.json", default=None)
+    if not isinstance(previous, dict):
         return 0
+    if previous.get("generation") != stamp:
+        return 0
+    if "retry_at" in previous:
+        try:
+            return max(0, float(previous["retry_at"]) - now)
+        except (TypeError, ValueError):
+            return 0
+    if after_poll:
+        # Keep periodic retries for existing mail without scanning the
+        # entire inbox or retrying an adapter on every five-second probe.
+        try:
+            return max(0, float(previous.get("checked_at", 0)) + 20 - now)
+        except (TypeError, ValueError):
+            return 0
+    return None
 
 
 def _local_due(box, live):
     return _local_delay(box, live, time.time()) == 0
 
 
+_WAITING_RETRY_REASONS = (
+    "answer",
+    "cooperation",
+    "cooperation-busy",
+    "router",
+    "broadcast",
+    "router-delegation",
+    "thread-worker",
+    "desktop-busy",
+    "desktop-unavailable",
+)
+
+
 def _route_verified(box, store):
+    from .platform_compat import read_json_safe
     from .team_delivery import drain
 
     # Capture BEFORE the scan. A new verified import during a slow adapter
     # must remain dirty even when last-sync.json is written after its arrival.
     stamp = _generation(store.tmp_dir)
+    previous = read_json_safe(store.tmp_dir / "last-route.json", default={})
     routed = drain(box, store, mb.senders(box))
     counts = dict(routes=len(routed), route_states=dict(Counter(r["state"] for r in routed)))
-    if any(r["state"] == "waiting" and r["reason"] in ("answer", "cooperation", "cooperation-busy", "router", "broadcast", "router-delegation", "thread-worker", "desktop-busy", "desktop-unavailable")
-           for r in routed):
-        counts["retry_at"] = time.time() + 15
+    if any(
+        r["state"] == "waiting" and r["reason"] in _WAITING_RETRY_REASONS
+        for r in routed
+    ):
+        prev_retries = 0
+        if isinstance(previous, dict) and previous.get("generation") == stamp:
+            try:
+                prev_retries = max(0, int(previous.get("retry_count", 0)))
+            except (TypeError, ValueError):
+                prev_retries = 0
+        retry_count = prev_retries + 1
+        backoff = min(15 * (2 ** min(prev_retries, 4)), 300)
+        counts["retry_count"] = retry_count
+        counts["retry_at"] = time.time() + backoff
     if stamp is not None:
         store._atomic_write_json(store.tmp_dir / "last-route.json",
                                  dict(generation=stamp, checked_at=int(time.time()), **counts))

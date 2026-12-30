@@ -990,10 +990,6 @@ class MailRouter:
             if s.role == "worker" and s.session_id not in attempted
         ]
 
-        def _worker_tie_key(s: SessionRecord) -> Tuple[int, str, str]:
-            # Prefer idle (0 before 1), then most recent heartbeat, then session_id
-            return (0 if s.state == "idle" else 1, s.last_heartbeat or "", s.session_id)
-
         def _pick_preferred(candidates: List[SessionRecord]) -> SessionRecord:
             # Sort: idle first, then newest heartbeat (descending), then session_id (ascending)
             idle_first = [s for s in candidates if s.state == "idle"]

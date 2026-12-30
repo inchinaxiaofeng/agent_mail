@@ -34,6 +34,7 @@ from .store import (
     message_requires_reply,
 )
 from .sync import SyncError, _find_git, sync_store
+from .team import is_directory_message
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -42,7 +43,7 @@ MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 ATTENTION_TYPES: Set[str] = {"blocker", "question", "review.request"}
 VALID_VIEWS: Tuple[str, ...] = ("all", "inbox", "attention", "sent", "archived")
-VALID_SCOPES: Tuple[str, ...] = ("mine", "repo")
+VALID_SCOPES: Tuple[str, ...] = ("mine", "repo", "system")
 
 STATIC_MIME_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -512,6 +513,8 @@ def _mail_counts(store, agent_id, messages, replies):
     unread = attention = pending_ack = 0
     total_messages = 0
     for msg in messages:
+        if is_directory_message(msg):
+            continue
         if _is_team_relevant(msg, agent_id, plans):
             total_messages += 1
         if msg.id in archived or not _is_addressed_to(msg, agent_id, plans):
@@ -533,6 +536,8 @@ def mark_all_read(store: MailStore, agent_id: str) -> Dict[str, Any]:
     agent_plans = store._plan_ids_for_agent(clean_agent)
     unread_ids: List[str] = []
     for msg in store._iter_messages(reverse=False):
+        if is_directory_message(msg):
+            continue
         if msg.id in archived_ids or not _is_addressed_to(msg, clean_agent, agent_plans):
             continue
         is_read, _is_acked, _is_archived = _message_flags(
@@ -641,6 +646,7 @@ class AgentMailWebAPI:
         q: Optional[str] = None,
         limit: int = 100,
         scope: str = "mine",
+        include_system: bool = False,
     ) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
         clean_view = (view or "all").strip().lower()
@@ -653,6 +659,7 @@ class AgentMailWebAPI:
             raise ValidationError(
                 f"Invalid scope {scope!r}; expected one of {', '.join(VALID_SCOPES)}"
             )
+        show_system = bool(include_system or clean_scope == "system")
         if msg_type is not None and msg_type not in MESSAGE_TYPES:
             raise ValidationError(
                 f"Invalid type {msg_type!r}; expected one of {MESSAGE_TYPES}"
@@ -674,6 +681,9 @@ class AgentMailWebAPI:
         total = 0
 
         for msg in all_msgs:
+            is_dir = is_directory_message(msg)
+            if is_dir and not show_system:
+                continue
             if plan_id and msg.plan_id != plan_id:
                 continue
             if msg_type and msg.type != msg_type:
@@ -681,7 +691,7 @@ class AgentMailWebAPI:
             if from_agent and msg.from_agent != from_agent:
                 continue
 
-            addressed = _is_addressed_to(msg, agent_id, agent_plans)
+            addressed = False if is_dir else _is_addressed_to(msg, agent_id, agent_plans)
             is_read, is_acked, is_archived = _message_flags(
                 msg, agent_id, read_ids, acked_ids, archived_ids, addressed=addressed
             )
@@ -689,7 +699,7 @@ class AgentMailWebAPI:
             if clean_view == "all":
                 if is_archived:
                     continue
-                if clean_scope != "repo" and not _is_team_relevant(msg, agent_id, agent_plans):
+                if clean_scope not in ("repo", "system") and not _is_team_relevant(msg, agent_id, agent_plans):
                     continue
             elif clean_view == "inbox":
                 if is_archived or not addressed:
@@ -722,7 +732,8 @@ class AgentMailWebAPI:
                     needs_reply=needs_reply,
                     include_body=False,
                 )
-                summary["body_preview"] = msg.body_preview(max_chars=180)
+                if not is_dir:
+                    summary["body_preview"] = msg.body_preview(max_chars=180)
                 summary["reply_count"] = thread_counts.get(msg.thread_id or msg.id, 1)
                 matched.append(summary)
 
@@ -1096,7 +1107,10 @@ class AgentMailWebServer(ThreadingHTTPServer):
             read, _, archived = store._load_merged_cursor(owner)
             plans = store._plan_ids_for_agent(owner)
             return sum(
-                msg.id not in read and msg.id not in archived and _is_addressed_to(msg, owner, plans)
+                not is_directory_message(msg)
+                and msg.id not in read
+                and msg.id not in archived
+                and _is_addressed_to(msg, owner, plans)
                 for msg in store._iter_messages()
             )
 
@@ -1416,6 +1430,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 q=_query_str(qs, "q"),
                 limit=_query_int(qs, "limit", default=100, minimum=0),
                 scope=_query_str(qs, "scope", "mine") or "mine",
+                include_system=_query_bool(qs, "include_system", default=False),
             )
 
         # GET /api/messages/<msg_id>

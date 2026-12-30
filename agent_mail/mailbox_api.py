@@ -2,14 +2,18 @@
 
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 
 from . import contact_notes
 from . import mailboxes as mb
 from . import team, team_client
+from .platform_compat import read_json_safe, read_json_strict
 from .store import MailStore, ValidationError
 from .web_reviews import ACTIONS
+
+LOGGER = logging.getLogger("agent_mail.mailbox_api")
 
 CONTROL_ACTIONS = ("live-settings", "coop", "update-profile", *ACTIONS)
 
@@ -44,7 +48,11 @@ def _quarantine(box, store, *, token=None, q="", msg_type=None):
     ex = Exchange(box, store)
     if not mb.team(box) or not ex.anchor.is_file() or ex.cache.is_symlink():
         return
-    anchor = json.loads(ex.anchor.read_text())
+    try:
+        anchor = read_json_strict(ex.anchor, error_cls=ValidationError, label="verified.json")
+    except ValidationError as exc:
+        LOGGER.warning("Skipping quarantine scan for %s: %s", box.get("alias"), exc)
+        return
     if anchor.get("verified_store") != box["store_id"]:
         return
     for path, sha in anchor.get("unsigned", {}).items():
@@ -197,6 +205,7 @@ def request(server, body, method):
             "limit": 0,
             "unread": bool(body.get("unread")),
             "scope": body.get("scope", "mine"),
+            "include_system": bool(body.get("include_system")),
         }
         if sid == "all":
             rows.extend(
@@ -211,7 +220,7 @@ def request(server, body, method):
             mb.require(me in mb.senders(box), "Wrong identity")
             api = AgentMailWebAPI(store, me)
             queue = store.tmp_dir / "outbox.json"
-            pending = json.loads(queue.read_text()) if queue.exists() else {}
+            pending = read_json_safe(queue, default={}, logger=LOGGER) if queue.exists() else {}
             rows.extend(
                 dict(mb.tag(box, m), pending=m["id"] in pending)
                 for m in api.list_messages(agent=me, **opts)["messages"]
@@ -310,7 +319,9 @@ def request(server, body, method):
         for m in thread["messages"]:
             draft = store.tmp_dir / ("draft-" + m["id"] + ".json")
             if draft.is_file():
-                m["suggestion"] = json.loads(draft.read_text())["body"]
+                draft_data = read_json_safe(draft, default=None, logger=LOGGER)
+                if isinstance(draft_data, dict) and isinstance(draft_data.get("body"), str):
+                    m["suggestion"] = draft_data["body"]
         return thread
     if action == "send":
         mb.require(

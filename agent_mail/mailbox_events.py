@@ -77,6 +77,7 @@ def notify(box, mid):
                 'display notification "外部邮箱有新邮件，请打开邮箱查看" with title "Agent Mail"',
             ],
             check=True,
+            stdin=subprocess.DEVNULL,
             timeout=10,
         )
     else:
@@ -117,8 +118,11 @@ def dispatch(box, mid):
 
 
 def drain(box, event_key=None):
+    from .models import is_receipt_text
+    from .platform_compat import connect_sqlite
+    from .team import is_directory_message
     store = mb.open_box(box)
-    with closing(sqlite3.connect(store.tmp_dir / "events.sqlite3", timeout=10)) as db:
+    with closing(connect_sqlite(store.tmp_dir / "events.sqlite3", timeout=10)) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS journal(key TEXT PRIMARY KEY, state TEXT)"
         )
@@ -139,6 +143,15 @@ def drain(box, event_key=None):
         for msg in store.list_inbox(
             box["me"], unread_only=True, unacked_only=True, limit=0
         )[::-1]:
+            if is_directory_message(msg):
+                continue
+            if (
+                msg.get("type") in ("note", "status")
+                and not msg.get("expects_reply")
+                and msg.get("priority", "normal") != "urgent"
+                and is_receipt_text(msg.get("body") or msg.get("body_preview") or "")
+            ):
+                continue
             mid = msg["id"]
             with db:
                 if not db.execute(

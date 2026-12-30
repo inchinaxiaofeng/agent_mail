@@ -13,6 +13,7 @@ from . import desktop
 from . import mailboxes as mb
 from . import team_delivery as td
 from . import team_desktop as bridge
+from .platform_compat import connect_sqlite
 from .sync import _sync_lock
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS cooperation (
@@ -40,7 +41,7 @@ def saved(box, actor, tid):
     path = mb.config().parent / "receivers.sqlite3"
     if not path.exists():
         return {}
-    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+    with closing(connect_sqlite(path, timeout=2, readonly=True)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='cooperation'").fetchone():
             return read(db, (box["store_id"], actor, tid))
     return {}

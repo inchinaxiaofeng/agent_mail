@@ -1916,7 +1916,7 @@
   }
 
   function renderThreadMessageCard(m) {
-    const summary = replyContext?.team && team.directorySummary(m);
+    const summary = Array.isArray(m.refs) && m.refs.includes("amail:directory:v1") && team.directorySummary(m);
     const replyFirst = m.needs_reply && (!replyContext?.peers || replyContext.team);
     // Opening the workspace should not fetch images embedded in unread mail.
     const body = summary ? '<div class="team-summary">' + escapeHtml(summary) + '</div>'

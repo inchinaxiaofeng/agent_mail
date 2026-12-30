@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import fnmatch
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Un
 
 from .frontmatter import dump_frontmatter, parse_frontmatter
 from .ids import default_node, generate_id, sanitize_token
+from .platform_compat import atomic_write_text, quarantine_corrupt_file, read_json_strict
 from .models import (
     MESSAGE_TYPES,
     PLAN_STATUSES,
@@ -32,6 +34,7 @@ from .models import (
 )
 
 _GLOB_CHARS = set("*?[")
+_LOGGER = logging.getLogger("agent_mail.store")
 
 _MESSAGE_CACHE_MAX_SIZE = 10_000
 _MESSAGE_CACHE_LOCK = threading.Lock()
@@ -412,34 +415,16 @@ class MailStore:
     # ------------------------------------------------------------------
 
     def _atomic_write_text(self, target: Path, content: str) -> None:
-        self.tmp_dir.mkdir(parents=True, exist_ok=True)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_name = f".{target.name}.{os.getpid()}.{generate_id()}.tmp"
-        tmp_path = self.tmp_dir / tmp_name
-        try:
-            with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, target)
-        except Exception:
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
-            raise
+        atomic_write_text(target, content, tmp_dir=self.tmp_dir, newline="\n")
 
     def _atomic_write_json(self, target: Path, data: Dict[str, Any]) -> None:
         rendered = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         self._atomic_write_text(target, rendered)
 
     def _read_json(self, path: Path) -> Dict[str, Any]:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValidationError(f"Expected JSON object in {path}")
-        return data
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        return read_json_strict(path, error_cls=ValidationError, expected_type=dict)
 
     def require_internal_home(self) -> None:
         """A raw Git checkout must never become an unsigned external writer."""
@@ -923,9 +908,14 @@ class MailStore:
     ) -> CursorState:
         cursor_file = self._cursor_path(clean_agent)
         if cursor_file.exists():
-            state = CursorState.from_dict(self._read_json(cursor_file))
-            state.agent_id = clean_agent
-            state.node = self.node
+            try:
+                state = CursorState.from_dict(self._read_json(cursor_file))
+                state.agent_id = clean_agent
+                state.node = self.node
+            except (ValidationError, ValueError, TypeError) as exc:
+                quarantine_corrupt_file(cursor_file, logger=_LOGGER)
+                _LOGGER.warning("Rebuilding corrupt cursor file %s: %s", cursor_file, exc)
+                state = CursorState(agent_id=clean_agent, node=self.node)
         else:
             state = CursorState(agent_id=clean_agent, node=self.node)
 
@@ -1056,6 +1046,15 @@ class MailStore:
             summary["touched_files"] = list(msg.touched_files)
         if msg.target_session:
             summary["target_session"] = msg.target_session
+        if msg.refs:
+            summary["refs"] = list(msg.refs)
+            if "amail:directory:v1" in msg.refs:
+                from .team import format_directory_summary
+
+                summary["is_system"] = True
+                dir_preview = format_directory_summary(msg)
+                if dir_preview:
+                    summary["body_preview"] = dir_preview
         if is_read is not None:
             summary["is_read"] = is_read
         if is_acked is not None:
@@ -1239,8 +1238,11 @@ class MailStore:
         include_body: bool = False,
         unacked_only: bool = False,
         unreplied_only: bool = False,
+        include_system: bool = False,
     ) -> List[Dict[str, Any]]:
         """List messages addressed to agent_id (newest-first, compact summary)."""
+        from .team import is_directory_message
+
         clean_agent = self._validate_agent_id(agent_id)
         if msg_type is not None and msg_type not in MESSAGE_TYPES:
             raise ValidationError(
@@ -1258,6 +1260,8 @@ class MailStore:
         results: List[Dict[str, Any]] = []
 
         for msg in all_messages:
+            if not include_system and is_directory_message(msg):
+                continue
             if plan_id and msg.plan_id != plan_id:
                 continue
             if msg_type and msg.type != msg_type:
@@ -1425,11 +1429,13 @@ class MailStore:
         reply_lookup = _build_reply_lookup(all_messages)
         resolved = self._resolved_reviews(clean_agent, messages)
         agent_plans = self._plan_ids_for_agent(clean_agent)
+        from .team import is_directory_message
         from .web import _is_addressed_to
         rendered = []
         for msg in messages:
             item = msg.to_dict(include_body=True)
-            addressed = _is_addressed_to(msg, clean_agent, agent_plans)
+            is_dir = is_directory_message(msg)
+            addressed = False if is_dir else _is_addressed_to(msg, clean_agent, agent_plans)
             item["is_read"] = (not addressed) or (msg.id in read_ids) or (
                 msg.from_agent == clean_agent and not any(
                     _recipient_matches_agent(r, clean_agent) for r in msg.to

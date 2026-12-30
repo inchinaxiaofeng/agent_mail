@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import ai_mail, codex_transport, desktop, mailboxes as mb, publish
 from . import team_delivery as td, team_desktop
+from .platform_compat import connect_sqlite
 from .review_sessions import time_before
 from .sync import _file_lock, _sync_lock
 from .team_live import RECEIPT, _normal
@@ -47,7 +48,7 @@ def _questions(store, msg, identity):
     scope, view = _source(store, msg, identity)
     sessions = team_desktop.registry().sessions()
     path = mb.config().parent / "receivers.sqlite3"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(connect_sqlite(path, timeout=10, readonly=True)) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute("SELECT * FROM questions WHERE store=? AND agent=? AND peer=? "
                           "ORDER BY mid DESC", (*scope, msg.from_agent)).fetchall()
@@ -358,20 +359,33 @@ def _step(store, path, task):
 def advance(store, path, *, now=None):
     """One transition. File lock is shared with review actions and other web workers."""
     with _file_lock(path.with_suffix(".lock")):
-        event = _events(path)[-1]
-        if event["state"] != ACTIVE:
-            return
-        task = event["task"]
-        if task["due"] is None or task["due"] > (time.time() if now is None else now):
-            return
         try:
+            events = _events(path)
+            if not events:
+                return
+            event = events[-1]
+            if event["state"] != ACTIVE:
+                return
+            task = event["task"]
+            if task["due"] is None or task["due"] > (time.time() if now is None else now):
+                return
             _step(store, path, task)
         except Exception as exc:
             # A submit may have reached the queue. Resume from the last durable
             # phase, never the older in-memory state.
-            task = _events(path)[-1]["task"]
-            LOG.warning("Follow-up %s paused (%s)", task["key"][:12], type(exc).__name__)
-            _save(store, path, task, task["phase"], "暂无法核验会话、权限或回执，稍后自动复查", 90)
+            try:
+                latest_events = _events(path)
+                task = latest_events[-1]["task"] if latest_events else None
+            except Exception:
+                LOG.warning("Follow-up journal %s unreadable (%s); pausing retries", path.name, type(exc).__name__)
+                return
+            if task is None:
+                return
+            errors = int(task.get("error_count", 0)) + 1
+            delay = min(90 * (2 ** min(errors - 1, 4)), 1440)
+            task["error_count"] = errors
+            LOG.warning("Follow-up %s paused (%s, retry=%d, delay=%ds)", task["key"][:12], type(exc).__name__, errors, delay)
+            _save(store, path, task, task["phase"], "暂无法核验会话、权限或回执，稍后自动复查", delay)
 
 
 def _due(cache):
