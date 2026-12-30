@@ -41,6 +41,7 @@
 
   <div class="card">
     <form id="send-form" class="row">
+      <input id="from" placeholder="发件人 (可选, 如 human)" size="18">
       <input id="to" placeholder="收件人 (如 codex)" required>
       <input id="subject" placeholder="主题">
       <input id="body" placeholder="正文" style="flex:1" required>
@@ -86,7 +87,7 @@
         <div class="msg">
           <div><strong>${m.subject || "(无主题)"}</strong></div>
           <div class="meta">${m.from} → ${(m.to || []).join(", ")} · ${m.created_at}</div>
-          <pre>${m.body || ""}</pre>
+          <pre>${m.body || m.body_preview || ""}</pre>
         </div>
       `).join("");
     }
@@ -94,10 +95,21 @@
     async function connect() {
       try {
         const health = await v1("/api/v1/health");
-        $("status").textContent = `v${health.version} (${health.api_version})`;
+        const modeTag = health.mode ? `, ${health.mode}` : "";
+        $("status").textContent = `v${health.version} (${health.api_version}${modeTag})`;
         const mbs = await v1("/api/v1/mailboxes");
+        if (!mbs.mailboxes.length) {
+          $("mailbox").innerHTML = "";
+          $("messages").textContent = "服务端暂无已初始化的邮箱 (store)。";
+          return;
+        }
         $("mailbox").innerHTML = mbs.mailboxes
-          .map((b) => `<option value="${b.id}">${b.alias} (${b.unread} 未读)</option>`)
+          .map((b) => {
+            const countLabel = typeof b.unread === "number" && b.unread > 0
+              ? `${b.unread} 未读`
+              : `${b.total || 0} 条`;
+            return `<option value="${b.id}">${b.alias || b.id} (${countLabel})</option>`;
+          })
           .join("");
         await loadMessages();
       } catch (err) {
@@ -110,8 +122,10 @@
     $("mailbox").onchange = loadMessages;
     $("btn-poll").onclick = async () => {
       try {
+        const mb = $("mailbox").value || "";
         $("status").textContent = "等待变更…";
-        const ev = await v1(`/api/v1/events?since=${encodeURIComponent(currentRev)}&wait=5`);
+        const mbParam = mb ? `mailbox=${encodeURIComponent(mb)}&` : "";
+        const ev = await v1(`/api/v1/events?${mbParam}since=${encodeURIComponent(currentRev)}&wait=5`);
         $("status").textContent = ev.changed ? "检测到新变更" : "无变更";
         if (ev.changed) await loadMessages();
       } catch (err) {
@@ -121,10 +135,17 @@
     $("send-form").onsubmit = async (ev) => {
       ev.preventDefault();
       const mb = $("mailbox").value || "internal";
+      const payload = {
+        to: [$("to").value.trim()],
+        subject: $("subject").value.trim(),
+        body: $("body").value.trim(),
+      };
+      const sender = $("from").value.trim();
+      if (sender) payload.from_agent = sender;
       try {
         await v1(`/api/v1/mailboxes/${encodeURIComponent(mb)}/messages`, {
           method: "POST",
-          body: { to: [$("to").value.trim()], subject: $("subject").value.trim(), body: $("body").value.trim() },
+          body: payload,
         });
         $("body").value = "";
         await loadMessages();

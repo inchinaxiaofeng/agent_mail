@@ -611,6 +611,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional bearer token (default: AMAIL_SERVER_TOKEN env var)",
     )
+    p_server.add_argument(
+        "--cors-origin",
+        default=None,
+        help="Optional CORS Allow-Origin value ('*', single origin, or comma-separated list; default: AMAIL_SERVER_CORS_ORIGIN env var)",
+    )
     p_server.add_argument("--verbose", action="store_true", help="Enable HTTP access logs")
 
     # web
@@ -1151,6 +1156,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         srv_argv = ["--db", db_path, "--host", args.host, "--port", str(args.port)]
         if args.token is not None:
             srv_argv.extend(["--token", args.token])
+        if args.cors_origin is not None:
+            srv_argv.extend(["--cors-origin", args.cors_origin])
         if args.verbose:
             srv_argv.append("--verbose")
         return http_server.main(srv_argv)

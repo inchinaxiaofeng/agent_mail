@@ -12,12 +12,24 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import __version__, team
+from .frontmatter import dump_frontmatter, parse_frontmatter
+from .ids import generate_id
+from .models import (
+    MESSAGE_TYPES,
+    PRIORITIES,
+    REPLY_REQUIRED_TYPES,
+    Message,
+    parse_recipient_address,
+    utc_now_iso,
+)
 from .transport import SHA256_RE, content_digest
 
 MAX_BLOB_SIZE = 262144
@@ -26,6 +38,16 @@ MAX_WAIT_SECONDS = 30.0
 STORE_ID_RE = re.compile(r"^[A-Z0-9]{26}$")
 MESSAGE_PATH_RE = re.compile(r"^messages/[^/\\]+\.md$")
 FENCE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
+CHAT_API_VERSION = "v1"
+CHAT_CAPABILITIES = [
+    "mailboxes",
+    "messages",
+    "threads",
+    "contacts",
+    "events_poll",
+    "events_sse",
+]
+VALID_CHAT_VIEWS = ("all", "inbox", "attention", "sent", "archived")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stores (
@@ -92,6 +114,7 @@ class MailboxDatabase:
         self._write_lock = threading.Lock()
         self._cond_lock = threading.Lock()
         self._conditions: Dict[str, threading.Condition] = {}
+        self._global_cond = threading.Condition()
         self._closed = False
         # Initialize schema and WAL mode eagerly on the main connection.
         conn = self._conn()
@@ -155,6 +178,8 @@ class MailboxDatabase:
         cond = self._condition(store_id)
         with cond:
             cond.notify_all()
+        with self._global_cond:
+            self._global_cond.notify_all()
 
     def close(self) -> None:
         self._closed = True
@@ -163,6 +188,8 @@ class MailboxDatabase:
         for cond in conds:
             with cond:
                 cond.notify_all()
+        with self._global_cond:
+            self._global_cond.notify_all()
         with self._conns_lock:
             conns, self._conns = self._conns, []
         for conn in conns:
@@ -648,6 +675,483 @@ class MailboxDatabase:
             raise StoreNotFoundError("Blob not found")
         return bytes(row["content"])
 
+    # --- Unified Chat API (/api/v1/*) data layer ---
+
+    def list_stores(self) -> List[Dict[str, Any]]:
+        conn = self._conn()
+        rows = conn.execute(
+            "SELECT s.store_id, s.manifest_bytes, s.head_seq, s.store_generation, "
+            "s.membership_version, s.created_at, COUNT(e.seq) AS msg_count "
+            "FROM stores s LEFT JOIN events e ON s.store_id = e.store_id "
+            "GROUP BY s.store_id ORDER BY s.created_at ASC, s.store_id ASC"
+        ).fetchall()
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            sid = str(r["store_id"])
+            alias = sid
+            kind = "remote"
+            try:
+                manifest = json.loads(bytes(r["manifest_bytes"]).decode("utf-8"))
+                if isinstance(manifest, dict):
+                    alias = str(manifest.get("alias") or manifest.get("name") or sid)
+                    if manifest.get("team"):
+                        kind = "team"
+            except (UnicodeDecodeError, ValueError):
+                pass
+            items.append(
+                {
+                    "id": sid,
+                    "store_id": sid,
+                    "alias": alias,
+                    "kind": kind,
+                    "head": str(r["head_seq"]),
+                    "store_generation": str(r["store_generation"]),
+                    "membership_version": int(r["membership_version"]),
+                    "total": int(r["msg_count"]),
+                    "unread": 0,
+                    "attention": 0,
+                    "created_at": r["created_at"],
+                }
+            )
+        return items
+
+    def global_head(self) -> int:
+        row = self._conn().execute(
+            "SELECT COALESCE(SUM(head_seq), 0) AS total_seq FROM stores"
+        ).fetchone()
+        return int(row["total_seq"]) if row is not None else 0
+
+    def get_global_events(self, since: int = 0, wait: float = 0.0) -> Dict[str, Any]:
+        if since < 0:
+            raise StoreBadRequestError("since must be >= 0")
+        wait = max(0.0, min(float(wait), MAX_WAIT_SECONDS))
+        head = self.global_head()
+        if head <= since and wait > 0.0 and not self._closed:
+            deadline = time.monotonic() + wait
+            while not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                with self._global_cond:
+                    head = self.global_head()
+                    if head > since or self._closed:
+                        break
+                    self._global_cond.wait(timeout=remaining)
+                head = self.global_head()
+                if head > since:
+                    break
+        return {
+            "revision": str(head),
+            "head": str(head),
+            "changed": head > since,
+        }
+
+    def _load_store_messages(
+        self, store_id: str
+    ) -> Tuple[int, List[Tuple[int, Message, Dict[str, Any]]]]:
+        conn = self._conn()
+        store_row = conn.execute(
+            "SELECT head_seq FROM stores WHERE store_id = ?",
+            (store_id,),
+        ).fetchone()
+        if store_row is None:
+            raise StoreNotFoundError("Store not found")
+        rows = conn.execute(
+            "SELECT e.seq, e.path, e.digest, e.created_at, b.content "
+            "FROM events e JOIN blobs b "
+            "ON e.store_id = b.store_id AND e.digest = b.digest "
+            "WHERE e.store_id = ? ORDER BY e.seq ASC",
+            (store_id,),
+        ).fetchall()
+        parsed: List[Tuple[int, Message, Dict[str, Any]]] = []
+        for r in rows:
+            seq = int(r["seq"])
+            msg, normalized = _parse_stored_message(
+                seq,
+                str(r["path"]),
+                str(r["digest"]),
+                float(r["created_at"]),
+                bytes(r["content"]),
+            )
+            parsed.append((seq, msg, normalized))
+        return int(store_row["head_seq"]), parsed
+
+    def query_chat_messages(
+        self,
+        store_id: str,
+        *,
+        agent: Optional[str] = None,
+        view: str = "all",
+        after: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        clean_view = (view or "all").strip().lower()
+        if clean_view not in VALID_CHAT_VIEWS:
+            raise StoreBadRequestError(
+                f"Invalid view {view!r}; expected one of {', '.join(VALID_CHAT_VIEWS)}"
+            )
+        if limit < 0:
+            raise StoreBadRequestError("Query parameter 'limit' must be >= 0")
+
+        head_seq, entries = self._load_store_messages(store_id)
+        thread_counts: Dict[str, int] = {}
+        replied_by: Dict[str, set[str]] = {}
+        after_seq: Optional[int] = None
+        for seq, msg, _ in entries:
+            tid = msg.thread_id or msg.id
+            thread_counts[tid] = thread_counts.get(tid, 0) + 1
+            if msg.reply_to:
+                replied_by.setdefault(msg.reply_to, set()).add(msg.from_agent)
+            if after and msg.id == after:
+                after_seq = seq
+
+        q_lower = q.strip().lower() if q and q.strip() else None
+        clean_agent = agent.strip() if agent and agent.strip() else None
+
+        matched: List[Dict[str, Any]] = []
+        total = 0
+        for seq, msg, normalized in reversed(entries):
+            if after:
+                if after_seq is not None:
+                    if seq <= after_seq:
+                        continue
+                elif msg.id <= after:
+                    continue
+
+            if clean_view == "inbox":
+                if clean_agent and not _matches_agent(msg.to + msg.cc, clean_agent):
+                    continue
+            elif clean_view == "sent":
+                if clean_agent and msg.from_agent != clean_agent:
+                    continue
+            elif clean_view == "attention":
+                needs_reply = bool(msg.expects_reply or msg.type in REPLY_REQUIRED_TYPES)
+                if not needs_reply:
+                    continue
+                if clean_agent:
+                    if msg.from_agent == clean_agent:
+                        continue
+                    if not _matches_agent(msg.to + msg.cc, clean_agent):
+                        continue
+                    if clean_agent in replied_by.get(msg.id, set()):
+                        continue
+            elif clean_view == "archived":
+                continue
+
+            if q_lower and not _matches_query(msg, q_lower):
+                continue
+
+            total += 1
+            if limit == 0 or len(matched) < limit:
+                item = dict(normalized)
+                item["reply_count"] = thread_counts.get(msg.thread_id or msg.id, 1)
+                matched.append(item)
+
+        next_cursor = matched[0]["id"] if matched else after
+        return {
+            "mailbox": store_id,
+            "agent": clean_agent or "",
+            "messages": matched,
+            "count": len(matched),
+            "total": total,
+            "next_cursor": next_cursor,
+            "revision": str(head_seq),
+        }
+
+    def get_chat_thread(self, store_id: str, thread_id: str) -> Dict[str, Any]:
+        _head_seq, entries = self._load_store_messages(store_id)
+        msgs = [
+            normalized
+            for _seq, msg, normalized in entries
+            if (msg.thread_id or msg.id) == thread_id or msg.id == thread_id
+        ]
+        if not msgs:
+            raise StoreNotFoundError(f"Thread not found: {thread_id}")
+        return {
+            "mailbox": store_id,
+            "thread_id": thread_id,
+            "messages": msgs,
+            "count": len(msgs),
+        }
+
+    def list_chat_contacts(self, store_id: str) -> Dict[str, Any]:
+        _head_seq, entries = self._load_store_messages(store_id)
+        messages = [msg for _seq, msg, _ in entries]
+        users: Dict[str, Any] = {}
+        groups: Dict[str, Any] = {}
+        owners: Dict[str, str] = {}
+        for m in sorted(messages, key=lambda item: item.id):
+            if team.DIRECTORY not in m.refs:
+                continue
+            try:
+                row, kind = team.directory_entry(m, users, owners)
+            except Exception:  # noqa: BLE001
+                continue
+            if kind == "profile":
+                users[row["username"]] = row
+            else:
+                groups[row["name"]] = row
+        contacts_map: Dict[str, Dict[str, Any]] = {}
+        members: List[Dict[str, Any]] = []
+        for username, row in sorted(users.items()):
+            agents_out: List[Dict[str, Any]] = []
+            for ag in row.get("agents", []):
+                addr = f"{ag['name']}@{username}"
+                entry = dict(
+                    ag,
+                    address=addr,
+                    username=username,
+                    source="directory",
+                )
+                agents_out.append(entry)
+                contacts_map[addr] = entry
+            members.append({"username": username, "agents": agents_out})
+
+        for msg in messages:
+            candidates = [msg.from_agent, *msg.to, *msg.cc]
+            for raw_addr in candidates:
+                addr = (raw_addr or "").strip()
+                if not addr or addr.startswith("#") or addr == "all@all" or addr.startswith("all@"):
+                    continue
+                if addr not in contacts_map:
+                    contacts_map[addr] = {
+                        "address": addr,
+                        "source": "messages",
+                    }
+
+        return {
+            "mailbox": store_id,
+            "contacts": list(contacts_map.values()),
+            "members": members,
+            "groups": list(groups.values()),
+        }
+
+    def create_chat_message(
+        self, store_id: str, data: Dict[str, Any]
+    ) -> Tuple[int, Dict[str, Any]]:
+        if not isinstance(data, dict):
+            raise StoreBadRequestError("Expected JSON object")
+
+        # Mode 1: pre-signed raw message blob (content_b64 or raw markdown string)
+        if "content_b64" in data or "raw" in data:
+            if "content_b64" in data:
+                b64 = data.get("content_b64")
+                if not isinstance(b64, str):
+                    raise StoreBadRequestError("content_b64 must be a string")
+                try:
+                    raw = base64.b64decode(b64, validate=True)
+                except ValueError as exc:
+                    raise StoreBadRequestError("Invalid base64 content") from exc
+            else:
+                raw_text = data.get("raw")
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise StoreBadRequestError("raw must be a non-empty string")
+                raw = raw_text.encode("utf-8")
+
+            path = data.get("path")
+            if not path:
+                fm, _ = parse_frontmatter(raw.decode("utf-8", errors="replace"))
+                msg_id = str(fm.get("id") or generate_id())
+                path = f"messages/{msg_id}.md"
+            expected = data.get("digest")
+            expected_mv = data.get("expected_membership_version", data.get("membership_seq"))
+            new_mv = data.get("membership_version")
+            status, res = self.append_message(
+                store_id,
+                path,
+                raw,
+                expected_digest=expected,
+                expected_membership_version=expected_mv,
+                membership_version=new_mv,
+            )
+            _msg, normalized = _parse_stored_message(
+                int(res["seq"]),
+                path,
+                res["digest"],
+                time.time(),
+                raw,
+            )
+            return status, {
+                "mailbox": store_id,
+                "message": normalized,
+                "seq": res["seq"],
+                "head": res["head"],
+                "path": path,
+                "digest": res["digest"],
+            }
+
+        # Mode 2: structured JSON chat message
+        sender = str(
+            data.get("from_agent")
+            or data.get("from")
+            or data.get("agent")
+            or "human"
+        ).strip()
+        if not sender:
+            raise StoreBadRequestError("Missing sender identity")
+
+        recipients = _normalize_str_list(data.get("to"))
+        if not recipients:
+            raise StoreBadRequestError("Missing 'to' recipient")
+        cc = _normalize_str_list(data.get("cc"))
+
+        body_val = data.get("body")
+        if not isinstance(body_val, str) or not body_val.strip():
+            raise StoreBadRequestError("Empty body")
+
+        subject = str(data.get("subject") or "")
+        msg_type = str(data.get("type") or "note").strip() or "note"
+        if msg_type not in MESSAGE_TYPES:
+            raise StoreBadRequestError(f"Invalid message type: {msg_type!r}")
+        priority = str(data.get("priority") or "normal").strip() or "normal"
+        if priority not in PRIORITIES:
+            raise StoreBadRequestError(f"Invalid priority: {priority!r}")
+
+        reply_to_raw = data.get("reply_to")
+        reply_to = str(reply_to_raw).strip() if isinstance(reply_to_raw, str) and reply_to_raw.strip() else None
+
+        thread_id = str(data.get("thread_id") or "").strip()
+        if reply_to:
+            _head_seq, entries = self._load_store_messages(store_id)
+            parent = None
+            for _seq, msg, _ in entries:
+                if msg.id == reply_to:
+                    parent = msg
+                    break
+            if parent is None:
+                raise StoreNotFoundError(f"Message not found: {reply_to}")
+            thread_id = parent.thread_id or parent.id
+            if not subject and parent.subject:
+                subject = (
+                    parent.subject
+                    if parent.subject.lower().startswith("re: ")
+                    else f"Re: {parent.subject}"
+                )
+
+        msg_id = generate_id()
+        if not thread_id:
+            thread_id = msg_id
+
+        if "expects_reply" in data and data["expects_reply"] is not None:
+            if not isinstance(data["expects_reply"], bool):
+                raise StoreBadRequestError("expects_reply must be a boolean")
+            expects_reply = data["expects_reply"]
+        else:
+            expects_reply = msg_type in REPLY_REQUIRED_TYPES or msg_type == "handoff"
+
+        refs = _normalize_str_list(data.get("refs"))
+        node = str(data.get("node") or "remote")
+        msg = Message(
+            id=msg_id,
+            type=msg_type,
+            from_agent=sender,
+            to=recipients,
+            cc=cc,
+            subject=subject,
+            body=body_val,
+            created_at=utc_now_iso(),
+            node=node,
+            thread_id=thread_id,
+            reply_to=reply_to,
+            priority=priority,
+            expects_reply=expects_reply,
+            refs=refs,
+        )
+        raw = dump_frontmatter(msg.to_frontmatter(), msg.body).encode("utf-8")
+        path = f"messages/{msg_id}.md"
+        status, res = self.append_message(store_id, path, raw)
+        normalized = msg.to_dict(include_body=True)
+        normalized["body_preview"] = msg.body_preview(max_chars=180)
+        normalized["seq"] = int(res["seq"])
+        normalized["path"] = path
+        normalized["digest"] = res["digest"]
+        return status, {
+            "mailbox": store_id,
+            "message": normalized,
+            "seq": res["seq"],
+            "head": res["head"],
+            "path": path,
+            "digest": res["digest"],
+        }
+
+
+def _iso_from_epoch(ts: float) -> str:
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _normalize_str_list(val: Any) -> List[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(val, list):
+        out: List[str] = []
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+        return out
+    raise StoreBadRequestError("Expected string or list of strings")
+
+
+def _parse_stored_message(
+    seq: int, path: str, digest: str, created_at: float, raw: bytes
+) -> Tuple[Message, Dict[str, Any]]:
+    text = raw.decode("utf-8", errors="replace")
+    fm, body = parse_frontmatter(text)
+    if fm and (fm.get("id") or fm.get("from") or fm.get("from_agent")):
+        data = dict(fm)
+        if not data.get("id"):
+            data["id"] = Path(path).stem
+        if not data.get("created_at"):
+            data["created_at"] = _iso_from_epoch(created_at)
+        msg = Message.from_dict(data, body=body)
+    else:
+        stem = Path(path).stem
+        msg = Message.from_dict(
+            {
+                "id": stem,
+                "created_at": _iso_from_epoch(created_at),
+                "thread_id": stem,
+            },
+            body=text,
+        )
+    normalized = msg.to_dict(include_body=True)
+    normalized["body_preview"] = msg.body_preview(max_chars=180)
+    normalized["seq"] = seq
+    normalized["path"] = path
+    normalized["digest"] = digest
+    return msg, normalized
+
+
+def _matches_agent(recipients: List[str], agent: str) -> bool:
+    for r in recipients:
+        if r == agent or r == "all@all":
+            return True
+        if "@" in agent and r == f"all@{agent.split('@', 1)[1]}":
+            return True
+        base, _ = parse_recipient_address(r)
+        if base == agent:
+            return True
+    return False
+
+
+def _matches_query(msg: Message, q_lower: str) -> bool:
+    haystack = " ".join(
+        [
+            msg.id,
+            msg.thread_id,
+            msg.subject,
+            msg.body,
+            msg.from_agent,
+            *msg.to,
+            *msg.cc,
+        ]
+    ).lower()
+    return q_lower in haystack
+
 
 class MailboxRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -656,25 +1160,68 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
         if not getattr(self.server, "quiet", True):
             super().log_message(format, *args)
 
+    def _resolve_cors_origin(self) -> Optional[str]:
+        configured = getattr(self.server, "cors_origin", None)
+        if not configured:
+            return None
+        if configured == "*":
+            return "*"
+        allowed = [part.strip() for part in configured.split(",") if part.strip()]
+        req_origin = (self.headers.get("Origin") or "").strip()
+        if req_origin and req_origin in allowed:
+            return req_origin
+        if len(allowed) == 1:
+            return allowed[0]
+        return None
+
+    def _write_cors_headers(self) -> None:
+        origin = self._resolve_cors_origin()
+        if not origin:
+            return
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, Accept, X-Amail, X-AMail-Path, X-AMail-Digest",
+        )
+        if origin != "*":
+            self.send_header("Vary", "Origin")
+
     def _send_bytes(
         self,
         status: int,
         data: bytes,
         content_type: str = "application/json",
         extra_headers: Optional[Dict[str, str]] = None,
+        head_only: bool = False,
     ) -> None:
         self.send_response(int(status))
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self._write_cors_headers()
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not head_only and data:
+            self.wfile.write(data)
 
-    def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self._send_bytes(status, raw, content_type="application/json")
+    def _send_json(
+        self,
+        status: int,
+        payload: Dict[str, Any],
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
+        head_only: bool = False,
+    ) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send_bytes(
+            status,
+            raw,
+            content_type="application/json",
+            extra_headers=extra_headers,
+            head_only=head_only,
+        )
 
     def _check_auth(self) -> bool:
         expected = getattr(self.server, "auth_token", None)
@@ -682,11 +1229,19 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
             return True
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "unauthorized"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
             return False
         supplied = header[7:]
         if not hmac.compare_digest(supplied, expected):
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "unauthorized"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
             return False
         return True
 
@@ -702,10 +1257,19 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
             raise StoreBadRequestError("Request body too large")
         return self.rfile.read(length)
 
-    def _parse_store_route(self) -> Tuple[str, str, Optional[str], Dict[str, List[str]]]:
+    def _parse_path(self) -> Tuple[List[str], Dict[str, List[str]]]:
         parsed = urlsplit(self.path)
         parts = [unquote(p) for p in parsed.path.split("/") if p]
         query = parse_qs(parsed.query)
+        return parts, query
+
+    def _parse_store_route(
+        self,
+        parts: Optional[List[str]] = None,
+        query: Optional[Dict[str, List[str]]] = None,
+    ) -> Tuple[str, str, Optional[str], Dict[str, List[str]]]:
+        if parts is None or query is None:
+            parts, query = self._parse_path()
         if len(parts) < 4 or parts[0] != "v1" or parts[1] != "stores":
             raise StoreNotFoundError("Unknown route")
         store_id = parts[2]
@@ -713,12 +1277,169 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
         sub = "/".join(parts[4:]) if len(parts) > 4 else None
         return store_id, resource, sub, query
 
-    def do_GET(self) -> None:
+    def _query_str(
+        self, query: Dict[str, List[str]], key: str, default: Optional[str] = None
+    ) -> Optional[str]:
+        vals = query.get(key)
+        if not vals:
+            return default
+        raw = vals[0].strip()
+        return raw if raw != "" else default
+
+    def _handle_chat_api_get(
+        self, parts: List[str], query: Dict[str, List[str]], *, head_only: bool = False
+    ) -> None:
+        # GET /api/v1/health is intentionally discoverable without authentication.
+        if parts == ["api", "v1", "health"]:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "version": __version__,
+                    "api_version": CHAT_API_VERSION,
+                    "mode": "remote_server",
+                    "auth_required": bool(getattr(self.server, "auth_token", None)),
+                    "capabilities": list(CHAT_CAPABILITIES),
+                },
+                head_only=head_only,
+            )
+            return
+
+        if not self._check_auth():
+            return
+
+        db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+        # GET /api/v1/mailboxes
+        if parts == ["api", "v1", "mailboxes"]:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "mailboxes": db.list_stores(),
+                    "revision": str(db.global_head()),
+                },
+                head_only=head_only,
+            )
+            return
+
+        # GET /api/v1/events
+        if parts == ["api", "v1", "events"]:
+            mailbox = self._query_str(query, "mailbox")
+            since_raw = self._query_str(query, "since", "0") or "0"
+            wait_raw = self._query_str(query, "wait", "0") or "0"
+            try:
+                since = int(since_raw)
+                wait = float(wait_raw)
+            except ValueError as exc:
+                raise StoreBadRequestError("Invalid since or wait parameter") from exc
+            if mailbox:
+                ev = db.get_events(mailbox, since=since, wait=wait)
+                payload: Dict[str, Any] = {
+                    "mailbox": mailbox,
+                    "revision": ev["head"],
+                    "head": ev["head"],
+                    "changed": len(ev["events"]) > 0,
+                    "events": ev["events"],
+                }
+            else:
+                payload = db.get_global_events(since=since, wait=wait)
+            accept = self.headers.get("Accept", "")
+            if "text/event-stream" in accept:
+                event_data = json.dumps(payload, ensure_ascii=False)
+                sse_bytes = f"event: revision\ndata: {event_data}\n\n".encode("utf-8")
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    sse_bytes,
+                    content_type="text/event-stream; charset=utf-8",
+                    extra_headers={"Cache-Control": "no-cache"},
+                    head_only=head_only,
+                )
+                return
+            self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+            return
+
+        # /api/v1/mailboxes/<store_id>/...
+        if len(parts) >= 5 and parts[:3] == ["api", "v1", "mailboxes"]:
+            store_id = parts[3]
+            tail = parts[4:]
+            if tail == ["messages"]:
+                agent = self._query_str(query, "agent")
+                view = self._query_str(query, "view", "all") or "all"
+                after = self._query_str(query, "after")
+                q = self._query_str(query, "q")
+                limit_raw = self._query_str(query, "limit", "100") or "100"
+                try:
+                    limit = int(limit_raw)
+                except ValueError as exc:
+                    raise StoreBadRequestError("Query parameter 'limit' must be an integer") from exc
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.query_chat_messages(
+                        store_id,
+                        agent=agent,
+                        view=view,
+                        after=after,
+                        q=q,
+                        limit=limit,
+                    ),
+                    head_only=head_only,
+                )
+                return
+            if len(tail) == 2 and tail[0] == "threads":
+                thread_id = tail[1]
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.get_chat_thread(store_id, thread_id),
+                    head_only=head_only,
+                )
+                return
+            if tail == ["contacts"]:
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.list_chat_contacts(store_id),
+                    head_only=head_only,
+                )
+                return
+
+        raise StoreNotFoundError("API v1 endpoint not found")
+
+    def _handle_chat_api_post(self, parts: List[str]) -> None:
         if not self._check_auth():
             return
         db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+        if len(parts) == 5 and parts[:3] == ["api", "v1", "mailboxes"] and parts[4] == "messages":
+            store_id = parts[3]
+            body = self._read_body(limit=MAX_BLOB_SIZE * 2)
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise StoreBadRequestError("Invalid JSON body") from exc
+            status, payload = db.create_chat_message(store_id, data)
+            self._send_json(status, payload)
+            return
+        raise StoreNotFoundError("API v1 endpoint not found")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Content-Length", "0")
+        self._write_cors_headers()
+        self.end_headers()
+
+    def do_HEAD(self) -> None:
+        self._handle_get(head_only=True)
+
+    def do_GET(self) -> None:
+        self._handle_get(head_only=False)
+
+    def _handle_get(self, *, head_only: bool = False) -> None:
+        parts, query = self._parse_path()
         try:
-            store_id, resource, sub, query = self._parse_store_route()
+            if len(parts) >= 2 and parts[0] == "api" and parts[1] == "v1":
+                self._handle_chat_api_get(parts, query, head_only=head_only)
+                return
+            if not self._check_auth():
+                return
+            db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+            store_id, resource, sub, query = self._parse_store_route(parts, query)
             if resource == "manifest" and sub is None:
                 raw, digest, head_seq, generation = db.get_manifest(store_id)
                 self._send_bytes(
@@ -730,16 +1451,21 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                         "X-AMail-Head": str(head_seq),
                         "X-AMail-Generation": generation,
                     },
+                    head_only=head_only,
                 )
             elif resource == "head" and sub is None:
-                self._send_json(HTTPStatus.OK, db.get_head(store_id))
+                self._send_json(HTTPStatus.OK, db.get_head(store_id), head_only=head_only)
             elif resource == "events" and sub is None:
                 try:
                     since = int(query.get("since", ["0"])[0])
                     wait = float(query.get("wait", ["0"])[0])
                 except ValueError as exc:
                     raise StoreBadRequestError("Invalid since or wait parameter") from exc
-                self._send_json(HTTPStatus.OK, db.get_events(store_id, since=since, wait=wait))
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.get_events(store_id, since=since, wait=wait),
+                    head_only=head_only,
+                )
             elif resource == "blobs" and sub is not None:
                 raw = db.get_blob(store_id, sub)
                 self._send_bytes(
@@ -747,24 +1473,31 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                     raw,
                     content_type="application/octet-stream",
                     extra_headers={"X-AMail-Digest": sub},
+                    head_only=head_only,
                 )
             elif resource == "fences" and sub is not None:
-                self._send_json(HTTPStatus.OK, db.get_fence(store_id, sub))
+                self._send_json(HTTPStatus.OK, db.get_fence(store_id, sub), head_only=head_only)
             else:
                 raise StoreNotFoundError("Unknown route")
         except StoreNotFoundError as exc:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)}, head_only=head_only)
         except StoreBadRequestError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, head_only=head_only)
         except Exception as exc:  # noqa: BLE001
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": type(exc).__name__})
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, {"error": type(exc).__name__}, head_only=head_only
+            )
 
     def do_POST(self) -> None:
-        if not self._check_auth():
-            return
-        db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+        parts, query = self._parse_path()
         try:
-            store_id, resource, sub, _query = self._parse_store_route()
+            if len(parts) >= 2 and parts[0] == "api" and parts[1] == "v1":
+                self._handle_chat_api_post(parts)
+                return
+            if not self._check_auth():
+                return
+            db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+            store_id, resource, sub, _query = self._parse_store_route(parts, query)
             if resource == "bootstrap" and sub is None:
                 body = self._read_body(limit=MAX_MANIFEST_SIZE)
                 status, payload = db.bootstrap(store_id, body)
@@ -865,10 +1598,12 @@ class MailboxHTTPServer(ThreadingHTTPServer):
         db_path: str | Path,
         *,
         token: Optional[str] = None,
+        cors_origin: Optional[str] = None,
         quiet: bool = True,
     ):
         self.db = MailboxDatabase(db_path)
         self.auth_token = token or None
+        self.cors_origin = (cors_origin or "").strip() or None
         self.quiet = quiet
         super().__init__(server_address, MailboxRequestHandler)
 
@@ -888,9 +1623,16 @@ def create_server(
     port: int = 0,
     *,
     token: Optional[str] = None,
+    cors_origin: Optional[str] = None,
     quiet: bool = True,
 ) -> MailboxHTTPServer:
-    return MailboxHTTPServer((host, port), db_path, token=token, quiet=quiet)
+    return MailboxHTTPServer(
+        (host, port),
+        db_path,
+        token=token,
+        cors_origin=cors_origin,
+        quiet=quiet,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -905,6 +1647,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=os.environ.get("AMAIL_SERVER_TOKEN", ""),
         help="Optional bearer token (default: AMAIL_SERVER_TOKEN env var)",
     )
+    parser.add_argument(
+        "--cors-origin",
+        default=os.environ.get("AMAIL_SERVER_CORS_ORIGIN", ""),
+        help="Optional CORS Allow-Origin value (default: AMAIL_SERVER_CORS_ORIGIN env var)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable HTTP access logs")
     args = parser.parse_args(argv)
     server = create_server(
@@ -912,6 +1659,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         host=args.host,
         port=args.port,
         token=args.token or None,
+        cors_origin=args.cors_origin or None,
         quiet=not args.verbose,
     )
     print(json.dumps({"listening": server.url, "db": str(Path(args.db).resolve())}), flush=True)
