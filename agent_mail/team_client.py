@@ -454,7 +454,7 @@ class _SyncBackoff:
         self.failures.pop(alias, None)
 
 
-def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, managed=False):
+def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, managed=False, stopping=None):
     # Watch atomic replacements via the parent directory. Subscribe before
     # recomputing deadlines, so a concurrent delivery cannot be missed.
     boxes = [mb.get(a) for a in selected]
@@ -474,6 +474,10 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, 
                 queue.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE,
                     flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
                     fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE)], 0, 0)
+        # A stop issued after the main loop check but before subscription
+        # has no pending event. Check again with the watcher in place.
+        if managed and stopping and stopping():
+            return
         now = time.time()
         delays = [max(8, interval)]
         for box in boxes:
@@ -638,7 +642,7 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                 return int(any("error" in r for r in results))
             if auto and stopping():
                 break
-            _wait_live(selected, live, interval, backoff, local_backoff, routing, managed=auto)
+            _wait_live(selected, live, interval, backoff, local_backoff, routing, managed=auto, stopping=stopping)
 
 
 def cli(sub, common):

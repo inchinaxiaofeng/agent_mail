@@ -40,6 +40,40 @@ class BackgroundSync(unittest.TestCase):
             self.assertFalse(done())
         self.assertFalse(runtime.owner())
 
+    @unittest.skipUnless(hasattr(client.select, "kqueue"), "requires directory events")
+    @patch.dict(os.environ, AMAIL_HUB_REPO="")
+    def test_stop_between_loop_check_and_subscribe(self):
+        # An idle daemon may otherwise miss the only wakeup for 180 seconds.
+        sleeps = []
+
+        class Queue:
+            def __init__(self):
+                runtime.stop()
+
+            def control(self, changes, count, timeout):
+                if changes is None:
+                    sleeps.append(timeout)
+                return []
+
+            def close(self):
+                pass
+
+        with runtime.lease(True, []) as stopping, patch.object(client, "select") as events:
+            events.kqueue = Queue
+            client.run(auto=True, stopping=stopping)
+            self.assertTrue(stopping())
+            self.assertEqual(sleeps, [])
+
+    def test_stop_replaces_stale_marker_to_notify_directory_watcher(self):
+        with runtime.lease(True, []) as stopping:
+            marker = runtime._dir() / "stop"
+            marker.write_text("previous", encoding="ascii")
+            with patch.object(runtime.os, "replace", wraps=os.replace) as replace:
+                runtime.stop()
+            self.assertTrue(stopping())
+            self.assertEqual(replace.call_count, 1)
+            self.assertEqual(Path(replace.call_args.args[1]), marker)
+
     def test_child_daemon_without_account(self):
         args = [sys.executable, "-B", "-X", "utf8", "-m", "agent_mail", "team", "daemon", "--auto"]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:

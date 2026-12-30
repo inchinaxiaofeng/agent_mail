@@ -3,8 +3,10 @@
 import errno
 import json
 import os
+import tempfile
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from . import mailboxes as mb
 from .live_platform import private_directory
@@ -50,7 +52,16 @@ def stop():
     """Cooperative stop only. Never signal an arbitrary PID or interrupt a turn."""
     state = owner()
     if state.get("auto"):
-        (_dir() / "stop").write_text(state["instance"], encoding="ascii")
+        # Publish complete bytes and a directory event even when a stale
+        # marker exists. A truncate/write can wake kqueue before the write.
+        root = _dir()
+        f = tempfile.NamedTemporaryFile(dir=root, prefix="stop-", delete=False)
+        try:
+            with f:
+                f.write(state["instance"].encode("ascii"))
+            os.replace(f.name, root / "stop")
+        finally:
+            Path(f.name).unlink(missing_ok=True)
 
 
 @contextmanager
