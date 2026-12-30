@@ -41,6 +41,9 @@ struct OwnerCounts: Decodable {
     var startup = true
     var presented = false
     var folded = false
+    // Glass Island sends a pulse every 2 s and drops a silent peer after 6 s.
+    // Coalesce layout bursts without tying presence to the slower badge poll.
+    static let hostReplySpacing: TimeInterval = 1
     static let keepaliveInterval: TimeInterval = 30
     static let activeRefreshInterval: TimeInterval = 15
     static let backgroundRefreshInterval: TimeInterval = 30
@@ -151,6 +154,9 @@ extension PanelApp {
         island.panelDrag = Island.bool(info["panelDrag"]) == true
         attach(rect, replacesIsland:Island.bool(info["mailReplacesIsland"]) == true)
         if expanded && island.presented { present(false) }
+        if abs(island.lastPublish.timeIntervalSinceNow) >= Island.hostReplySpacing {
+            publish(force: true)
+        }
     }
 
     @objc func commandReceived(_ note: Notification) {

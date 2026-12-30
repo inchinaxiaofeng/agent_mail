@@ -159,6 +159,20 @@ extension PanelApp {
                 precondition(island.status.unread == 5)
                 recordReviews(0, 0)
                 print("OK independent approval counts and read-only review command")
+                // Simulate an idle minute. Even unchanged counts have to keep
+                // the host slot alive. Extra layout events must not echo.
+                let idlePosts = island.simulatedPosts.count
+                let overview = island.lastOverview, reviews = island.lastReviews
+                let lastStatus = island.status
+                for tick in 1...30 {
+                    island.lastPublish = Date().addingTimeInterval(-2)
+                    hostChanged(replacing(host(true)))
+                    hostChanged(replacing(host(true)))
+                    precondition(island.simulatedPosts.count == idlePosts + tick)
+                    precondition(island.status == lastStatus && island.anchor == rect)
+                    precondition(island.lastOverview == overview && island.lastReviews == reviews)
+                }
+                print("OK idle shared mail presence independent of polling, no layout echoes")
                 let before = island.simulatedPosts.count
                 heartbeat()
                 precondition(island.simulatedPosts.count == before)
