@@ -69,6 +69,7 @@
   if ($('btn-policy-open')) $('am-zoom').before($('btn-policy-open'));
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
+  if ($('btn-mark-all-read')) toolbar.append($('btn-mark-all-read'));
   toolbar.append($('filter-unread-btn'),buttons.archived[0],$('btn-refresh-mail'));
   $('filter-unread-btn').textContent='未读';
   $('mail-search-input').placeholder='搜索主题、正文或发件人';

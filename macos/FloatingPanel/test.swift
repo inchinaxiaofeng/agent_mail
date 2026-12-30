@@ -305,7 +305,7 @@ extension PanelApp {
                       const badges = document.createElement('div');
                       badges.innerHTML='<span class="pill pill-acked">✓ 已确认</span><span class="pill pill-type-neutral">进度</span>';
                       Q('#mail-list .msg-card').append(badges);
-                      for (const el of document.querySelectorAll('.list-empty-state p,.list-empty-state button,.msg-subject,.msg-preview,.msg-time,.msg-recipients-text,.agent-badge.agent-sm,.pill,#am-nav button,#am-bar strong,.am-role,#am-compose,#mail-search-input,#filter-unread-btn,#am-archived,#btn-refresh-mail')) {
+                      for (const el of document.querySelectorAll('.list-empty-state p,.list-empty-state button,.msg-subject,.msg-preview,.msg-time,.msg-recipients-text,.agent-badge.agent-sm,.pill,#am-nav button,#am-bar strong,.am-role,#am-compose,#mail-search-input,#btn-mark-all-read,#filter-unread-btn,#am-archived,#btn-refresh-mail')) {
                         if (!el.getClientRects().length) continue;
                         const stack=[];
                         for(let cur=el;cur;cur=cur.parentElement) stack.unshift(rgba(getComputedStyle(cur).backgroundColor));
@@ -347,7 +347,7 @@ extension PanelApp {
                 try await firstClick("#am-sent")
                 try await wait("I('am-sent').ariaPressed==='true' && !!Q('.am-done')")
                 try await snap("empty")
-                try await wait("!!Q('.pane-toolbar #filter-unread-btn + #am-archived + #btn-refresh-mail') && !!Q('#am-archived svg path')")
+                try await wait("!!Q('.pane-toolbar #btn-mark-all-read + #filter-unread-btn + #am-archived + #btn-refresh-mail') && !I('btn-mark-all-read').hidden && !!Q('#am-archived svg path')")
                 try await firstClick("#am-archived")
                 try await wait("I('am-archived').ariaPressed==='true' && I('am-sent').ariaPressed==='false' && !!Q('.am-done')")
                 try await wait("!!Q('.msg-card') && !I('mail-list').innerText.includes('PRIVATE_FIXTURE')","I('am-inbox').click()")
