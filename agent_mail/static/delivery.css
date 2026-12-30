@@ -64,16 +64,20 @@
 @media (min-width: 701px) and (max-width: 820px) {
   .web .topbar:has(#review-alert:not([hidden])) :is(.brand-title, #btn-sync-now span, .agent-dot) { display: none; }
 }
-@media (max-width: 470px) {
+@media (max-width: 540px) {
   .web .topbar:has(#review-alert:not([hidden])) .brand { display: none; }
   #review-alert { gap: 3px; padding-inline: 5px; font-size: 12px; }
 }
-@media (max-width: 409px) {
+@media (max-width: 470px) {
+  .web .topbar #review-alert { padding-inline: 2px; }
+  .web .topbar #btn-sync-now { padding-inline: 2px; }
+  .web .topbar #btn-policy-open { padding-inline: 2px; height: 34px; font-size: 11px; }
+  .web .topbar #btn-policy-open span { width: 2em; white-space: normal; line-height: 1.2; }
   .web .topbar:has(#review-alert:not([hidden])) { padding-inline: 6px; gap: 3px; }
   .web .topbar:has(#review-alert:not([hidden])) :is(.topbar-left, .topbar-right) { gap: 2px; }
   .web .topbar:has(#review-alert:not([hidden])) .mb-pick { min-width: 56px; max-width: clamp(56px, 100vw - 286px, 96px); }
-  .web .topbar:has(#review-alert:not([hidden])) #btn-mobile-compose { padding-inline: 6px; }
-  .web .topbar:has(#review-alert:not([hidden])) .persona-select { max-width: 62px; font-size: 12px; }
+  .web .topbar:has(#review-alert:not([hidden])) #btn-mobile-compose { padding-inline: clamp(2px, 100vw - 320px, 6px); }
+  .web .topbar:has(#review-alert:not([hidden])) .persona-select { max-width: clamp(50px, 100vw - 270px, 62px); font-size: 12px; }
 }
 #team-reviews.has-items {
   background: var(--warning-soft);

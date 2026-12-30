@@ -1,4 +1,8 @@
-# Agent Mail Float 1.11.6
+# Agent Mail Float 1.11.8
+
+配合 Agent Mail 1.21.2，修复邮箱空闲时信封在 Glass Island 上反复消失的问题。浮窗跟随宿主心跳报告在线状态，保持原有的查信频率。请更新并重新启动 Agent Mail Float。
+
+## 1.11.6
 
 配合 Agent Mail 1.9.7，原会话返回结论后，折叠浮窗也会显示「待确认」。点开原信，可确认完成、打回 Router 或交回原会话复核。详见[人工审查](../REVIEW.md)。
 

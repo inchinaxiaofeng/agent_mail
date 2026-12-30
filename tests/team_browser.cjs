@@ -466,7 +466,8 @@ async function exercise(browser, float, narrow = false) {
   assert(await $(float ? "#am-compose" : "#btn-compose").isDisabled());
   await $("#team-people").click();
   assert(await $("#team-new").isHidden());
-  assert.equal(await $("#team-rows button").count(), 0);
+  // Observation still permits private contact notes, never edits or mail.
+  assert.equal(await $('#team-rows button:not([aria-label^="本地备注 "])').count(), 0);
   assert(await $("#team-sync").isChecked());
   await $("#team-sync").uncheck();
   await page.waitForFunction(() => !document.querySelector("#team-browser").inert);
