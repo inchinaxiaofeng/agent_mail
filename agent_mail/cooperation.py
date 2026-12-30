@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 
 from . import desktop
@@ -40,10 +40,19 @@ def saved(box, actor, tid):
     path = mb.config().parent / "receivers.sqlite3"
     if not path.exists():
         return {}
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='cooperation'").fetchone():
             return read(db, (box["store_id"], actor, tid))
     return {}
+
+
+@contextmanager
+def owner_composer(store):
+    store._owner_composer = True
+    try:
+        yield
+    finally:
+        del store._owner_composer
 
 
 def guard(store, msg):
@@ -197,13 +206,27 @@ def configure(store, actor, mid, mode, session="", goal="", version=None, *, web
             mb.require(
                 version == old.get("version", 0) or (not old and version is None), "状态已变化，请重新打开"
             )
+            # Scope each grant to arrivals after this handover, even on resume.
+            baseline = [
+                m.id
+                for m, _ in view.messages.values()
+                if m.thread_id == msg.thread_id and m.from_agent == peer
+            ]
             if not web:
                 # A turn can opt in on its own outgoing question, never claim
                 # somebody else's thread or expand a human's existing grant.
                 mb.require(
                     not include
-                    and session in origin(db, key, peer)
-                    and (not old or (old.get("session") == session and mode == "stop")),
+                    and (
+                        (mode == "stop" and old.get("session") == session)
+                        or (
+                            mode in ("brief", "once", "auto")
+                            and not old
+                            and not baseline
+                            and msg.from_agent == actor
+                            and session in origin(db, key, peer)
+                        )
+                    ),
                     "请由本人在界面授权或换人",
                 )
             entry = {}
@@ -215,6 +238,7 @@ def configure(store, actor, mid, mode, session="", goal="", version=None, *, web
                     "该会话仅能接收自己发起的对话",
                 )
                 if mode != "brief":
+                    mb.require(web or not entry.get("replies_only"), "只收回信的会话须由本人通过界面授权")
                     mb.require(bridge.direct_replies(box, actor), "本机未开启直信授权")
                 if not web:
                     mb.require(
@@ -251,14 +275,6 @@ def configure(store, actor, mid, mode, session="", goal="", version=None, *, web
                     "WHERE store=? AND identity=? AND message_id=?",
                     (*key[:2], mid),
                 )
-            baseline = old.get(
-                "baseline",
-                [
-                    m.id
-                    for m, _ in view.messages.values()
-                    if m.thread_id == msg.thread_id and m.from_agent == peer
-                ],
-            )
             row = {
                 "version": old.get("version", 0),
                 "mode": mode,
@@ -303,6 +319,8 @@ def choose(db, box, scope, view, msg, fallback):
     mid = msg["id"]
     item = view.messages[mid][0]
     peer = row["peer"]
+    if (mid == row["last"] or mid in row.get("baseline", ())) and mid != row.get("include"):
+        return "handled"
     root = item.thread_id
     parent = item.reply_to or root
     if (
@@ -328,15 +346,15 @@ def choose(db, box, scope, view, msg, fallback):
         or desktop.stopped(db, scope, item.reply_to)
     ):
         return "quiet"
-    if row["status"] in ("paused", "decide") or fallback[2] == "thread-busy":
+    if row["status"] in ("paused", "decide"):
         return None, None, "cooperation-wait"
+    if fallback[2] == "thread-busy":
+        return None, None, "cooperation-busy"
     sid = row["session"]
     if not allowed(row, box, actor, sid, roster(actor).get(sid)):
         return None, None, "cooperation-wait"
     if row.get("out") and (row["out"] not in view.messages or not view.unchanged(row["out"])):
         return None, None, "cooperation-wait"
-    if (mid == row["last"] or mid in row.get("baseline", ())) and mid != row.get("include"):
-        return "handled"
     if (
         not -120
         <= time.time() - datetime.fromisoformat(item.created_at.replace("Z", "+00:00")).timestamp()

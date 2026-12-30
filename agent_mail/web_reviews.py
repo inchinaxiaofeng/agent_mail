@@ -520,7 +520,9 @@ def _reply(store, item, msg, path, body, resolution=None):
                 "expects_reply": False,
             }
             if store.mailbox:
-                sent = store._enqueue_locked(**args)
+                from .cooperation import owner_composer
+                with owner_composer(store):
+                    sent = store._enqueue_locked(**args)
             else:
                 sent = store.send_message(**args)
         except Exception as exc:  # noqa: BLE001 - persist uncertainty across adapters

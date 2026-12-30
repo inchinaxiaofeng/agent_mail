@@ -31,7 +31,7 @@ class Conversation(unittest.TestCase):
         self.q = self.fix.question()
 
     def config(self, mode="auto", sid="origin", v=None):
-        return co.configure(self.store, ME, self.q, mode, sid, "Agree on criteria", v, web=v is not None)
+        return co.configure(self.store, ME, self.q, mode, sid, "Agree on criteria", v or 0, web=True)
 
     def show(self):
         return co.describe(self.store, ME, self.q)
@@ -104,6 +104,9 @@ class Conversation(unittest.TestCase):
         self.answer(self.q, "New constraint")
         self.assertEqual(self.live.drain(), ["waiting"])
         self.config("auto", "project", self.show()["version"])
+        self.assertEqual(self.live.drain(), ["handled"])
+        self.assertEqual(len(self.fix.calls), 1)
+        self.answer(self.q, "Fresh request")
         self.assertEqual(self.live.drain(), ["completed"])
         self.assertEqual(self.fix.calls[-1][0], "project")
         self.policy.write_text("Disabled")
@@ -162,6 +165,7 @@ class Conversation(unittest.TestCase):
             self.assertEqual(code, 0)
             return json.loads(out.getvalue())
 
+        self.fix.core.register("origin", self.live.root)
         self.assertEqual(run("auto", self.q, "--goal", "Agree on criteria")["mode"], "auto")
         for n in range(3):
             mid = self.answer(self.q, f"More info {n}")
@@ -187,7 +191,7 @@ class Conversation(unittest.TestCase):
 
     def test_no_claiming_existing_question_or_other_session(self):
         with patch.dict(os.environ, CODEX_THREAD_ID="project"), self.assertRaises(ValidationError):
-            self.config(sid="project")
+            co.configure(self.store, ME, self.q, "auto", "project", "change")
         self.config("brief")
         with self.assertRaises(ValidationError):
             co.configure(self.store, ME, self.q, "auto", "origin", "change", self.show()["version"])
@@ -256,4 +260,61 @@ class Conversation(unittest.TestCase):
                 self.assertEqual(self.act(ans["id"], "done", "Criteria agreed")["status"], "done")
         self.assertEqual(len(self.fix.calls), 3)
         self.assertEqual(self.show()["turns"], 2)
+        self.assertEqual(self.live.drain(), [])
+
+    def test_no_self_upgrade_after_incoming_or_from_reply_only(self):
+        for mode in ("auto", "once"):
+            with self.assertRaises(ValidationError):
+                co.configure(self.store, ME, self.q, mode, goal="new")
+        self.fix.core.register("origin", self.live.root)
+        self.answer(self.q)
+        for mode in ("auto", "once"):
+            with self.assertRaises(ValidationError):
+                co.configure(self.store, ME, self.q, mode, goal="new")
+        self.assertEqual(self.show()["version"], 0)
+
+    def test_peer_root_is_history_unless_included(self):
+        mid = self.live.ask("Can we discuss?")
+        co.configure(self.store, ME, mid, "once", "project", "", 0, web=True)
+        self.assertEqual(self.live.drain(), ["handled"])
+        self.assertEqual(self.fix.calls, [])
+        new = self.live.ask("A different question")
+        co.configure(self.store, ME, new, "once", "project", "", 0, web=True, include=True)
+        self.assertEqual(self.live.drain(), ["completed"])
+        self.assertEqual(self.act_as_project(new)["delivery"], "verified")
+
+    def act_as_project(self, mid):
+        with patch.dict(os.environ, CODEX_THREAD_ID="project"):
+            return co.act(
+                self.store, ME, mid, "answer", co.describe(self.store, ME, mid)["version"], "New answer"
+            )
+
+    def test_observer_cannot_authorize(self):
+        with patch.dict(self.store.mailbox, observe=True), self.assertRaises(ValidationError):
+            self.config()
+
+    def test_review_after_takeover(self):
+        from agent_mail import web_reviews
+        from tests.test_review_actions import reply
+
+        mid = self.live.ask("Review me")
+        self.assertEqual(self.live.drain(), ["triaged"])
+        co.configure(self.store, ME, mid, "take", version=0, web=True)
+        (row,) = web_reviews.reviews(self.store)
+        result = self.live.web(**reply(row))
+        self.assertEqual(result["receipt"], "verified")
+        self.assertEqual(self.live.drain(), [])
+
+    def test_thread_busy_only_retries_when_needed(self):
+        self.config()
+        mid = self.answer(self.q)
+        view = td.VerifiedInbox(self.store, ME)
+        msg = view.read_message(mid, agent_id=ME, mark_read=False)
+        scope = td._scope(self.live.box, ME)
+        with td._database() as db:
+            self.assertEqual(
+                co.choose(db, self.live.box, scope, view, msg, (None, None, "thread-busy"))[2],
+                "cooperation-busy",
+            )
+        self.assertEqual(self.live.drain(), ["completed"])
         self.assertEqual(self.live.drain(), [])

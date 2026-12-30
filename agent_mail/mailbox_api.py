@@ -288,16 +288,17 @@ def request(server, body, method):
             kind in ("handoff", "status", "decision", "note", "question"),
             "Invalid mail type",
         )
-        store._owner_composer = True
-        return store.send_message(
-            me,
-            [body["to"]],
-            body.get("subject", ""),
-            body["body"],
-            msg_type=kind,
-            reply_to=body.get("reply_to"),
-            expects_reply=kind == "handoff" or bool(body.get("expects_reply")),
-        )
+        from .cooperation import owner_composer
+        with owner_composer(store):
+            return store.send_message(
+                me,
+                [body["to"]],
+                body.get("subject", ""),
+                body["body"],
+                msg_type=kind,
+                reply_to=body.get("reply_to"),
+                expects_reply=kind == "handoff" or bool(body.get("expects_reply")),
+            )
     if action == "mark":
         mb.require(body["flag"] in ("read", "archive", "ack"), "Unknown flag")
         store.read_message(body["id"])
