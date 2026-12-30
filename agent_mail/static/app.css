@@ -3878,3 +3878,33 @@ html.web #btn-mobile-compose { display: none !important; }
 .msg-participants .agent-badge.agent-sm {
   max-width: 160px;
 }
+
+/* Remote http_server mode: hide local-only controls cleanly without FOUC */
+.server-mode #btn-room,
+.server-mode #btn-live-settings,
+.server-mode #review-alert,
+.server-mode #btn-invites,
+.server-mode #btn-policy-open,
+.server-mode #git-bar,
+.server-mode #git-status-pill,
+.server-mode .internal-only,
+.server-mode .team-only,
+.server-mode #btn-empty-plans,
+.server-mode #filter-plan,
+.server-mode #filter-repo-btn,
+.server-mode #btn-thread-ack,
+.server-mode #btn-thread-archive,
+.server-mode #thread-coop,
+.server-mode #global-claim-conflicts-banner {
+  display: none !important;
+}
+
+.server-auth-error {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--danger-soft, rgba(220, 38, 38, 0.12));
+  color: var(--danger, #dc2626);
+  font-size: 13px;
+}
+

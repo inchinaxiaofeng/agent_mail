@@ -517,6 +517,7 @@
       capabilities: Array.isArray(p.capabilities) ? p.capabilities : [],
       repos: Array.isArray(p.repos) ? p.repos : [],
       note: p.note || "",
+      display_name: p.display_name || "",
       local_alias: p.local_alias || "",
       local_note: p.local_note || "",
       updated_at: p.last_seen_at || p.updated_at || p.registered_at || "",
@@ -1089,6 +1090,9 @@
   // API Client
   // --------------------------------------------------------------------------
   async function apiRequest(path, options = {}) {
+    if (window.AMAIL_SERVER_MODE && typeof window.amServerApiRequest === "function") {
+      return window.amServerApiRequest(path, options);
+    }
     const apiBase = typeof window.AMAIL_API_BASE === "string"
       ? window.AMAIL_API_BASE.replace(/\/+$/, "")
       : "";
@@ -4482,6 +4486,22 @@
       }
     } catch (err) {
       showToast(`连接 Amail 失败 · ${err.message}`, "error", 6000);
+    }
+
+    if (window.AMAIL_SERVER_MODE) {
+      window.amServerSetPersona = (id) => {
+        if (!id || id === state.persona) return;
+        state.persona = id;
+        savePersona(id);
+        renderPersonaSelect();
+      };
+      window.amServerReload = async ({ resetSelection = false } = {}) => {
+        if (resetSelection) resetDetail();
+        await Promise.all([loadOverview(), loadPeers(), loadMessages()]);
+        if (state.selectedThreadId && !resetSelection) {
+          await openThread(state.selectedThreadId, state.selectedMsgId, { markRead: false }).catch(() => {});
+        }
+      };
     }
 
     startTimers();
