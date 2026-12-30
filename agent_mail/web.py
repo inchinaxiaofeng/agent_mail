@@ -1164,6 +1164,7 @@ class AgentMailWebServer(ThreadingHTTPServer):
 
     def owner_badges(self, reviews: bool = False) -> Dict[str, int]:
         """Expose counts only. Review text, participants and IDs stay out of the badge API."""
+        from . import github_rooms
         from . import mailboxes as mb
         from .mailbox_api import revision
 
@@ -1190,17 +1191,24 @@ class AgentMailWebServer(ThreadingHTTPServer):
                     for box in mb.entries().values():
                         if box["enabled"]:
                             total += count(mb.open_box(box), box["me"])
-                self._unread_cache = (stamp, time.monotonic() + 60, total)
+                room_unread = github_rooms.unread_count() if default_home else 0
+                self._unread_cache = (stamp, time.monotonic() + 60, total, room_unread)
                 self._review_cache = None
             else:
                 total = cached[2]
+                room_unread = cached[3] if len(cached) > 3 else 0
             if not reviews:
-                return {"unread": total}
+                return {"unread": total, "room_unread": room_unread}
             # A snoozed item can become due without any write to the mailbox.
             if not self._review_cache or time.time() >= self._review_cache[0]:
                 self._review_cache = self._owner_reviews() if default_home else (float("inf"), 0, 0)
             _, active, confirmations = self._review_cache
-            return {"unread": total, "reviews": active, "confirmations": confirmations}
+            return {
+                "unread": total,
+                "room_unread": room_unread,
+                "reviews": active,
+                "confirmations": confirmations,
+            }
 
     def _owner_reviews(self) -> Tuple[float, int, int]:
         from . import mailboxes as mb
@@ -1675,6 +1683,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 ["api", "room", "detail"],
                 ["api", "room", "membership"],
                 ["api", "room", "comment"],
+                ["api", "room", "mark-read"],
+                ["api", "room", "sync"],
+                ["api", "room", "settings"],
             ) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
@@ -1730,14 +1741,42 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         raise _HTTPError(403, str(exc)) from None
                     self._send_json(200, result)
                     return
-                if segments[-1] in ("repos", "list", "detail", "membership", "comment"):
+                if segments[-1] in ("repos", "list", "detail", "membership", "comment", "mark-read", "sync", "settings"):
                     from . import github_rooms
+                    from . import mailboxes as mb
                     from .hub import PermissionDenied
                     owner = (self.web_server.store.home == (Path.home()/".agent_mail").resolve()
                              and self.web_server.default_agent == "human")
                     try:
                         if segments[-1] == "repos":
-                            self._send_json(200, {"repos": github_rooms.list_mounted_repos()})
+                            self._send_json(200, {
+                                "repos": github_rooms.list_mounted_repos(),
+                                "room_unread": github_rooms.unread_count(),
+                            })
+                            return
+                        if segments[-1] == "sync":
+                            repo_arg = str(body.get("repo") or "").strip()
+                            if repo_arg:
+                                _, box = github_rooms.resolve_repo_or_alias(repo_arg)
+                                if not box:
+                                    raise _HTTPError(400, "请指定已挂载的团队仓库或别名")
+                                synced = github_rooms.sync_repo(box)
+                                self._send_json(200, {
+                                    "ok": True,
+                                    "results": [synced],
+                                    "room_unread": github_rooms.unread_count(),
+                                })
+                                return
+                            synced_all = []
+                            for b in mb.entries().values():
+                                if b.get("enabled") and not b.get("mounting") and mb.team(b) and b.get("repository"):
+                                    if github_rooms.readable_kinds(b):
+                                        synced_all.append(github_rooms.sync_repo(b))
+                            self._send_json(200, {
+                                "ok": True,
+                                "results": synced_all,
+                                "room_unread": github_rooms.unread_count(),
+                            })
                             return
                         if segments[-1] == "list":
                             if not isinstance(body.get("repo"), str) or not body["repo"].strip():
@@ -1749,6 +1788,8 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                                 cursor=str(body.get("cursor") or ""),
                                 focus=str(body.get("focus") or ""),
                                 status=str(body.get("status") or "all"),
+                                cached_only=bool(body.get("cached_only")),
+                                force_remote=bool(body.get("force_remote")),
                                 local_owner=owner,
                             )
                             self._send_json(200, result)
@@ -1763,7 +1804,42 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         else:
                             raise _HTTPError(400, "请提供 url 或 repo、kind、number")
                         if segments[-1] == "detail":
-                            self._send_json(200, github_rooms.get_room_detail(r_repo, r_kind, r_num, local_owner=owner))
+                            detail = github_rooms.get_room_detail(
+                                r_repo, r_kind, r_num,
+                                local_owner=owner,
+                                cached_only=bool(body.get("cached_only")),
+                                force_refresh=bool(body.get("force_refresh")),
+                                preview=bool(body.get("preview")),
+                            )
+                            detail["room_unread"] = github_rooms.unread_count()
+                            self._send_json(200, detail)
+                            return
+                        if segments[-1] == "mark-read":
+                            membership = github_rooms.mark_room_read(
+                                r_repo, r_kind, r_num,
+                                activity_key=str(body.get("activity_key") or ""),
+                            )
+                            self._send_json(200, {
+                                "ok": True,
+                                "membership": membership,
+                                "room_unread": github_rooms.unread_count(),
+                            })
+                            return
+                        if segments[-1] == "settings":
+                            assigned_sid = body["assigned_sid"] if "assigned_sid" in body else None
+                            notify_mode = body["notify_mode"] if "notify_mode" in body else None
+                            if assigned_sid is None and notify_mode is None:
+                                raise _HTTPError(400, "请提供 assigned_sid 或 notify_mode")
+                            membership = github_rooms.set_room_settings(
+                                r_repo, r_kind, r_num,
+                                assigned_sid=assigned_sid,
+                                notify_mode=notify_mode,
+                            )
+                            self._send_json(200, {
+                                "ok": True,
+                                "membership": membership,
+                                "room_unread": github_rooms.unread_count(),
+                            })
                             return
                         if segments[-1] == "membership":
                             if not isinstance(body.get("status"), str):
@@ -1779,7 +1855,11 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                                 title=str(body.get("title") or ""),
                                 url=str(body.get("url") or ""),
                             )
-                            self._send_json(200, {"ok": True, "membership": membership})
+                            self._send_json(200, {
+                                "ok": True,
+                                "membership": membership,
+                                "room_unread": github_rooms.unread_count(),
+                            })
                             return
                         if not isinstance(body.get("body"), str):
                             raise _HTTPError(400, "请提供评论正文")

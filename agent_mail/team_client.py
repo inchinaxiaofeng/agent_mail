@@ -487,7 +487,7 @@ class _SyncBackoff:
         self.failures.pop(alias, None)
 
 
-def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, managed=False, stopping=None):
+def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, managed=False, stopping=None, room_delay=None):
     # Watch atomic replacements via the parent directory. Subscribe before
     # recomputing deadlines, so a concurrent delivery cannot be missed.
     boxes = [mb.get(a) for a in selected]
@@ -513,6 +513,8 @@ def _wait_live(selected, live, interval, backoff, local_backoff, routing=(), *, 
             return
         now = time.time()
         delays = [max(8, interval)]
+        if room_delay is not None:
+            delays.append(max(0.2, float(room_delay)))
         for box in boxes:
             local = _local_delay(box, live, now)
             if local is not None:
@@ -634,13 +636,16 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                             results.append(error)
                     except Exception as exc:
                         results.append({"mailbox":alias, "room_error":type(exc).__name__})
-                if not once and not box.get("observe"):
-                    try:
-                        routed_rooms = room_router.tick(box)
-                        if routed_rooms and (routed_rooms.get("triage") or routed_rooms.get("updates")):
-                            results.append(routed_rooms)
-                    except Exception as exc:
-                        results.append({"mailbox": alias, "room_router_error": type(exc).__name__})
+                try:
+                    routed_rooms = room_router.tick(box, force=once)
+                    if routed_rooms and (
+                        routed_rooms.get("triage")
+                        or routed_rooms.get("updates")
+                        or routed_rooms.get("notified")
+                    ):
+                        results.append(routed_rooms)
+                except Exception as exc:
+                    results.append({"mailbox": alias, "room_router_error": type(exc).__name__})
             for alias, future in list(routing.items()):
                 if future.done():
                     results.append(routing.pop(alias).result())
@@ -667,15 +672,19 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
             results = [r for r in results if r is not None]
             if live:
                 results = [r for r in results if r.get("error") or r.get("room_error") or r.get("room_router_error")
-                           or r.get("triage") or r.get("updates") or r.get("received") or r.get("published")
-                           or r.get("pending") or set(r.get("route_states", {})) - {"waiting", "quiet"}]
+                           or r.get("triage") or r.get("updates") or r.get("notified") or r.get("received")
+                           or r.get("published") or r.get("pending")
+                           or set(r.get("route_states", {})) - {"waiting", "quiet"}]
             if results or once:
                 print(json.dumps(results), flush=True)
             if once:
                 return int(any("error" in r for r in results))
             if auto and stopping():
                 break
-            _wait_live(selected, live, interval, backoff, local_backoff, routing, managed=auto, stopping=stopping)
+            _wait_live(
+                selected, live, interval, backoff, local_backoff, routing,
+                managed=auto, stopping=stopping, room_delay=room_router.next_delay(selected),
+            )
 
 
 def cli(sub, common):

@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from . import contact_notes
+from . import contact_notes, github_rooms
 from . import mailboxes as mb
 from . import team, team_client
 from .store import MailStore, ValidationError
@@ -19,7 +19,7 @@ def revision(store):
     paths = [store.home / x for x in ("messages", "cursors", "plans", "registry", "claims", "tmp/afk.json")]
     paths.append(contact_notes.notes_path())
     if store.home == (Path.home() / ".agent_mail").resolve():
-        paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3",
+        paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3", github_rooms.db_path(),
                       store.home / "tmp/web-reviewed", store.home / "tmp/review-decisions", store.home / "tmp/desktop/desktop.sqlite3"))
         for box in mb.entries().values():
             if box["enabled"]:
@@ -142,6 +142,7 @@ def request(server, body, method):
         active, history = lists(internal) if enabled else ([], [])
         return {
             "boxes": data,
+            "room_unread": github_rooms.unread_count() if enabled else 0,
             "invite_alerts": alerts,
             "can_mount": enabled,
             "internal_reviews": active,

@@ -11,20 +11,29 @@ private final class LocalOnly: NSObject, URLSessionTaskDelegate {
 
 struct MailStatus: Equatable {
     var unread = 0
+    var roomUnread = 0
     var online = false
     var expanded = false
     var reviews = 0
     var confirmations = 0
     var payload: [String:Any] {
-        ["unread":unread, "expanded":expanded, "online":online,
+        ["unread":unread, "room_unread":roomUnread, "expanded":expanded, "online":online,
          "reviews":reviews, "confirmations":confirmations]
     }
 }
 
 struct OwnerCounts: Decodable {
     let unread: Int
+    var roomUnread: Int?
     var reviews: Int?
     var confirmations: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case unread
+        case roomUnread = "room_unread"
+        case reviews
+        case confirmations
+    }
 }
 
 @MainActor final class Island {
@@ -323,6 +332,12 @@ extension PanelApp {
         publish()
     }
 
+    func recordRoomUnread(_ count: Int?) {
+        guard let n = count, n >= 0 else { return }
+        island.status.roomUnread = n
+        publish()
+    }
+
     func recordReviews(_ total: Int, _ ready: Int) {
         guard total >= 0, ready >= 0, ready <= total else { return }
         island.lastReviews = Date()
@@ -398,6 +413,11 @@ extension PanelApp {
                 recordReviews(total, ready)
             }
         }
-        if previous == island.lastOverview { recordCount(count?.unread) }
+        if previous == island.lastOverview {
+            if let ru = count?.roomUnread, ru >= 0 {
+                island.status.roomUnread = ru
+            }
+            recordCount(count?.unread)
+        }
     }
 }

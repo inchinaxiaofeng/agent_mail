@@ -17,6 +17,7 @@ KINDS = ("issues", "discussions")
 SHA = re.compile(r"[0-9a-f]{40}")
 SIZE = 20
 UNCERTAIN = "写入结果未确认，请先在 GitHub 核对，勿重复提交。"
+NOT_MODIFIED = object()
 
 
 def require(ok, message="GitHub 数据与请求不匹配"):
@@ -34,10 +35,12 @@ class PermissionDenied(ValidationError):
     """GitHub denied a read. Never infer a missing grant from a timeout or 404."""
 
 
-def request(path, token, payload=None, *, writing=False):
+def request(path, token, payload=None, *, writing=False, etag=None, return_etag=False):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "agent-mail-hub"}
     if payload is not None:
         headers["Content-Type"] = "application/json"
+    if etag and isinstance(etag, str) and not writing:
+        headers["If-None-Match"] = etag
     req = urllib.request.Request("https://api.github.com/" + path, headers=headers,
                                  data=json.dumps(payload).encode() if payload is not None else None)
     if token:
@@ -49,9 +52,16 @@ def request(path, token, payload=None, *, writing=False):
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as response:
             raw = response.read(MAX_BYTES + 1)
             require(len(raw) <= MAX_BYTES, UNCERTAIN if writing else "页面过大，请到 GitHub 查看")
-            return json.loads(raw)
+            parsed = json.loads(raw)
+            if return_etag:
+                return parsed, (response.headers.get("ETag") or "")
+            return parsed
     except urllib.error.HTTPError as exc:
         with exc:
+            if exc.code == 304 and not writing:
+                if return_etag:
+                    return NOT_MODIFIED, (exc.headers.get("ETag") or etag or "")
+                return NOT_MODIFIED
             if exc.code in (429, 403) and (exc.headers.get("X-RateLimit-Remaining") == "0"
                                           or exc.headers.get("Retry-After")):
                 raise ValidationError("GitHub 限流，稍后再查看。") from None
@@ -80,7 +90,16 @@ class GitHub:
                 and user["login"].casefold() == login.casefold(), "GitHub 登录名不匹配")
         return request("repos/" + self.repo, self.token)
 
-    def rest(self, path, data=None):
+    def rest(self, path, data=None, *, etag=None, return_etag=False):
+        if etag is not None or return_etag:
+            return request(
+                "repos/" + self.repo + path,
+                self.token,
+                data,
+                writing=data is not None,
+                etag=etag,
+                return_etag=return_etag,
+            )
         return request("repos/" + self.repo + path, self.token, data, writing=data is not None)
 
     def graphql(self, query, variables, *, writing=False):

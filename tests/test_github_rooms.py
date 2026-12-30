@@ -368,10 +368,15 @@ class GitHubRoomsTest(unittest.TestCase):
         fake_reg = MagicMock()
         fake_reg.sessions.return_value = fake_sessions
 
+        # Explicit @agy mentions trigger router triage/activity wakeup; unmentioned items only notify human.
+        self.state["disc_comments"][3][0]["body"] = "Hey @agy, should router join?"
+        self.state["issue_comments"][7][0]["body"] = "Ping @agy for triage."
+
         scheduler = room_router.RoomRouterScheduler(interval=60.0)
         with patch.object(team_desktop, "registry", return_value=fake_reg), \
+                patch.object(room_router.mailbox_events, "notify"), \
                 patch.object(agy_desktop, "send_turn", return_value="completed") as send_turn:
-            # First tick discovers discussion #3 and issue #7 -> dispatches triage for both.
+            # First tick discovers discussion #3 and issue #7 with @agy -> dispatches triage for both.
             r1 = scheduler.tick(self.box)
             self.assertEqual(r1["triage"], 2)
             self.assertEqual(r1["updates"], 0)
@@ -381,20 +386,27 @@ class GitHubRoomsTest(unittest.TestCase):
             # Throttled second tick returns None without force.
             self.assertIsNone(scheduler.tick(self.box))
 
-            # Forced tick sees already-notified items -> 0 dispatches (dedup).
+            # Forced tick sees already-dispatched items -> 0 dispatches (dedup).
             send_turn.reset_mock()
             r2 = scheduler.tick(self.box, force=True)
             self.assertEqual((r2["triage"], r2["updates"]), (0, 0))
             send_turn.assert_not_called()
 
-            # Router joins discussion #3, then posts a self comment -> must NOT self-wake.
-            github_rooms.set_membership(REPO, "discussions", 3, "joined", decided_by="router:agy")
+            # Router joins discussion #3 with assigned_sid, then posts a self comment -> must NOT self-wake.
+            github_rooms.set_membership(
+                REPO, "discussions", 3, "joined", decided_by="router:agy", assigned_sid="sid-router-1"
+            )
             github_rooms.post_comment(REPO, "discussions", 3, "Self comment")
             r3 = scheduler.tick(self.box, force=True)
             self.assertEqual(r3["updates"], 0)
             send_turn.assert_not_called()
 
-            # External colleague adds another comment -> wakes router with activity prompt!
+            # External colleague adds another comment -> wakes assigned session with activity prompt!
+            self.state["disc_comments"][3].append({
+                "url": f"{URL}/discussions/3#discussioncomment-99",
+                "body": "Follow-up from colleague",
+                "author": {"login": "alice"},
+            })
             self.state["discussions"][0]["comments"]["totalCount"] += 1
             self.state["discussions"][0]["updatedAt"] = "2026-12-29T13:00:00Z"
             r4 = scheduler.tick(self.box, force=True)
@@ -411,18 +423,22 @@ class GitHubRoomsTest(unittest.TestCase):
     def test_room_router_busy_desktop_retries_next_tick_and_codex_fallback(self):
         self.box.pop("agy_router")
         self.box["codex_router"] = {"identity": "codex@bob", "router": "sid-codex-1"}
+        self.state["disc_comments"][3][0]["body"] = "Please check @codex"
+        self.state["issue_comments"][7][0]["body"] = "Need @codex here"
         fake_sessions = {"sid-codex-1": {"role": "router", "workspace": "/tmp/ws", "origin": "desktop"}}
         fake_reg = MagicMock()
         fake_reg.sessions.return_value = fake_sessions
 
         scheduler = room_router.RoomRouterScheduler(interval=0.0)
         with patch.object(team_desktop, "registry", return_value=fake_reg), \
+                patch.object(room_router.mailbox_events, "notify"), \
                 patch.object(team_delivery, "_codex_turn", return_value="waiting") as codex_turn:
             r1 = scheduler.tick(self.box, force=True)
             self.assertEqual(r1["triage"], 0)
             self.assertEqual(codex_turn.call_count, 2)
 
         with patch.object(team_desktop, "registry", return_value=fake_reg), \
+                patch.object(room_router.mailbox_events, "notify"), \
                 patch.object(team_delivery, "_codex_turn", return_value="completed") as codex_turn:
             r2 = scheduler.tick(self.box, force=True)
             self.assertEqual(r2["agent"], "codex")

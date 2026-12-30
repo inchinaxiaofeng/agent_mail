@@ -924,7 +924,7 @@
   <dialog id="room" aria-labelledby="room-title">
     <header>
       <h2 id="room-title">GitHub 讨论室</h2>
-      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub">高级浏览 / Board</button>
+      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub" hidden>返回讨论室</button>
       <button type="button" id="room-close" aria-label="关闭讨论室">×</button>
     </header>
     <section id="hub" hidden aria-label="GitHub 仓库协作">
@@ -951,9 +951,10 @@
           <button type="button" data-kind="issues" aria-pressed="false">Issue</button>
         </div>
         <div id="room-status-filter" role="group" aria-label="状态筛选">
-          <button type="button" data-status="all" aria-pressed="true">全部</button>
+          <button type="button" data-status="unread" aria-pressed="false">未读</button>
           <button type="button" data-status="joined" aria-pressed="false">已加入</button>
           <button type="button" data-status="discovered" aria-pressed="false">待决策</button>
+          <button type="button" data-status="all" aria-pressed="true">全部</button>
           <button type="button" data-status="muted" aria-pressed="false">已忽略</button>
         </div>
         <button type="button" id="room-refresh" title="刷新列表">刷新</button>

@@ -137,6 +137,53 @@
   background: var(--accent);
   color: #fff;
 }
+#room .room-repo-chip.has-unread .room-repo-count {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+#room .room-item-unread {
+  border-left: 3px solid var(--accent);
+}
+#room .room-unread-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  margin-top: 6px;
+}
+#room .room-detail-settings {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+#room .room-sid-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 220px;
+}
+#room .room-sid-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+#room .room-sid-input {
+  padding: 4px 8px;
+  font-size: 12px;
+  min-width: 120px;
+  max-width: 240px;
+}
+#room .room-notify-btn.is-muted {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+}
 
 #room #room-controls {
   display: flex;

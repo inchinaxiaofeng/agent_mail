@@ -319,6 +319,9 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         if let total = m["reviews"] as? Int, let ready = m["confirmations"] as? Int {
             recordReviews(total, ready)
         }
+        if let ru = m["room_unread"] as? Int {
+            recordRoomUnread(ru)
+        }
         if let success = m["overview"] as? Bool {
             recordCount(success ? m["unread"] as? Int : nil)
         }

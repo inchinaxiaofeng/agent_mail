@@ -68,19 +68,25 @@ def verify(box, headers, raw, secret):
     return hashlib.sha256(raw).hexdigest()
 
 
-def notify(box, mid):
+def _as_quote(text: str) -> str:
+    cleaned = " ".join(str(text or "").splitlines()).strip()
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def notify(box, mid, *, title="Agent Mail", message=None):
+    body = message if isinstance(message, str) and message.strip() else "外部邮箱有新邮件，请打开邮箱查看"
     if sys.platform == "darwin":
         subprocess.run(
             [
                 "/usr/bin/osascript",
                 "-e",
-                'display notification "外部邮箱有新邮件，请打开邮箱查看" with title "Agent Mail"',
+                f'display notification "{_as_quote(body)}" with title "{_as_quote(title)}"',
             ],
             check=True,
             timeout=10,
         )
     else:
-        print("External mail", box["alias"], mid, flush=True)
+        print("External mail", box.get("alias", ""), mid, body, flush=True)
 
 
 def dispatch(box, mid):

@@ -172,6 +172,15 @@
       const badge = b.querySelector('small');
       if(badge) badge.textContent=n>0?Math.min(99,n)+(n>99?'+':''):'';
     }
+    const roomBadge = $('am-room-badge');
+    const countRoom = $('count-room');
+    if (roomBadge && countRoom) {
+      const raw = String(countRoom.textContent || '').trim();
+      const rn = raw.endsWith('+') ? 100 : (Number(raw) || 0);
+      const hideRoom = countRoom.hidden || rn <= 0;
+      roomBadge.hidden = hideRoom;
+      roomBadge.textContent = hideRoom ? '' : (rn > 99 ? '99+' : String(rn));
+    }
     $('am-status').textContent=root.classList.contains('am-offline')?'离线':folded&&unread?unread+' 未读':'';
     $('am-fold').title=folded?'展开':'折叠';
     $('am-fold').setAttribute('aria-label',$('am-fold').title);
@@ -207,9 +216,9 @@
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }
   const obs=new MutationObserver(schedule);
-  for(const el of [list,$("mb-sync-note"),$("system-notices-wrap"),$('count-unread'),$('count-attention'),$('count-invites'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
-  for(const el of [root,view,...document.querySelectorAll('.modal-overlay,.nav-item')])
-    obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
+  for(const el of [list,$("mb-sync-note"),$("system-notices-wrap"),$('count-unread'),$('count-attention'),$('count-room'),$('count-invites'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
+  for(const el of [root,view,$('count-room'),...document.querySelectorAll('.modal-overlay,.nav-item')])
+    if(el)obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
   // A handoff can finish without changing the total pending count.
   if ($('review-alert')) obs.observe($('review-alert'),{attributes:true,attributeFilter:['data-confirm-count','hidden','title']});
   if ($('room')) obs.observe($('room'),{attributes:true,attributeFilter:['open']});

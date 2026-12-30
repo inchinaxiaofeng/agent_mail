@@ -1293,6 +1293,7 @@
     const c = mail.counts(ov.counts || {});
     setBadge("count-attention", c.attention || 0, true);
     setBadge("count-unread", c.unread || 0, false);
+    updateRoomBadge(mail.roomUnread ?? window.amRoomUnread ?? 0);
     setBadge("count-total", c.total_messages || 0, false);
     $("count-total").title = "Total messages across threads";
     setBadge("count-plans", c.active_plans || 0, false);
@@ -1363,6 +1364,17 @@
       el.classList.toggle("has-items", n > 0);
     }
   }
+
+  function updateRoomBadge(value) {
+    const el = $("count-room");
+    if (!el) return;
+    const n = Math.max(0, Number(value || 0));
+    el.textContent = n > 99 ? "99+" : String(n);
+    el.hidden = n <= 0;
+    el.classList.toggle("is-zero", n === 0);
+    el.classList.toggle("has-items", n > 0);
+  }
+  window.amUpdateRoomBadge = updateRoomBadge;
 
   async function triggerSync() {
     if (mail.id !== "internal") return syncMailbox(false);

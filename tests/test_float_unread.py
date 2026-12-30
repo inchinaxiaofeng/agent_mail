@@ -28,11 +28,14 @@ class FloatUnread(unittest.TestCase, _LiveWebServerMixin):
         self.server, thread, self.url = self._start_server(Path.home() / ".agent_mail", default_agent="codex")
         self.addCleanup(self._stop_server, self.server, thread)
 
-    def total(self, expected):
-        self.assertEqual(self._request_json(self.url, "GET", self.endpoint), (200, {"unread": expected}))
+    def total(self, expected, room_unread=0):
+        self.assertEqual(
+            self._request_json(self.url, "GET", self.endpoint),
+            (200, {"unread": expected, "room_unread": room_unread}),
+        )
 
-    def totals(self, unread, reviews, confirmations):
-        expected = dict(unread=unread, reviews=reviews, confirmations=confirmations)
+    def totals(self, unread, reviews, confirmations, room_unread=0):
+        expected = dict(unread=unread, room_unread=room_unread, reviews=reviews, confirmations=confirmations)
         status, row = self._request_json(self.url, "GET", self.badges)
         self.assertEqual((status, row), (200, expected))
         self.assertTrue(all(type(value) is int for value in row.values()))
@@ -124,7 +127,7 @@ class FloatUnread(unittest.TestCase, _LiveWebServerMixin):
         self.total(1)
         server, thread, url = self._start_server(Path.home() / "isolated")
         self.addCleanup(self._stop_server, server, thread)
-        self.assertEqual(self._request_json(url, "GET", self.endpoint), (200, {"unread": 0}))
+        self.assertEqual(self._request_json(url, "GET", self.endpoint), (200, {"unread": 0, "room_unread": 0}))
         actions.internal(server.store)
         self.assertEqual(self._request_json(url, "GET", self.badges),
-                         (200, dict(unread=0, reviews=0, confirmations=0)))
+                         (200, dict(unread=0, room_unread=0, reviews=0, confirmations=0)))
