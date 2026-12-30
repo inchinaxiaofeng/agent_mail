@@ -61,7 +61,7 @@ Returns server status, mode, and capabilities:
 ```json
 {
   "ok": true,
-  "version": "1.21.0",
+  "version": "1.21.1",
   "api_version": "v1",
   "mode": "remote_server",
   "auth_required": false,
