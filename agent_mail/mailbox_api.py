@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 
+from . import contact_notes
 from . import mailboxes as mb
 from . import team, team_client
 from .store import MailStore, ValidationError
@@ -16,6 +17,7 @@ CONTROL_ACTIONS = ("live-settings", *ACTIONS)
 def revision(store):
     """Cheap change detector for append-only mail and atomically replaced cursor files."""
     paths = [store.home / x for x in ("messages", "cursors", "plans", "registry", "claims", "tmp/afk.json")]
+    paths.append(contact_notes.notes_path())
     if store.home == (Path.home() / ".agent_mail").resolve():
         paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3",
                       store.home / "tmp/web-reviewed", store.home / "tmp/review-decisions", store.home / "tmp/desktop/desktop.sqlite3"))
@@ -82,6 +84,7 @@ def request(server, body, method):
         from . import quiet
         from .invitations import LOCAL
         alerts = quiet.alerts(internal, LOCAL, "内部") if enabled and isinstance(internal, MailStore) else []
+        all_notes = contact_notes.load_all()
         data = []
         for b in boxes:
             row = {k: b[k] for k in ("alias", "store_id", "me", "peers", "repository")}
@@ -92,6 +95,8 @@ def request(server, body, method):
             roster = team.directory(messages) if mb.team(b) else None
             contacts = team.targets(b, store, roster) if roster else b["peers"]
             row["peers"] = [a for a in contacts if a != b["me"]]
+            scope_notes = all_notes.get(b["store_id"], {})
+            row["contact_notes"] = scope_notes
             counts = {identity: _mail_counts(store, identity, messages, replies) for identity in ids}
             row.update(counts[b["me"]])
             if mb.team(b):
@@ -102,6 +107,9 @@ def request(server, body, method):
                 for member in row["members"]:
                     for agent in member["agents"]:
                         agent["status"] = status.get(agent["address"], "unknown")
+                        note_entry = scope_notes.get(agent["address"]) or {}
+                        agent["local_alias"] = note_entry.get("alias", "")
+                        agent["local_note"] = note_entry.get("note", "")
                 row.update(
                     identities=ids,
                     counts_by_identity=counts,
@@ -118,9 +126,29 @@ def request(server, body, method):
                     row["reviews"], row["review_history"] = lists(snapshot)
             data.append(row)
         active, history = lists(internal) if enabled else ([], [])
-        return {"boxes": data, "invite_alerts": alerts, "can_mount": enabled, "internal_reviews": active, "internal_history": history}
+        return {
+            "boxes": data,
+            "invite_alerts": alerts,
+            "can_mount": enabled,
+            "internal_reviews": active,
+            "internal_history": history,
+            "internal_contact_notes": all_notes.get("internal", {}),
+        }
     action = body.get("action")
     sid = body.get("store_id")
+    if action == "contact-note":
+        if sid == "internal":
+            scope = "internal"
+        else:
+            target_box = next((b for b in boxes if b["store_id"] == sid), None)
+            mb.require(target_box, "Unknown mailbox")
+            scope = target_box["store_id"]
+        return contact_notes.set_note(
+            scope,
+            body.get("address", ""),
+            alias=body.get("alias", ""),
+            note=body.get("note", ""),
+        )
     if action in ACTIONS and sid == "internal":
         mb.require(enabled and body.get("identity") == "human", "请选择本机 human 身份")
         return review_action(internal, body)

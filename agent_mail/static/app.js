@@ -461,6 +461,8 @@
       capabilities: Array.isArray(p.capabilities) ? p.capabilities : [],
       repos: Array.isArray(p.repos) ? p.repos : [],
       note: p.note || "",
+      local_alias: p.local_alias || "",
+      local_note: p.local_note || "",
       updated_at: p.last_seen_at || p.updated_at || p.registered_at || "",
     };
   }
@@ -1031,16 +1033,25 @@
   // API Client
   // --------------------------------------------------------------------------
   async function apiRequest(path, options = {}) {
+    const apiBase = typeof window.AMAIL_API_BASE === "string"
+      ? window.AMAIL_API_BASE.replace(/\/+$/, "")
+      : "";
+    const apiToken = typeof window.AMAIL_API_TOKEN === "string" ? window.AMAIL_API_TOKEN.trim() : "";
+    const headers = { Accept: "application/json", ...(options.headers || {}) };
+    if (apiToken && !headers.Authorization) {
+      headers.Authorization = `Bearer ${apiToken}`;
+    }
     const opts = {
       method: options.method || "GET",
-      headers: { Accept: "application/json", ...(options.headers || {}) },
+      headers,
     };
     if (options.body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
     }
 
-    const res = await fetch(path, opts);
+    const url = /^https?:\/\//i.test(path) ? path : `${apiBase}${path}`;
+    const res = await fetch(url, opts);
     let data = null;
     const contentType = res.headers.get("content-type") || "";
     if (contentType.includes("application/json")) {
@@ -2608,16 +2619,21 @@
     grid.innerHTML = state.peers
       .map(
         (p) => `
-        <div class="peer-card">
+        <div class="peer-card" data-peer-card="${escapeHtml(p.agent_id)}">
           <div class="peer-card-top">
-            <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap">
               ${renderAgentBadge(p.agent_id)}
+              ${p.local_alias ? `<span class="peer-local-alias">${escapeHtml(p.local_alias)}</span>` : ""}
               ${p.node ? `<span class="node-tag">@${escapeHtml(p.node)}</span>` : ""}
             </div>
-            <button type="button" class="btn btn-subtle btn-xs" data-message-peer="${escapeHtml(p.agent_id)}">写信</button>
+            <div style="display:flex;align-items:center;gap:4px">
+              <button type="button" class="btn btn-subtle btn-xs" data-edit-peer-note="${escapeHtml(p.agent_id)}">${p.local_alias || p.local_note ? "改备注" : "备注"}</button>
+              <button type="button" class="btn btn-subtle btn-xs" data-message-peer="${escapeHtml(p.agent_id)}">写信</button>
+            </div>
           </div>
           ${p.role ? `<div class="peer-role">${escapeHtml(p.role)}</div>` : ""}
           ${p.note ? `<div class="peer-note">${escapeHtml(p.note)}</div>` : ""}
+          ${p.local_note ? `<div class="peer-local-note">本地备注：${escapeHtml(p.local_note)}</div>` : ""}
           ${
             p.capabilities.length
               ? `<div class="peer-chips">${p.capabilities.map((c) => `<span class="peer-chip">${escapeHtml(c)}</span>`).join("")}</div>`
@@ -2628,6 +2644,7 @@
               ? `<div class="peer-chips">${p.repos.map((r) => `<span class="peer-chip repo-chip">${escapeHtml(r)}</span>`).join("")}</div>`
               : ""
           }
+          <div class="peer-note-slot" hidden></div>
           <div class="peer-footer">
             <span>最近更新</span>
             <span title="${escapeHtml(formatExactTime(p.updated_at))}">${escapeHtml(relativeTime(p.updated_at) || "—")}</span>
@@ -2635,6 +2652,58 @@
         </div>`
       )
       .join("");
+  }
+
+  function openPeerNoteEditor(agentId) {
+    const peer = state.peers.find((p) => p.agent_id === agentId);
+    const card = document.querySelector(`[data-peer-card="${CSS.escape(agentId)}"]`);
+    if (!peer || !card) return;
+    const slot = card.querySelector(".peer-note-slot");
+    if (!slot) return;
+    if (!slot.hidden) {
+      slot.hidden = true;
+      slot.innerHTML = "";
+      return;
+    }
+    slot.hidden = false;
+    slot.innerHTML = `
+      <form class="peer-note-editor">
+        <input type="text" name="alias" class="input input-sm" maxlength="100" placeholder="本地别名（可留空）" value="${escapeHtml(peer.local_alias || "")}">
+        <input type="text" name="note" class="input input-sm" maxlength="500" placeholder="本地备注（留空保存可清除）" value="${escapeHtml(peer.local_note || "")}">
+        <div style="display:flex;gap:6px;justify-content:flex-end">
+          <button type="button" class="btn btn-subtle btn-xs" data-cancel-peer-note>取消</button>
+          <button type="submit" class="btn btn-primary btn-xs">保存</button>
+        </div>
+      </form>`;
+    const form = slot.querySelector("form");
+    const aliasInput = form.querySelector('input[name="alias"]');
+    aliasInput.focus();
+    form.querySelector("[data-cancel-peer-note]").addEventListener("click", () => {
+      slot.hidden = true;
+      slot.innerHTML = "";
+    });
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const alias = form.querySelector('input[name="alias"]').value.trim();
+      const note = form.querySelector('input[name="note"]').value.trim();
+      try {
+        const res = await apiRequest("/api/mailboxes", {
+          method: "POST",
+          headers: { "X-Amail": "mailboxes" },
+          body: {
+            action: "contact-note",
+            store_id: "internal",
+            address: agentId,
+            alias,
+            note,
+          },
+        });
+        showToast(res.deleted ? "已清除本地备注" : "已保存本地备注", "success");
+        await loadPeers();
+      } catch (err) {
+        showToast(err.message || "保存备注失败", "error");
+      }
+    });
   }
 
   function renderClaimTtlBadge(c) {
@@ -3816,6 +3885,13 @@
       const threadJump = e.target.closest("[data-jump-thread]");
       if (threadJump) {
         jumpToThread(threadJump.dataset.jumpThread, threadJump.dataset.jumpMsg);
+        return;
+      }
+
+      // Edit local peer note button
+      const editPeerNote = e.target.closest("[data-edit-peer-note]");
+      if (editPeerNote) {
+        openPeerNoteEditor(editPeerNote.dataset.editPeerNote);
         return;
       }
 

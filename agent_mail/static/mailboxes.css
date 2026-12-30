@@ -83,6 +83,27 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
 .team-row:last-child { border:0 }
 .team-info { flex:1; min-width:0; display:grid; gap:3px }
 .team-info strong { font:600 13px var(--font-mono); overflow-wrap:anywhere }
+.team-title-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+.team-alias, .peer-local-alias {
+  font-size:11px;
+  font-weight:600;
+  padding:1px 6px;
+  border-radius:999px;
+  background:var(--bg-subtle, rgba(127,127,127,0.12));
+  color:var(--text-primary, inherit);
+}
+.team-local-note, .peer-local-note {
+  font-size:12px;
+  color:var(--text-secondary, #6b7280);
+  margin-top:2px;
+}
+.peer-note-editor {
+  display:grid;
+  gap:6px;
+  margin-top:8px;
+  padding-top:8px;
+  border-top:1px solid var(--border-subtle, rgba(127,127,127,0.2));
+}
 .team-label {
   font-size:11px; padding:3px 6px; color:var(--text-secondary);
   border-radius:var(--radius-pill); background:var(--bg-subtle); white-space:nowrap;

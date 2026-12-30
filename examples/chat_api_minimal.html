@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Mail /api/v1 Minimal Client</title>
+  <style>
+    :root { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1f2937; background: #f8fafc; }
+    body { max-width: 860px; margin: 24px auto; padding: 0 16px; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input, select, textarea, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid #cbd5e1; }
+    button { background: #0f172a; color: #fff; border-color: #0f172a; cursor: pointer; }
+    button.secondary { background: #fff; color: #0f172a; }
+    .msg { border-top: 1px solid #e2e8f0; padding: 10px 0; }
+    .msg:first-child { border-top: 0; }
+    .meta { font-size: 12px; color: #64748b; }
+    pre { white-space: pre-wrap; margin: 6px 0 0; font-family: inherit; }
+  </style>
+</head>
+<body>
+  <h2>Agent Mail <code>/api/v1</code> Minimal Client</h2>
+
+  <div class="card">
+    <div class="row">
+      <label>API Base <input id="base" value="http://127.0.0.1:8765" size="26"></label>
+      <label>Bearer Token <input id="token" type="password" placeholder="可选" size="20"></label>
+      <button id="btn-connect" type="button">连接</button>
+      <span id="status" class="meta"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label>邮箱 <select id="mailbox"></select></label>
+      <button id="btn-refresh" class="secondary" type="button">刷新</button>
+      <button id="btn-poll" class="secondary" type="button">长轮询一次</button>
+      <span id="rev" class="meta"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <form id="send-form" class="row">
+      <input id="to" placeholder="收件人 (如 codex)" required>
+      <input id="subject" placeholder="主题">
+      <input id="body" placeholder="正文" style="flex:1" required>
+      <button type="submit">发送</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <div id="messages" class="meta">点击「连接」加载消息。</div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let currentRev = "";
+
+    async function v1(path, opts = {}) {
+      const base = $("base").value.replace(/\/+$/, "");
+      const token = $("token").value.trim();
+      const headers = { Accept: "application/json", ...(opts.headers || {}) };
+      if (token) headers.Authorization = "Bearer " + token;
+      if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+      const res = await fetch(base + path, {
+        method: opts.method || "GET",
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    async function loadMessages() {
+      const mb = $("mailbox").value || "internal";
+      const data = await v1(`/api/v1/mailboxes/${encodeURIComponent(mb)}/messages?limit=30`);
+      currentRev = data.revision || "";
+      $("rev").textContent = currentRev ? `rev ${currentRev.slice(0, 8)}` : "";
+      const box = $("messages");
+      if (!data.messages.length) {
+        box.textContent = "暂无消息";
+        return;
+      }
+      box.innerHTML = data.messages.map((m) => `
+        <div class="msg">
+          <div><strong>${m.subject || "(无主题)"}</strong></div>
+          <div class="meta">${m.from} → ${(m.to || []).join(", ")} · ${m.created_at}</div>
+          <pre>${m.body || ""}</pre>
+        </div>
+      `).join("");
+    }
+
+    async function connect() {
+      try {
+        const health = await v1("/api/v1/health");
+        $("status").textContent = `v${health.version} (${health.api_version})`;
+        const mbs = await v1("/api/v1/mailboxes");
+        $("mailbox").innerHTML = mbs.mailboxes
+          .map((b) => `<option value="${b.id}">${b.alias} (${b.unread} 未读)</option>`)
+          .join("");
+        await loadMessages();
+      } catch (err) {
+        $("status").textContent = "错误: " + err.message;
+      }
+    }
+
+    $("btn-connect").onclick = connect;
+    $("btn-refresh").onclick = loadMessages;
+    $("mailbox").onchange = loadMessages;
+    $("btn-poll").onclick = async () => {
+      try {
+        $("status").textContent = "等待变更…";
+        const ev = await v1(`/api/v1/events?since=${encodeURIComponent(currentRev)}&wait=5`);
+        $("status").textContent = ev.changed ? "检测到新变更" : "无变更";
+        if (ev.changed) await loadMessages();
+      } catch (err) {
+        $("status").textContent = "轮询失败: " + err.message;
+      }
+    };
+    $("send-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const mb = $("mailbox").value || "internal";
+      try {
+        await v1(`/api/v1/mailboxes/${encodeURIComponent(mb)}/messages`, {
+          method: "POST",
+          body: { to: [$("to").value.trim()], subject: $("subject").value.trim(), body: $("body").value.trim() },
+        });
+        $("body").value = "";
+        await loadMessages();
+      } catch (err) {
+        $("status").textContent = "发送失败: " + err.message;
+      }
+    };
+  </script>
+</body>
+</html>

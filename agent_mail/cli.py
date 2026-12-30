@@ -617,6 +617,41 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Do not automatically open a browser window (default)",
     )
+    p_web.add_argument(
+        "--api-token",
+        default=None,
+        help="Optional Bearer token protecting /api/v1/* routes (default: $AMAIL_WEB_TOKEN)",
+    )
+    p_web.add_argument(
+        "--cors-origin",
+        default=None,
+        help="Optional Access-Control-Allow-Origin value for cross-origin frontends (default: $AMAIL_WEB_CORS_ORIGIN)",
+    )
+
+    # suite
+    p_suite = sub.add_parser(
+        "suite",
+        parents=[common],
+        help="Inspect or install independent Agent Mail toolkit suite components",
+    )
+    suite_sub = p_suite.add_subparsers(dest="suite_command", required=True)
+    suite_sub.add_parser("status", parents=[common], help="Check local status of toolkit suite components")
+    p_suite_install = suite_sub.add_parser(
+        "install",
+        parents=[common],
+        help="Show or run per-tool install/upgrade guidance",
+    )
+    p_suite_install.add_argument(
+        "tools",
+        nargs="*",
+        help="Optional tool IDs (agent_mail, glass-island, clawd-studio-kit, relay, ppt-squad)",
+    )
+    p_suite_install.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Print install plan without executing commands",
+    )
 
     # watch
     from .watch import register_watch_subparsers
@@ -959,6 +994,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     pretty = bool(getattr(args, "pretty", False))
     home = getattr(args, "home", None)
     node = getattr(args, "node", None)
+    if args.command == "suite":
+        from . import suite
+
+        return suite.handle_suite_cli(args, as_json=as_json, pretty=pretty)
     if args.command == "compare":
         from .comparison import compare
         if args.mailbox or home or node:
@@ -1760,6 +1799,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             node=node,
             default_agent=args.agent_id,
             open_browser=args.open_browser,
+            api_token=getattr(args, "api_token", None),
+            cors_origin=getattr(args, "cors_origin", None),
         )
 
     if cmd == "watch":

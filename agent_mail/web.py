@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -16,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 import webbrowser
 
-from . import __version__, afk
+from . import __version__, afk, contact_notes
 from .models import MESSAGE_TYPES, PLAN_STATUSES, Message, parse_iso, utc_now
 from .store import (
     AgentMailError,
@@ -697,7 +698,16 @@ class AgentMailWebAPI:
         return {"update": update, "plan": plan}
 
     def list_peers(self, agent: Optional[str] = None) -> Dict[str, Any]:
-        return {"peers": self.store.list_peers(agent_id=agent)}
+        peers = self.store.list_peers(agent_id=agent)
+        notes = contact_notes.get_scope("internal")
+        enriched: List[Dict[str, Any]] = []
+        for peer in peers:
+            item = dict(peer)
+            entry = notes.get(item.get("agent_id", "")) or {}
+            item["local_alias"] = entry.get("alias", "")
+            item["local_note"] = entry.get("note", "")
+            enriched.append(item)
+        return {"peers": enriched}
 
     def register_peer(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = self._resolve_agent(
@@ -809,6 +819,8 @@ class AgentMailWebServer(ThreadingHTTPServer):
         default_agent: str = DEFAULT_AGENT,
         static_dir: Optional[Path] = None,
         quiet: bool = False,
+        api_token: Optional[str] = None,
+        cors_origin: Optional[str] = None,
     ) -> None:
         self.store = store
         self.default_agent = (default_agent or "").strip() or DEFAULT_AGENT
@@ -822,6 +834,8 @@ class AgentMailWebServer(ThreadingHTTPServer):
             else (Path(__file__).resolve().parent / "static").resolve()
         )
         self.quiet = quiet
+        self.api_token = (api_token or "").strip() or None
+        self.cors_origin = (cors_origin or "").strip() or None
         super().__init__(server_address, AgentMailRequestHandler)
 
     def owner_unread(self) -> int:
@@ -904,6 +918,46 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
     # Response helpers
     # ------------------------------------------------------------------
 
+    def _resolve_cors_origin(self) -> Optional[str]:
+        configured = self.web_server.cors_origin
+        if not configured:
+            return None
+        if configured == "*":
+            return "*"
+        allowed = [part.strip() for part in configured.split(",") if part.strip()]
+        req_origin = (self.headers.get("Origin") or "").strip()
+        if req_origin and req_origin in allowed:
+            return req_origin
+        if len(allowed) == 1:
+            return allowed[0]
+        return None
+
+    def _write_cors_headers(self) -> None:
+        origin = self._resolve_cors_origin()
+        if not origin:
+            return
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Amail")
+        if origin != "*":
+            self.send_header("Vary", "Origin")
+
+    def _check_v1_auth(self, segments: List[str], method: str) -> None:
+        token = self.web_server.api_token
+        if not token:
+            return
+        if segments == ["api", "v1", "health"] and method in ("GET", "HEAD"):
+            return
+        auth = (self.headers.get("Authorization") or "").strip()
+        prefix = "Bearer "
+        provided = auth[len(prefix):].strip() if auth.startswith(prefix) else ""
+        if not provided or not hmac.compare_digest(provided, token):
+            raise _HTTPError(
+                HTTPStatus.UNAUTHORIZED,
+                "Bearer token required",
+                code="unauthorized",
+            )
+
     def _send_bytes(
         self,
         status: int,
@@ -911,17 +965,28 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         cache_control: str = "no-store",
         head_only: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._write_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         if not head_only and data:
             self.wfile.write(data)
 
-    def _send_json(self, status: int, payload: Any, head_only: bool = False) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        head_only: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         self._send_bytes(
             status=status,
@@ -929,6 +994,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
             content_type="application/json; charset=utf-8",
             cache_control="no-store",
             head_only=head_only,
+            extra_headers=extra_headers,
         )
 
     def _send_error_json(
@@ -941,7 +1007,8 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         payload: Dict[str, Any] = {"error": message, "code": code}
         if extra:
             payload.update(extra)
-        self._send_json(status, payload)
+        extra_headers = {"WWW-Authenticate": "Bearer"} if status == HTTPStatus.UNAUTHORIZED else None
+        self._send_json(status, payload, extra_headers=extra_headers)
 
     def _read_json_body(self, allow_empty: bool = False) -> Dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
@@ -1255,6 +1322,15 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
         # API routes
         segments = [unquote(seg) for seg in raw_path.strip("/").split("/") if seg != ""]
         try:
+            if len(segments) >= 2 and segments[0] == "api" and segments[1] == "v1":
+                from .web_v1 import handle_v1_request
+
+                self._check_v1_auth(segments, method)
+                outcome = handle_v1_request(self, method, segments, qs)
+                if outcome is not None:
+                    status, payload = outcome
+                    self._send_json(status, payload, head_only=(method == "HEAD"))
+                return
             if segments in (
                 ["api", "room"],
                 ["api", "room", "subscription"],
@@ -1509,6 +1585,13 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         self._handle_request("PATCH")
 
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self._write_cors_headers()
+        self.end_headers()
+
 
 # ----------------------------------------------------------------------
 # Server factory & CLI entrypoint
@@ -1522,6 +1605,8 @@ def create_server(
     node: Optional[str] = None,
     default_agent: str = DEFAULT_AGENT,
     quiet: bool = False,
+    api_token: Optional[str] = None,
+    cors_origin: Optional[str] = None,
 ) -> AgentMailWebServer:
     """Create and configure a ThreadingHTTPServer for the agent_mail Web UI."""
     store = MailStore(home=home, node=node)
@@ -1530,11 +1615,17 @@ def create_server(
             store.init()
         except OSError:
             pass
+    if api_token is None:
+        api_token = os.environ.get("AMAIL_WEB_TOKEN", "").strip() or None
+    if cors_origin is None:
+        cors_origin = os.environ.get("AMAIL_WEB_CORS_ORIGIN", "").strip() or None
     return AgentMailWebServer(
         server_address=(host, int(port)),
         store=store,
         default_agent=default_agent,
         quiet=quiet,
+        api_token=api_token,
+        cors_origin=cors_origin,
     )
 
 
@@ -1546,6 +1637,8 @@ def serve(
     default_agent: str = DEFAULT_AGENT,
     open_browser: bool = False,
     quiet: bool = False,
+    api_token: Optional[str] = None,
+    cors_origin: Optional[str] = None,
 ) -> int:
     """Start the local HTTP server and block until interrupted."""
     server = create_server(
@@ -1555,6 +1648,8 @@ def serve(
         node=node,
         default_agent=default_agent,
         quiet=quiet,
+        api_token=api_token,
+        cors_origin=cors_origin,
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "") else bound_host
@@ -1634,6 +1729,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Do not automatically open a browser window (default)",
     )
     parser.add_argument(
+        "--api-token",
+        default=None,
+        help="Optional Bearer token protecting /api/v1/* routes (default: $AMAIL_WEB_TOKEN)",
+    )
+    parser.add_argument(
+        "--cors-origin",
+        default=None,
+        help="Optional Access-Control-Allow-Origin value for cross-origin frontends (default: $AMAIL_WEB_CORS_ORIGIN)",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"amail-web {__version__}",
@@ -1653,6 +1758,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         node=node,
         default_agent=args.agent,
         open_browser=args.open_browser,
+        api_token=args.api_token,
+        cors_origin=args.cors_origin,
     )
 
 

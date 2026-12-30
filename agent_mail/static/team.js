@@ -3,10 +3,11 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   const $ = id => document.getElementById(id);
   const picker = $("team-identity"), rows = $("team-rows"), fields = $("team-fields");
   const query = $("team-query"), filter = $("team-to-filter"), recipient = $("mb-recipient");
-  let ctx, mode, pending = false;
+  let ctx, mode, noteTarget = "", pending = false;
   const groupName = name => "#" + name.replace(/^#/, "");
   const groupTarget = address => address.startsWith("#") || address.startsWith("all@") || address.endsWith("@all");
   const agents = box => (box.members || []).flatMap(member => member.agents || []);
+  const contactNote = (box, address) => box?.contact_notes?.[address] || null;
   const isOwner = () => ctx && ctx.me === ctx.owner && ctx.me.startsWith("human@");
   const canEdit = () => isOwner() && !ctx.observe;
   const statusLabels = { online: "在线", offline: "离线", unknown: "状态未知" };
@@ -52,9 +53,11 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
 
   // An empty choice is intentional. Never substitute a broadcast, even when
   // the original contact of a saved draft is no longer in the directory.
-  function addressLabel(address) {
+  function addressLabel(address, box = ctx) {
     const label = broadcastLabels[address] || (address.startsWith("all@") ? "该用户全部身份" : "");
-    return label ? label + " · " + address : address;
+    const alias = contactNote(box, address)?.alias || "";
+    const parts = [alias, label, address].filter(Boolean);
+    return parts.join(" · ");
   }
   function renderTargets(box, selected) {
     filter.hidden = !box?.team;
@@ -63,19 +66,22 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     $("mb-compose-note").classList.remove("team-wide");
     if (!box?.team) {
       if (box?.peers) {
-        recipient.replaceChildren(...box.peers.map(p => new Option(p === "all" ? "全仓广播 · all" : p, p)));
+        recipient.replaceChildren(...box.peers.map(p => new Option(p === "all" ? "全仓广播 · all" : addressLabel(p, box), p)));
         recipient.value = selected || box.peers[0];
         $("mb-compose-note").textContent = "外部 · " + box.repository + " · 全仓成员可见";
       }
       return;
     }
-    const terms = new Map(agents(box).map(a => [a.address, [a.type, ...(a.capabilities || [])].join(" ")]));
+    const terms = new Map(agents(box).map(a => {
+      const note = contactNote(box, a.address);
+      return [a.address, [a.type, ...(a.capabilities || []), a.local_alias, a.local_note, note?.alias, note?.note].filter(Boolean).join(" ")];
+    }));
     const note = $("mb-compose-note");
     recipient.onchange = () => {
       const target = recipient.value;
       const bulk = groupTarget(target);
       const group = box.groups?.find(g => groupName(g.name) === target);
-      const scope = group ? target + " · " + group.members.length + " 个地址" : addressLabel(target);
+      const scope = group ? target + " · " + group.members.length + " 个地址" : addressLabel(target, box);
       note.classList.toggle("team-wide", bulk);
       const peopleOnly = target === "human@all" || group?.members?.every(m => m.startsWith("human@"));
       const hint = peopleOnly ? "仅发给人" : "按收件端设置唤醒，已启用的 Agent 自行决定是否回复";
@@ -84,9 +90,13 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     };
     const options = value => {
       const q = filter.value.trim().toLowerCase();
-      const matches = box.peers.filter(addr => (addressLabel(addr) + " " + (terms.get(addr) || "")).toLowerCase().includes(q));
+      const matches = box.peers.filter(addr => {
+        const cn = contactNote(box, addr);
+        const searchable = [addressLabel(addr, box), terms.get(addr) || "", cn?.alias || "", cn?.note || ""].join(" ").toLowerCase();
+        return searchable.includes(q);
+      });
       recipient.replaceChildren(new Option(matches.length ? "选择收件地址" : "没有匹配的地址", ""),
-        ...matches.map(addr => new Option(addressLabel(addr), addr)));
+        ...matches.map(addr => new Option(addressLabel(addr, box), addr)));
       if (value && matches.includes(value)) recipient.value = value;
       recipient.onchange();
     };
@@ -112,16 +122,25 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     return to.startsWith("#") && parent.refs.includes("amail:member:" + box.me);
   }
 
-  function addRow(address, detail, status, edit) {
+  function addRow(address, detail, status, edit, noteAction, localNote) {
     const row = element("div", "team-row");
     const info = element("div", "team-info");
-    info.append(element("strong", "", address));
+    const title = element("div", "team-title-line");
+    title.append(element("strong", "", address));
+    if (localNote?.alias) title.append(element("span", "team-alias", localNote.alias));
+    info.append(title);
     if (detail) info.append(element("small", "", detail));
+    if (localNote?.note) info.append(element("small", "team-local-note", "备注：" + localNote.note));
     row.append(info);
     if (status) {
       const label = element("span", "team-label", statusLabels[status] || "已停用");
       label.dataset.status = status;
       row.append(label);
+    }
+    if (noteAction) {
+      const nb = button(localNote?.alias || localNote?.note ? "改备注" : "备注", noteAction);
+      nb.setAttribute("aria-label", "本地备注 " + address);
+      row.append(nb);
     }
     if (edit) row.append(button("编辑", edit));
     if (!ctx.observe && ctx.peers.includes(address) && address !== ctx.me && status !== "disabled") {
@@ -146,19 +165,28 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         const own = !g.owner || "human@" + g.owner === ctx.me;
         const members = g.members.join(" · ");
         addRow(groupName(g.name), g.owner ? "@" + g.owner + " 创建 · " + members : members,
-          null, canEdit() && own ? () => edit(g) : null);
+          null, canEdit() && own ? () => edit(g) : null, null, null);
       }
     } else {
       for (const member of ctx.members) {
-        const visible = member.agents.filter(a =>
-          [member.username, a.address, a.type, ...(a.capabilities || [])].join(" ").toLowerCase().includes(q));
+        const visible = member.agents.filter(a => {
+          const cn = contactNote(ctx, a.address);
+          return [
+            member.username, a.address, a.type, ...(a.capabilities || []),
+            a.local_alias || "", a.local_note || "", cn?.alias || "", cn?.note || "",
+          ].join(" ").toLowerCase().includes(q);
+        });
         if (!visible.length) continue;
         rows.append(element("h3", "", "@" + member.username));
         for (const a of visible) {
           const local = a.address.endsWith("@" + ctx.me.split("@")[1]);
+          const cn = contactNote(ctx, a.address) || (a.local_alias || a.local_note
+            ? { alias: a.local_alias || "", note: a.local_note || "" } : null);
           addRow(a.address, [a.type, ...(a.capabilities || [])].filter(Boolean).join(" · "),
             a.enabled === false ? "disabled" : a.status || "unknown",
-            canEdit() && local && a.name !== "human" ? () => edit(a) : null);
+            canEdit() && local && a.name !== "human" ? () => edit(a) : null,
+            () => editNote(a.address, cn),
+            cn);
         }
       }
     }
@@ -229,9 +257,28 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     $("team-title").textContent = mode === "group" ? "群组" : "通讯录";
     $("team-new").hidden = !canEdit();
     $("team-new").textContent = mode === "group" ? "新建群组" : "注册 Agent";
-    query.placeholder = mode === "group" ? "搜索群组或成员" : "搜索用户、Agent 或能力";
+    query.placeholder = mode === "group" ? "搜索群组或成员" : "搜索用户、Agent、能力或本地备注";
     renderRows();
     query.focus();
+  }
+  function editNote(address, existing) {
+    mode = "contact-note";
+    noteTarget = address;
+    error();
+    fields.replaceChildren();
+    $("team-editor").hidden = false;
+    $("team-browser").hidden = true;
+    $("team-title").textContent = "本地备注";
+    $("team-cancel").textContent = "返回";
+    $("team-submit").textContent = "保存备注";
+    const addrInput = field("address", "联系人地址", address, "", false);
+    addrInput.readOnly = true;
+    const aliasInput = field("local_alias", "本地别名", existing?.alias || "", "例如 张三 / 主控 Agent（可留空）", false);
+    aliasInput.maxLength = 100;
+    const noteInput = field("local_note", "本地备注", existing?.note || "", "仅本机可见的说明（留空保存可清除）", false);
+    noteInput.maxLength = 500;
+    $("team-editor-hint").textContent = "备注仅保存在本机 contact_notes.json，不会同步到仓库或团队通讯录。别名和备注均留空并保存即可清除。";
+    aliasInput.focus();
   }
   function field(name, label, value, placeholder, required = true) {
     const row = element("div", "form-row");
@@ -519,6 +566,23 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     for (const control of event.target.elements) control.disabled = true;
     try {
       if (mode === "hub-settings") return await saveHub(data);
+      if (mode === "contact-note") {
+        if (!ctx || ctx.id !== mail.id) throw Error("当前邮箱已切换，请重新打开");
+        const result = await mail.request(ctx.id, "contact-note", {
+          address: noteTarget,
+          alias: data.local_alias || "",
+          note: data.local_note || "",
+        });
+        await mail.refresh();
+        ctx = mail.context(ctx.id);
+        showToast(result.deleted ? "已清除本地备注" : "已保存本地备注", "success");
+        pending = false;
+        mode = "register-agent";
+        noteTarget = "";
+        refresh();
+        browse();
+        return;
+      }
       if (ctx && (ctx.id !== mail.id || !canEdit())) throw Error("请使用本仓主账号操作");
       const id = ctx?.id || data.store_id;
       const result = await mail.request(id, mode, ctx ? { ...data, identity: ctx.me } : data);
@@ -556,7 +620,8 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   $("team-new").onclick = () => edit();
   $("team-cancel").onclick = () => {
     if (mode === "mount") return closeModal("modal-team");
-    if (mode === "hub-settings") mode = "register-agent";
+    if (mode === "hub-settings" || mode === "contact-note") mode = "register-agent";
+    noteTarget = "";
     browse();
   };
   query.oninput = renderRows;
