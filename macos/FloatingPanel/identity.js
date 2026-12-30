@@ -8,7 +8,7 @@
     if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) throw Error('仅支持本机 Agent Mail');
     const method = (opts.method || 'GET').toUpperCase();
     if (window.amFixture) {
-      const localRead = ['/api/room','/api/room/hub'].includes(url.pathname) ||
+      const localRead = ['/api/room','/api/room/hub','/api/room/repos','/api/room/list','/api/room/detail'].includes(url.pathname) ||
         (url.pathname==='/api/room/subscription' && ['signals','list'].includes(JSON.parse(opts.body||'{}').op)) || url.pathname==='/api/mailboxes' && ['list','thread','quarantine','review-preview'].includes(JSON.parse(opts.body||'{}').action);
       if (method !== 'GET' && !localRead) throw Error('Read-only test');
       if (url.searchParams.has('mark_read')) url.searchParams.set('mark_read','false');
@@ -55,6 +55,28 @@
         (['issues','discussions'].includes(payload.source) &&
           ['follow','unfollow','subscribe','unsubscribe','inbox','refresh'].includes(payload.op) &&
           Object.keys(payload).every(k=>['repo','source','op','number','key','by','rev'].includes(k))) :
+        url.pathname === '/api/room/repos' ?
+        (Object.keys(payload).length === 0) :
+        url.pathname === '/api/room/list' ?
+        (typeof payload.repo === 'string' &&
+          (!('kind' in payload) || ['issues','discussions'].includes(payload.kind)) &&
+          (!('status' in payload) || ['all','discovered','joined','muted'].includes(payload.status)) &&
+          Object.keys(payload).every(k => ['repo','kind','page','cursor','focus','status'].includes(k))) :
+        url.pathname === '/api/room/detail' ?
+        ((typeof payload.url === 'string' && Object.keys(payload).length === 1) ||
+          (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
+            Number.isSafeInteger(payload.number) && payload.number > 0 &&
+            Object.keys(payload).every(k => ['repo','kind','number'].includes(k)))) :
+        url.pathname === '/api/room/membership' ?
+        (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
+          Number.isSafeInteger(payload.number) && payload.number > 0 &&
+          ['discovered','joined','muted'].includes(payload.status) &&
+          Object.keys(payload).every(k => ['repo','kind','number','status','reason','title','url','assigned_sid'].includes(k))) :
+        url.pathname === '/api/room/comment' ?
+        (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
+          Number.isSafeInteger(payload.number) && payload.number > 0 &&
+          typeof payload.body === 'string' && payload.body.trim().length > 0 &&
+          Object.keys(payload).every(k => ['repo','kind','number','body'].includes(k))) :
         url.pathname === '/api/room/hub' && payload.kind === 'compare' ?
         Object.keys(payload).every(k=>['repo','kind','issue','base','workflow','budget','candidates'].includes(k)) :
         url.pathname === '/api/room/hub' ?
