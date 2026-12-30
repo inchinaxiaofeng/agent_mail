@@ -42,7 +42,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
     }
     picker.value = box.me;
     picker.title = [box.me, box.repository, box.autosync ? "自动同步" : "手动同步"].join(" · ");
-    picker.title += "\n收件箱按身份查看，全部邮件显示本仓所有对话。";
+    picker.title += "\n默认仅显示与你相关的对话，需要时可在全部邮件中开启「全仓」。";
     if (box.observe) picker.title += " · 本机只读";
     picker.disabled = box.identities.length < 2;
   }

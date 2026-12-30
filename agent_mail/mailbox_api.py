@@ -72,7 +72,7 @@ def _quarantine(box, store, *, token=None, q="", msg_type=None):
 
 
 def request(server, body, method):
-    from .web import AgentMailWebAPI, _build_reply_lookup, _mail_counts
+    from .web import AgentMailWebAPI, _build_reply_lookup, _mail_counts, mark_all_read
     from .web_reviews import lists, review_action
 
     internal = server.store
@@ -196,6 +196,7 @@ def request(server, body, method):
             "msg_type": body.get("type") or None,
             "limit": 0,
             "unread": bool(body.get("unread")),
+            "scope": body.get("scope", "mine"),
         }
         if sid == "all":
             rows.extend(
@@ -224,6 +225,15 @@ def request(server, body, method):
         if quarantine:
             result["quarantined"] = sorted(quarantine, key=lambda x: x["created_at"], reverse=True)
         return result
+    if action == "mark-all-read" and sid == "all":
+        total_updated = 0
+        if enabled:
+            total_updated += mark_all_read(internal, "human")["updated"]
+            if hasattr(server, "api") and hasattr(server.api, "_invalidate_overview_cache"):
+                server.api._invalidate_overview_cache()
+        for b in boxes:
+            total_updated += mark_all_read(mb.open_box(b), b["me"])["updated"]
+        return {"updated": total_updated}
     box = next((b for b in boxes if b["store_id"] == sid), None)
     mb.require(box, "Select one external mailbox")
     if action == "hub-settings":
@@ -334,4 +344,6 @@ def request(server, body, method):
             ack=body["flag"] == "ack",
             archive=body["flag"] == "archive",
         )
+    if action == "mark-all-read":
+        return mark_all_read(store, me)
     raise ValidationError("Unknown action")

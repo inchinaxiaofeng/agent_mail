@@ -1424,10 +1424,13 @@ class MailStore:
             all_messages = list(self._iter_messages(reverse=False))
         reply_lookup = _build_reply_lookup(all_messages)
         resolved = self._resolved_reviews(clean_agent, messages)
+        agent_plans = self._plan_ids_for_agent(clean_agent)
+        from .web import _is_addressed_to
         rendered = []
         for msg in messages:
             item = msg.to_dict(include_body=True)
-            item["is_read"] = msg.id in read_ids or (
+            addressed = _is_addressed_to(msg, clean_agent, agent_plans)
+            item["is_read"] = (not addressed) or (msg.id in read_ids) or (
                 msg.from_agent == clean_agent and not any(
                     _recipient_matches_agent(r, clean_agent) for r in msg.to
                 )

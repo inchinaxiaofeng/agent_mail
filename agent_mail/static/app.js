@@ -41,6 +41,7 @@
       type: "",
       plan_id: "",
       unread: false,
+      repo: false,
     },
     overview: null,
     messages: [],
@@ -188,7 +189,7 @@
     for (const option of $("filter-type").options) {
       option.disabled = external && !!option.value && !externalKinds.has(option.value) && option.value !== "tasks";
     }
-    state.filters = { q: "", type: "", plan_id: "", unread: false };
+    state.filters = { q: "", type: "", plan_id: "", unread: false, repo: false };
     $("mail-search-input").value = "";
     state.messages = [];
     state.messageTotal = 0;
@@ -1228,6 +1229,12 @@
     $("count-total").title = "Total messages across threads";
     setBadge("count-plans", c.active_plans || 0, false);
     setBadge("count-claims", c.active_claims || 0, false);
+    const markAllBtn = $("btn-mark-all-read");
+    if (markAllBtn) {
+      const unreadCount = Number(c.unread || 0);
+      markAllBtn.hidden = unreadCount <= 0;
+      markAllBtn.title = unreadCount > 0 ? `将当前邮箱 ${unreadCount} 封未读标为已读` : "暂无未读邮件";
+    }
 
     // Overlapping active claim conflicts banner
     state.claimConflicts = Array.isArray(ov.claim_conflicts) ? ov.claim_conflicts : [];
@@ -1436,8 +1443,12 @@
     const tasks = params.type === "tasks";
     if (tasks) delete params.type;
     const threaded = params.view === "all";
+    const repoScope = threaded && state.filters.repo && id !== "internal" && id !== "all";
     const list = p => id === "internal" ? apiRequest(`/api/messages${qs(p)}`) :
-      mail.request(id, "list", { view: p.view, q: p.q, type: p.type, unread: !!p.unread });
+      mail.request(id, "list", {
+        view: p.view, q: p.q, type: p.type, unread: !!p.unread,
+        ...(repoScope ? { scope: "repo" } : {}),
+      });
     // Only full-text search needs a second request: previews omit most of the body.
     const [data, search] = await Promise.all([
       list(threaded ? { agent: params.agent, view: params.view, limit: 0 } : params),
@@ -1475,13 +1486,19 @@
   }
 
   function hasMailFilters() {
-    return Boolean(state.filters.q.trim() || state.filters.type || state.filters.plan_id || state.filters.unread);
+    return Boolean(state.filters.q.trim() || state.filters.type || state.filters.plan_id || state.filters.unread || state.filters.repo);
   }
 
   function updateFilterIndicators() {
     $("btn-clear-filters").hidden = !hasMailFilters();
     $("btn-search-clear").hidden = !state.filters.q;
     $("filter-unread-btn").setAttribute("aria-pressed", state.filters.unread ? "true" : "false");
+    const repoBtn = $("filter-repo-btn");
+    if (repoBtn) {
+      const isTeamAll = state.mailView === "all" && mail.id !== "internal" && mail.id !== "all" && !!mail.context(mail.id).team;
+      repoBtn.hidden = !isTeamAll;
+      repoBtn.setAttribute("aria-pressed", state.filters.repo ? "true" : "false");
+    }
     $("filter-type").value = state.filters.type;
     $("filter-plan").value = state.filters.plan_id;
     const visible = state.messages.length;
@@ -1586,7 +1603,7 @@
   }
 
   function clearMailFilters() {
-    state.filters = { q: "", type: "", plan_id: "", unread: false };
+    state.filters = { q: "", type: "", plan_id: "", unread: false, repo: false };
     $("mail-search-input").value = "";
     loadMessages();
   }
@@ -1995,6 +2012,36 @@
         return;
       }
       showToast(`操作失败 · ${err.message}`, "error");
+    }
+  }
+
+  async function markAllRead() {
+    const btn = $("btn-mark-all-read");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      let res;
+      if (mail.id === "internal") {
+        res = await apiRequest("/api/messages/state", {
+          method: "POST",
+          body: { agent: state.persona, action: "mark_all_read" },
+        });
+      } else {
+        res = await mail.request(mail.id, "mark-all-read", {});
+      }
+      const n = Number(res?.updated || 0);
+      showToast(n > 0 ? `已将 ${n} 封未读标为已读` : "当前没有未读邮件", "success", 2400);
+      await Promise.all([
+        loadOverview(),
+        loadMessages(),
+        state.selectedThreadId
+          ? openThread(state.selectedThreadId, state.selectedMsgId, { markRead: false })
+          : Promise.resolve(),
+      ]);
+    } catch (err) {
+      showToast(`操作失败 · ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -3768,6 +3815,19 @@
       state.filters.unread = !state.filters.unread;
       loadMessages();
     });
+
+    const repoBtn = $("filter-repo-btn");
+    if (repoBtn) {
+      repoBtn.addEventListener("click", () => {
+        state.filters.repo = !state.filters.repo;
+        loadMessages();
+      });
+    }
+
+    const markAllBtn = $("btn-mark-all-read");
+    if (markAllBtn) {
+      markAllBtn.addEventListener("click", markAllRead);
+    }
 
     $("btn-clear-filters").addEventListener("click", clearMailFilters);
 

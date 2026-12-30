@@ -328,6 +328,7 @@ def handle_v1_request(
         if tail == ["messages"] and method in ("GET", "HEAD"):
             agent = _resolve_agent_for_mailbox(_query_str(qs, "agent"), default_agent, box)
             view = _query_str(qs, "view", "all") or "all"
+            scope = _query_str(qs, "scope", "mine") or "mine"
             unread = _query_bool(qs, "unread", default=False)
             after = _query_str(qs, "after")
             q = _query_str(qs, "q")
@@ -339,6 +340,7 @@ def handle_v1_request(
                 unread=unread,
                 q=q,
                 limit=0,
+                scope=scope,
             )
             msgs = _filter_after_cursor(store, listed["messages"], after)
             if limit > 0:
@@ -452,6 +454,25 @@ def handle_v1_request(
             note = _body_str(body, "note", "")
             res = contact_notes.set_note(mailbox_id, addr, alias=alias, note=note)
             return HTTPStatus.OK, res
+
+        # POST /api/v1/mailboxes/<mailbox>/mark-all-read
+        if tail == ["mark-all-read"] and method == "POST":
+            from .web import mark_all_read
+
+            body = handler._read_json_body(allow_empty=True)
+            agent = _resolve_agent_for_mailbox(
+                _body_optional_str(body, "agent"), default_agent, box
+            )
+            res = mark_all_read(store, agent)
+            if box is None:
+                server.api._invalidate_overview_cache()
+            return HTTPStatus.OK, {
+                "mailbox": mailbox_id,
+                "agent": agent,
+                "updated": res["updated"],
+                "updated_ids": res["updated_ids"],
+                "revision": revision(server.store),
+            }
 
         # POST /api/v1/mailboxes/<mailbox>/sync
         if tail == ["sync"] and method == "POST":

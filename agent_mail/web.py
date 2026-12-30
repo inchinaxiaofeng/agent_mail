@@ -42,6 +42,7 @@ MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 ATTENTION_TYPES: Set[str] = {"blocker", "question", "review.request"}
 VALID_VIEWS: Tuple[str, ...] = ("all", "inbox", "attention", "sent", "archived")
+VALID_SCOPES: Tuple[str, ...] = ("mine", "repo")
 
 STATIC_MIME_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -377,15 +378,51 @@ def _is_addressed_to(msg: Message, agent_id: str, agent_plans: Set[str]) -> bool
     return False
 
 
+def _is_team_relevant(msg: Message, agent_id: str, agent_plans: Set[str]) -> bool:
+    """Whether a message belongs in agent_id's default 'all' view.
+
+    For local internal mailboxes (no '@' in agent_id), all workspace messages
+    are relevant. For team mailboxes (<name>@<user>), scope to messages sent by
+    or addressed to agent_id; for the human owner (human@<user>), also include
+    messages involving their own local agents (<agent>@<user>), while excluding
+    unrelated third-party peer-to-peer conversations.
+    """
+    if "@" not in agent_id:
+        return True
+    if msg.from_agent == agent_id or _is_addressed_to(msg, agent_id, agent_plans):
+        return True
+    if agent_id.startswith("human@"):
+        owner_user = agent_id.split("@", 1)[1]
+        user_suffix = "@" + owner_user
+        if msg.from_agent.endswith(user_suffix):
+            return True
+        for recipient in (*msg.to, *msg.cc):
+            if recipient.endswith(user_suffix) or recipient in (
+                "all@all",
+                "agents@all",
+                "human@all",
+            ):
+                return True
+            if recipient.startswith("#") and any(
+                ref.startswith("amail:member:") and ref.endswith(user_suffix)
+                for ref in msg.refs
+            ):
+                return True
+    return False
+
+
 def _message_flags(
     msg: Message,
     agent_id: str,
     read_ids: Set[str],
     acked_ids: Set[str],
     archived_ids: Set[str],
+    *,
+    addressed: Optional[bool] = None,
 ) -> Tuple[bool, bool, bool]:
-    if msg.from_agent == agent_id and not any(
-        _recipient_matches_agent(r, agent_id) for r in msg.to
+    if addressed is False or (
+        msg.from_agent == agent_id
+        and not any(_recipient_matches_agent(r, agent_id) for r in msg.to)
     ):
         is_read = True
     else:
@@ -473,17 +510,56 @@ def _mail_counts(store, agent_id, messages, replies):
     plans = store._plan_ids_for_agent(agent_id)
     resolved = store._resolved_reviews(agent_id, messages)
     unread = attention = pending_ack = 0
+    total_messages = 0
     for msg in messages:
+        if _is_team_relevant(msg, agent_id, plans):
+            total_messages += 1
         if msg.id in archived or not _is_addressed_to(msg, agent_id, plans):
             continue
-        seen, done, _ = _message_flags(msg, agent_id, read, acked, archived)
+        seen, done, _ = _message_flags(msg, agent_id, read, acked, archived, addressed=True)
         unread += int(not seen)
         if replies.is_replied(msg, agent_id):
             pending_ack += int(not done)
         elif msg.id not in resolved and (not seen or (not done and (msg.expects_reply or msg.type in ATTENTION_TYPES))):
             attention += 1
     return {"unread": unread, "attention": attention, "awaiting_ack": pending_ack,
-            "total_messages": len(messages)}
+            "total_messages": total_messages}
+
+
+def mark_all_read(store: MailStore, agent_id: str) -> Dict[str, Any]:
+    """Atomically mark all unread unarchived messages addressed to agent_id as read."""
+    clean_agent = store._validate_agent_id(agent_id)
+    read_ids, acked_ids, archived_ids = store._load_merged_cursor(clean_agent)
+    agent_plans = store._plan_ids_for_agent(clean_agent)
+    unread_ids: List[str] = []
+    for msg in store._iter_messages(reverse=False):
+        if msg.id in archived_ids or not _is_addressed_to(msg, clean_agent, agent_plans):
+            continue
+        is_read, _is_acked, _is_archived = _message_flags(
+            msg, clean_agent, read_ids, acked_ids, archived_ids, addressed=True
+        )
+        if not is_read:
+            unread_ids.append(msg.id)
+    if not unread_ids:
+        return {
+            "agent_id": clean_agent,
+            "updated": 0,
+            "updated_ids": [],
+            "cursor": None,
+        }
+    cursor = store.mark_messages(
+        agent_id=clean_agent,
+        msg_ids=unread_ids,
+        read=True,
+        ack=False,
+        archive=False,
+    )
+    return {
+        "agent_id": clean_agent,
+        "updated": len(cursor["updated_ids"]),
+        "updated_ids": cursor["updated_ids"],
+        "cursor": cursor,
+    }
 
 
 class AgentMailWebAPI:
@@ -564,12 +640,18 @@ class AgentMailWebAPI:
         from_agent: Optional[str] = None,
         q: Optional[str] = None,
         limit: int = 100,
+        scope: str = "mine",
     ) -> Dict[str, Any]:
         agent_id = self._resolve_agent(agent)
         clean_view = (view or "all").strip().lower()
         if clean_view not in VALID_VIEWS:
             raise ValidationError(
                 f"Invalid view {view!r}; expected one of {', '.join(VALID_VIEWS)}"
+            )
+        clean_scope = (scope or "mine").strip().lower()
+        if clean_scope not in VALID_SCOPES:
+            raise ValidationError(
+                f"Invalid scope {scope!r}; expected one of {', '.join(VALID_SCOPES)}"
             )
         if msg_type is not None and msg_type not in MESSAGE_TYPES:
             raise ValidationError(
@@ -599,15 +681,18 @@ class AgentMailWebAPI:
             if from_agent and msg.from_agent != from_agent:
                 continue
 
+            addressed = _is_addressed_to(msg, agent_id, agent_plans)
             is_read, is_acked, is_archived = _message_flags(
-                msg, agent_id, read_ids, acked_ids, archived_ids
+                msg, agent_id, read_ids, acked_ids, archived_ids, addressed=addressed
             )
 
             if clean_view == "all":
                 if is_archived:
                     continue
+                if clean_scope != "repo" and not _is_team_relevant(msg, agent_id, agent_plans):
+                    continue
             elif clean_view == "inbox":
-                if is_archived or not _is_addressed_to(msg, agent_id, agent_plans):
+                if is_archived or not addressed:
                     continue
             elif clean_view == "attention":
                 if msg.id in resolved or not _needs_attention(msg, agent_id, agent_plans, is_read, is_acked, is_archived, reply_lookup):
@@ -731,6 +816,12 @@ class AgentMailWebAPI:
 
     def update_message_state(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = self._resolve_agent(_body_optional_str(payload, "agent"))
+        action = (_body_optional_str(payload, "action") or "").lower()
+        raw_ids = payload.get("msg_ids") if "msg_ids" in payload else payload.get("ids")
+        if action in ("mark_all_read", "mark-all-read") or raw_ids == ["*"]:
+            result = mark_all_read(self.store, agent_id)
+            self._invalidate_overview_cache()
+            return result
         msg_ids = _body_str_list(payload, "msg_ids")
         if msg_ids is None:
             raise ValidationError("msg_ids is required")
@@ -749,6 +840,7 @@ class AgentMailWebAPI:
             force=force,
             reason=reason,
         )
+        self._invalidate_overview_cache()
         return {"cursor": cursor}
 
     def get_thread(
@@ -1323,6 +1415,7 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 from_agent=_query_str(qs, "from"),
                 q=_query_str(qs, "q"),
                 limit=_query_int(qs, "limit", default=100, minimum=0),
+                scope=_query_str(qs, "scope", "mine") or "mine",
             )
 
         # GET /api/messages/<msg_id>

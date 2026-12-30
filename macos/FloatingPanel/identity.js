@@ -94,8 +94,8 @@
             typeof payload.target === 'string' && payload.op !== 'list')) &&
           ['list','signals','subscribe','unsubscribe'].includes(payload.op)) :
         url.pathname === '/api/mailboxes' ?
-        (controls || (canMount && ['discover','mount'].includes(payload.action)) || (payload.action === 'list' && payload.store_id === 'all') ||
-          (registered && (['list','thread','quarantine','mark','sync'].includes(payload.action) ||
+        (controls || (canMount && ['discover','mount'].includes(payload.action)) || (['list','mark-all-read'].includes(payload.action) && payload.store_id === 'all') ||
+          (registered && (['list','thread','quarantine','mark','mark-all-read','sync'].includes(payload.action) ||
             (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
             (owner && payload.action === 'hub-settings' && payload.identity === box.me &&
               payload.repository === box.repository && payload.levels &&

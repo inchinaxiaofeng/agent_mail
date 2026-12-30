@@ -104,7 +104,7 @@ function createMailboxes(api, onSelect, onMount) {
       return result;
     },
     request(id, action, args = {}) {
-      if ((id === "internal" && action !== "contact-note") || (id === "all" && action !== "list"))
+      if ((id === "internal" && action !== "contact-note") || (id === "all" && !["list", "mark-all-read"].includes(action)))
         throw Error("请选择目标邮箱");
       const ctx = id === "all" || id === "internal" || ["mount", "discover"].includes(action) ? null : mb.context(id);
       if (ctx?.observe && ["send", "register-agent", "group", "update-profile"].includes(action)) throw Error("本机只读");
