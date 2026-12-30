@@ -21,8 +21,8 @@ android {
         applicationId = "com.agentmail.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.9.18"
+        versionCode = 40
+        versionName = "1.9.19"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
