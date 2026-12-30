@@ -76,7 +76,7 @@ def is_broadcast_for(msg, identity):
 
 
 def profile(username, specs, *, display_name="", bio=""):
-    check(address("human@" + username), "Invalid GitHub username")
+    check(address("human@" + username), "Invalid team username")
     clean_display_name = _clean_profile_text(display_name, "display_name", MAX_DISPLAY_NAME)
     clean_bio = _clean_profile_text(bio, "bio", MAX_BIO)
     agents = []

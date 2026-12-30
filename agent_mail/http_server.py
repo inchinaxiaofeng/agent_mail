@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, team
+from . import __version__, channels as ch, team
 from .frontmatter import dump_frontmatter, parse_frontmatter
 from .ids import generate_id
 from .models import (
@@ -41,12 +42,19 @@ FENCE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 CHAT_API_VERSION = "v1"
 CHAT_CAPABILITIES = [
     "mailboxes",
+    "create_mailbox",
     "messages",
     "threads",
+    "channels",
     "contacts",
+    "contact_notes",
+    "profile",
+    "mark_all_read",
     "events_poll",
     "events_sse",
 ]
+VALID_STATE_ACTIONS = ("read", "unread", "archive", "unarchive", "ack")
+ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 VALID_CHAT_VIEWS = ("all", "inbox", "attention", "sent", "archived")
 SERVER_UI_PATH = Path(__file__).resolve().parent / "static" / "server.html"
 
@@ -85,6 +93,40 @@ CREATE TABLE IF NOT EXISTS fences (
     value_json TEXT NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (store_id, fence_key)
+);
+CREATE TABLE IF NOT EXISTS channels (
+    store_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (store_id, name)
+);
+CREATE TABLE IF NOT EXISTS profiles (
+    store_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (store_id, username)
+);
+CREATE TABLE IF NOT EXISTS contact_notes (
+    store_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    address TEXT NOT NULL,
+    alias TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (store_id, owner, address)
+);
+CREATE TABLE IF NOT EXISTS read_cursors (
+    store_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    read_at REAL,
+    archived_at REAL,
+    acked_at REAL,
+    PRIMARY KEY (store_id, agent, msg_id)
 );
 """
 
@@ -678,39 +720,207 @@ class MailboxDatabase:
 
     # --- Unified Chat API (/api/v1/*) data layer ---
 
-    def list_stores(self) -> List[Dict[str, Any]]:
+    def _require_store(self, store_id: str) -> sqlite3.Row:
+        row = self._conn().execute(
+            "SELECT store_id, manifest_bytes, head_seq, store_generation, membership_version "
+            "FROM stores WHERE store_id = ?",
+            (store_id,),
+        ).fetchone()
+        if row is None:
+            raise StoreNotFoundError("Store not found")
+        return row
+
+    def _cursor_map(self, store_id: str, agent: str) -> Dict[str, Dict[str, bool]]:
+        rows = self._conn().execute(
+            "SELECT msg_id, read_at, archived_at, acked_at FROM read_cursors "
+            "WHERE store_id = ? AND agent = ?",
+            (store_id, agent),
+        ).fetchall()
+        return {
+            str(r["msg_id"]): {
+                "read": r["read_at"] is not None,
+                "archived": r["archived_at"] is not None,
+                "acked": r["acked_at"] is not None,
+            }
+            for r in rows
+        }
+
+    def _contact_notes_map(self, store_id: str, owner: str) -> Dict[str, Dict[str, str]]:
+        rows = self._conn().execute(
+            "SELECT address, alias, note FROM contact_notes "
+            "WHERE store_id = ? AND owner = ?",
+            (store_id, owner),
+        ).fetchall()
+        return {
+            str(r["address"]): {
+                "alias": str(r["alias"] or ""),
+                "note": str(r["note"] or ""),
+            }
+            for r in rows
+        }
+
+    def _profiles_map(self, store_id: str) -> Dict[str, Dict[str, str]]:
+        rows = self._conn().execute(
+            "SELECT username, display_name, bio, updated_at FROM profiles "
+            "WHERE store_id = ?",
+            (store_id,),
+        ).fetchall()
+        return {
+            str(r["username"]): {
+                "display_name": str(r["display_name"] or ""),
+                "bio": str(r["bio"] or ""),
+                "updated_at": _iso_from_epoch(float(r["updated_at"])),
+            }
+            for r in rows
+        }
+
+    def _extra_channels(self, store_id: str) -> List[Dict[str, Any]]:
+        rows = self._conn().execute(
+            "SELECT name, description, created_by, created_at FROM channels "
+            "WHERE store_id = ? ORDER BY name ASC",
+            (store_id,),
+        ).fetchall()
+        return [
+            {
+                "name": str(r["name"]),
+                "description": str(r["description"] or ""),
+                "created_by": str(r["created_by"] or ""),
+                "created_at": _iso_from_epoch(float(r["created_at"])),
+            }
+            for r in rows
+        ]
+
+    def _directory_state(self, entries: List[Tuple[int, Message, Dict[str, Any]]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        messages = [msg for _seq, msg, _ in entries]
+        users: Dict[str, Any] = {}
+        groups: Dict[str, Any] = {}
+        owners: Dict[str, str] = {}
+        for m in sorted(messages, key=lambda item: item.id):
+            if team.DIRECTORY not in m.refs:
+                continue
+            try:
+                row, kind = team.directory_entry(m, users, owners)
+            except Exception:  # noqa: BLE001
+                continue
+            if kind == "profile":
+                users[row["username"]] = row
+            else:
+                groups[row["name"]] = row
+        return users, groups
+
+    def create_mailbox(self, data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        if not isinstance(data, dict):
+            raise StoreBadRequestError("Expected JSON object")
+        raw_store_id = str(data.get("store_id") or "").strip().upper()
+        store_id = raw_store_id or generate_id()
+        if not STORE_ID_RE.fullmatch(store_id):
+            raise StoreBadRequestError("Invalid store_id (expected 26-char ULID)")
+        raw_alias = str(data.get("alias") or "").strip().lower()
+        if raw_alias and not ALIAS_RE.fullmatch(raw_alias):
+            raise StoreBadRequestError("alias must match [a-z][a-z0-9_-]{0,39}")
+        alias = raw_alias or store_id
+        kind = str(data.get("kind") or "team").strip().lower()
+        if kind not in ("team", "remote"):
+            raise StoreBadRequestError("kind must be 'team' or 'remote'")
+        description = str(data.get("description") or "").strip()
+        if len(description) > 200:
+            raise StoreBadRequestError("description must be <= 200 characters")
+        repo_id = str(int(hashlib.sha256(store_id.encode("utf-8")).hexdigest()[:12], 16))
+        manifest: Dict[str, Any] = {
+            "external": True,
+            "store_id": store_id,
+            "alias": alias,
+            "team": kind == "team",
+            "addressing": team.MODE,
+            "repository_id": repo_id,
+        }
+        if description:
+            manifest["description"] = description
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        status, boot = self.bootstrap(store_id, manifest_bytes)
+        mailbox = {
+            "id": store_id,
+            "store_id": store_id,
+            "alias": alias,
+            "kind": kind,
+            "transport": "http-sqlite",
+            "description": description,
+            "repository_id": repo_id,
+            "head": boot["head"],
+            "store_generation": boot["store_generation"],
+            "membership_version": boot["membership_version"],
+            "total": 0,
+            "unread": 0,
+            "attention": 0,
+        }
+        return status, {"mailbox": mailbox, "manifest": manifest, "status": boot["status"]}
+
+    def list_stores(self, agent: Optional[str] = None) -> List[Dict[str, Any]]:
         conn = self._conn()
+        viewer = (agent or "human").strip() or "human"
         rows = conn.execute(
-            "SELECT s.store_id, s.manifest_bytes, s.head_seq, s.store_generation, "
-            "s.membership_version, s.created_at, COUNT(e.seq) AS msg_count "
-            "FROM stores s LEFT JOIN events e ON s.store_id = e.store_id "
-            "GROUP BY s.store_id ORDER BY s.created_at ASC, s.store_id ASC"
+            "SELECT store_id, manifest_bytes, head_seq, store_generation, "
+            "membership_version, created_at FROM stores "
+            "ORDER BY created_at ASC, store_id ASC"
         ).fetchall()
         items: List[Dict[str, Any]] = []
         for r in rows:
             sid = str(r["store_id"])
             alias = sid
             kind = "remote"
+            description = ""
             try:
                 manifest = json.loads(bytes(r["manifest_bytes"]).decode("utf-8"))
                 if isinstance(manifest, dict):
                     alias = str(manifest.get("alias") or manifest.get("name") or sid)
+                    description = str(manifest.get("description") or "")
                     if manifest.get("team"):
                         kind = "team"
             except (UnicodeDecodeError, ValueError):
                 pass
+            _head, entries = self._load_store_messages(sid)
+            cursors = self._cursor_map(sid, viewer)
+            replied_by: Dict[str, set[str]] = {}
+            for _seq, msg, _norm in entries:
+                if msg.reply_to:
+                    replied_by.setdefault(msg.reply_to, set()).add(msg.from_agent)
+            total = 0
+            unread = 0
+            attention = 0
+            for _seq, msg, _norm in entries:
+                if ch.is_directory_message(msg.refs):
+                    continue
+                total += 1
+                st = cursors.get(msg.id) or {}
+                is_archived = bool(st.get("archived"))
+                is_read = bool(st.get("read"))
+                if is_archived:
+                    continue
+                if msg.from_agent != viewer and not is_read:
+                    unread += 1
+                needs_reply = bool(msg.expects_reply or msg.type in REPLY_REQUIRED_TYPES)
+                if (
+                    needs_reply
+                    and msg.from_agent != viewer
+                    and viewer not in replied_by.get(msg.id, set())
+                    and not st.get("acked")
+                    and _matches_agent(msg.to + msg.cc, viewer)
+                ):
+                    attention += 1
             items.append(
                 {
                     "id": sid,
                     "store_id": sid,
                     "alias": alias,
                     "kind": kind,
+                    "transport": "http-sqlite",
+                    "description": description,
                     "head": str(r["head_seq"]),
                     "store_generation": str(r["store_generation"]),
                     "membership_version": int(r["membership_version"]),
-                    "total": int(r["msg_count"]),
-                    "unread": 0,
-                    "attention": 0,
+                    "total": total,
+                    "unread": unread,
+                    "attention": attention,
                     "created_at": r["created_at"],
                 }
             )
@@ -783,6 +993,9 @@ class MailboxDatabase:
         *,
         agent: Optional[str] = None,
         view: str = "all",
+        unread: bool = False,
+        channel: Optional[str] = None,
+        exclude_directory: bool = False,
         after: Optional[str] = None,
         q: Optional[str] = None,
         limit: int = 100,
@@ -795,13 +1008,30 @@ class MailboxDatabase:
         if limit < 0:
             raise StoreBadRequestError("Query parameter 'limit' must be >= 0")
 
+        target_channel: Optional[str] = None
+        if channel and channel.strip():
+            try:
+                target_channel = ch.normalize_channel_name(channel)
+            except Exception as exc:
+                raise StoreBadRequestError(str(exc)) from exc
+
         head_seq, entries = self._load_store_messages(store_id)
+        viewer = (agent or "").strip() or "human"
+        cursors = self._cursor_map(store_id, viewer)
         thread_counts: Dict[str, int] = {}
         replied_by: Dict[str, set[str]] = {}
+        thread_channels: Dict[str, Optional[str]] = {}
         after_seq: Optional[int] = None
         for seq, msg, _ in entries:
             tid = msg.thread_id or msg.id
-            thread_counts[tid] = thread_counts.get(tid, 0) + 1
+            if not ch.is_directory_message(msg.refs):
+                thread_counts[tid] = thread_counts.get(tid, 0) + 1
+                if not msg.reply_to or tid not in thread_channels:
+                    ch_slug = ch.message_channel(msg.to, msg.refs)
+                    if not msg.reply_to:
+                        thread_channels[tid] = ch_slug
+                    elif tid not in thread_channels:
+                        thread_channels[tid] = ch_slug
             if msg.reply_to:
                 replied_by.setdefault(msg.reply_to, set()).add(msg.from_agent)
             if after and msg.id == after:
@@ -813,6 +1043,9 @@ class MailboxDatabase:
         matched: List[Dict[str, Any]] = []
         total = 0
         for seq, msg, normalized in reversed(entries):
+            is_dir = ch.is_directory_message(msg.refs)
+            if exclude_directory and is_dir:
+                continue
             if after:
                 if after_seq is not None:
                     if seq <= after_seq:
@@ -820,13 +1053,29 @@ class MailboxDatabase:
                 elif msg.id <= after:
                     continue
 
+            cur = cursors.get(msg.id) or {}
+            is_read = bool(cur.get("read"))
+            is_archived = bool(cur.get("archived"))
+            is_acked = bool(cur.get("acked"))
+
+            if unread and (is_read or is_dir or is_archived or msg.from_agent == viewer):
+                continue
+
+            tid = msg.thread_id or msg.id
+            if target_channel is not None and thread_channels.get(tid) != target_channel:
+                continue
+
             if clean_view == "inbox":
+                if is_archived or is_dir:
+                    continue
                 if clean_agent and not _matches_agent(msg.to + msg.cc, clean_agent):
                     continue
             elif clean_view == "sent":
                 if clean_agent and msg.from_agent != clean_agent:
                     continue
             elif clean_view == "attention":
+                if is_archived or is_dir or is_acked:
+                    continue
                 needs_reply = bool(msg.expects_reply or msg.type in REPLY_REQUIRED_TYPES)
                 if not needs_reply:
                     continue
@@ -838,7 +1087,8 @@ class MailboxDatabase:
                     if clean_agent in replied_by.get(msg.id, set()):
                         continue
             elif clean_view == "archived":
-                continue
+                if not is_archived:
+                    continue
 
             if q_lower and not _matches_query(msg, q_lower):
                 continue
@@ -846,7 +1096,11 @@ class MailboxDatabase:
             total += 1
             if limit == 0 or len(matched) < limit:
                 item = dict(normalized)
-                item["reply_count"] = thread_counts.get(msg.thread_id or msg.id, 1)
+                item["reply_count"] = thread_counts.get(tid, 1)
+                item["read"] = is_read
+                item["archived"] = is_archived
+                item["acked"] = is_acked
+                item["channel"] = thread_channels.get(tid)
                 matched.append(item)
 
         next_cursor = matched[0]["id"] if matched else after
@@ -860,53 +1114,388 @@ class MailboxDatabase:
             "revision": str(head_seq),
         }
 
-    def get_chat_thread(self, store_id: str, thread_id: str) -> Dict[str, Any]:
+    def get_chat_thread(
+        self,
+        store_id: str,
+        thread_id: str,
+        *,
+        agent: Optional[str] = None,
+        mark_read: bool = False,
+    ) -> Dict[str, Any]:
         _head_seq, entries = self._load_store_messages(store_id)
-        msgs = [
-            normalized
+        viewer = (agent or "").strip() or "human"
+        matched_msgs = [
+            (msg, normalized)
             for _seq, msg, normalized in entries
             if (msg.thread_id or msg.id) == thread_id or msg.id == thread_id
         ]
-        if not msgs:
+        if not matched_msgs:
             raise StoreNotFoundError(f"Thread not found: {thread_id}")
+        if mark_read:
+            now = time.time()
+            conn = self._conn()
+            with self._write_lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for msg, _norm in matched_msgs:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO read_cursors (store_id, agent, msg_id, read_at) "
+                            "VALUES (?, ?, ?, ?)",
+                            (store_id, viewer, msg.id, now),
+                        )
+                        conn.execute(
+                            "UPDATE read_cursors SET read_at = COALESCE(read_at, ?) "
+                            "WHERE store_id = ? AND agent = ? AND msg_id = ?",
+                            (now, store_id, viewer, msg.id),
+                        )
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+        cursors = self._cursor_map(store_id, viewer)
+        msgs: List[Dict[str, Any]] = []
+        for msg, normalized in matched_msgs:
+            cur = cursors.get(msg.id) or {}
+            item = dict(normalized)
+            item["read"] = bool(cur.get("read"))
+            item["archived"] = bool(cur.get("archived"))
+            item["acked"] = bool(cur.get("acked"))
+            msgs.append(item)
+        root = next((m for m in matched_msgs if not m[0].reply_to), matched_msgs[0])[0]
         return {
             "mailbox": store_id,
             "thread_id": thread_id,
+            "channel": ch.message_channel(root.to, root.refs),
             "messages": msgs,
             "count": len(msgs),
         }
 
-    def list_chat_contacts(self, store_id: str) -> Dict[str, Any]:
+    def update_message_state(
+        self, store_id: str, agent: str, msg_id: str, action: str
+    ) -> Dict[str, Any]:
+        clean_action = (action or "").strip().lower()
+        if clean_action not in VALID_STATE_ACTIONS:
+            raise StoreBadRequestError(
+                f"Invalid state action {action!r}; expected one of {', '.join(VALID_STATE_ACTIONS)}"
+            )
+        viewer = (agent or "").strip() or "human"
+        self._require_store(store_id)
+        exists = self._conn().execute(
+            "SELECT 1 FROM events WHERE store_id = ? AND path = ?",
+            (store_id, f"messages/{msg_id}.md"),
+        ).fetchone()
+        if exists is None:
+            _head, entries = self._load_store_messages(store_id)
+            if not any(msg.id == msg_id for _s, msg, _n in entries):
+                raise StoreNotFoundError(f"Message not found: {msg_id}")
+        now = time.time()
+        conn = self._conn()
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT read_at, archived_at, acked_at FROM read_cursors "
+                    "WHERE store_id = ? AND agent = ? AND msg_id = ?",
+                    (store_id, viewer, msg_id),
+                ).fetchone()
+                read_at = row["read_at"] if row else None
+                archived_at = row["archived_at"] if row else None
+                acked_at = row["acked_at"] if row else None
+                if clean_action == "read":
+                    read_at = read_at or now
+                elif clean_action == "unread":
+                    read_at = None
+                elif clean_action == "archive":
+                    read_at = read_at or now
+                    archived_at = now
+                elif clean_action == "unarchive":
+                    archived_at = None
+                elif clean_action == "ack":
+                    read_at = read_at or now
+                    acked_at = now
+                conn.execute(
+                    "INSERT OR REPLACE INTO read_cursors (store_id, agent, msg_id, read_at, archived_at, acked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (store_id, viewer, msg_id, read_at, archived_at, acked_at),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return {
+            "agent_id": viewer,
+            "updated_ids": [msg_id],
+            "read": read_at is not None,
+            "archive": archived_at is not None,
+            "ack": acked_at is not None,
+            "updated_at": _iso_from_epoch(now),
+        }
+
+    def mark_all_read(self, store_id: str, agent: str) -> Dict[str, Any]:
+        viewer = (agent or "").strip() or "human"
+        head_seq, entries = self._load_store_messages(store_id)
+        cursors = self._cursor_map(store_id, viewer)
+        to_mark = [
+            msg.id
+            for _seq, msg, _norm in entries
+            if not ch.is_directory_message(msg.refs)
+            and not (cursors.get(msg.id) or {}).get("read")
+        ]
+        if to_mark:
+            now = time.time()
+            conn = self._conn()
+            with self._write_lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO read_cursors (store_id, agent, msg_id, read_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        [(store_id, viewer, mid, now) for mid in to_mark],
+                    )
+                    conn.executemany(
+                        "UPDATE read_cursors SET read_at = COALESCE(read_at, ?) "
+                        "WHERE store_id = ? AND agent = ? AND msg_id = ?",
+                        [(now, store_id, viewer, mid) for mid in to_mark],
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+        return {
+            "mailbox": store_id,
+            "agent": viewer,
+            "updated": len(to_mark),
+            "updated_ids": to_mark,
+            "revision": str(head_seq),
+        }
+
+    def get_profile(self, store_id: str, agent: str) -> Dict[str, Any]:
+        _head, entries = self._load_store_messages(store_id)
+        users, _groups = self._directory_state(entries)
+        clean_agent = (agent or "human").strip() or "human"
+        username = clean_agent.split("@", 1)[1] if "@" in clean_agent else clean_agent
+        signed = users.get(username) or {}
+        override = self._profiles_map(store_id).get(username) or {}
+        return {
+            "mailbox": store_id,
+            "agent": clean_agent,
+            "username": username,
+            "display_name": override.get("display_name", signed.get("display_name", "")),
+            "bio": override.get("bio", signed.get("bio", "")),
+            "updated_at": override.get("updated_at", ""),
+        }
+
+    def set_profile(
+        self,
+        store_id: str,
+        agent: str,
+        *,
+        display_name: Optional[str] = None,
+        bio: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        self._require_store(store_id)
+        if display_name is None and bio is None:
+            raise StoreBadRequestError("Provide display_name or bio")
+        clean_agent = (agent or "human").strip() or "human"
+        username = clean_agent.split("@", 1)[1] if "@" in clean_agent else clean_agent
+        existing = self.get_profile(store_id, clean_agent)
+        try:
+            clean_name = (
+                existing["display_name"]
+                if display_name is None
+                else team._clean_profile_text(display_name, "display_name", team.MAX_DISPLAY_NAME)
+            )
+            clean_bio = (
+                existing["bio"]
+                if bio is None
+                else team._clean_profile_text(bio, "bio", team.MAX_BIO)
+            )
+        except Exception as exc:
+            raise StoreBadRequestError(str(exc)) from exc
+        now = time.time()
+        conn = self._conn()
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO profiles (store_id, username, display_name, bio, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (store_id, username, clean_name, clean_bio, now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return {
+            "mailbox": store_id,
+            "agent": clean_agent,
+            "username": username,
+            "display_name": clean_name,
+            "bio": clean_bio,
+            "updated_at": _iso_from_epoch(now),
+        }
+
+    def set_contact_note(
+        self,
+        store_id: str,
+        owner: str,
+        address: str,
+        *,
+        alias: str = "",
+        note: str = "",
+    ) -> Dict[str, Any]:
+        self._require_store(store_id)
+        clean_owner = (owner or "human").strip() or "human"
+        clean_addr = (address or "").strip()
+        if not clean_addr:
+            raise StoreBadRequestError("Missing contact address")
+        try:
+            clean_alias = team._clean_profile_text(alias, "alias", 100)
+            clean_note = team._clean_profile_text(note, "note", 500)
+        except Exception as exc:
+            raise StoreBadRequestError(str(exc)) from exc
+        conn = self._conn()
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not clean_alias and not clean_note:
+                    conn.execute(
+                        "DELETE FROM contact_notes WHERE store_id = ? AND owner = ? AND address = ?",
+                        (store_id, clean_owner, clean_addr),
+                    )
+                    conn.execute("COMMIT")
+                    return {
+                        "mailbox": store_id,
+                        "owner": clean_owner,
+                        "address": clean_addr,
+                        "alias": "",
+                        "note": "",
+                        "deleted": True,
+                    }
+                conn.execute(
+                    "INSERT OR REPLACE INTO contact_notes (store_id, owner, address, alias, note, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (store_id, clean_owner, clean_addr, clean_alias, clean_note, time.time()),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return {
+            "mailbox": store_id,
+            "owner": clean_owner,
+            "address": clean_addr,
+            "alias": clean_alias,
+            "note": clean_note,
+            "deleted": False,
+        }
+
+    def list_channels(self, store_id: str) -> Dict[str, Any]:
+        _head, entries = self._load_store_messages(store_id)
+        _users, groups = self._directory_state(entries)
+        normalized = [norm for _seq, _msg, norm in entries]
+        extra = self._extra_channels(store_id)
+        items = ch.build_channels(normalized, extra_channels=extra, groups=groups.values())
+        return {"mailbox": store_id, "channels": items}
+
+    def create_channel(
+        self,
+        store_id: str,
+        name: str,
+        *,
+        description: str = "",
+        created_by: str = "human",
+    ) -> Tuple[int, Dict[str, Any]]:
+        self._require_store(store_id)
+        try:
+            slug = ch.normalize_channel_name(name, allow_default=False)
+        except Exception as exc:
+            raise StoreBadRequestError(str(exc)) from exc
+        clean_desc = str(description or "").strip()
+        if len(clean_desc) > 200:
+            raise StoreBadRequestError("description must be <= 200 characters")
+        clean_by = str(created_by or "human").strip() or "human"
+        now = time.time()
+        conn = self._conn()
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT created_at, created_by FROM channels WHERE store_id = ? AND name = ?",
+                    (store_id, slug),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO channels (store_id, name, description, created_by, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (store_id, slug, clean_desc, clean_by, now),
+                    )
+                    status = HTTPStatus.CREATED
+                else:
+                    conn.execute(
+                        "UPDATE channels SET description = ? WHERE store_id = ? AND name = ?",
+                        (clean_desc, store_id, slug),
+                    )
+                    clean_by = str(existing["created_by"] or clean_by)
+                    status = HTTPStatus.OK
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return status, {
+            "mailbox": store_id,
+            "channel": {
+                "name": slug,
+                "target": f"#{slug}",
+                "kind": "channel",
+                "description": clean_desc,
+                "created_by": clean_by,
+                "created_at": _iso_from_epoch(now),
+            },
+        }
+
+    def get_channel_threads(self, store_id: str, channel_name: str) -> Dict[str, Any]:
+        _head, entries = self._load_store_messages(store_id)
+        normalized = [norm for _seq, _msg, norm in entries]
+        try:
+            slug = ch.normalize_channel_name(channel_name)
+        except Exception as exc:
+            raise StoreBadRequestError(str(exc)) from exc
+        threads = ch.list_channel_threads(normalized, slug)
+        return {"mailbox": store_id, "channel": slug, "threads": threads, "count": len(threads)}
+
+    def list_chat_contacts(self, store_id: str, owner: str = "human") -> Dict[str, Any]:
         _head_seq, entries = self._load_store_messages(store_id)
         messages = [msg for _seq, msg, _ in entries]
-        users: Dict[str, Any] = {}
-        groups: Dict[str, Any] = {}
-        owners: Dict[str, str] = {}
-        for m in sorted(messages, key=lambda item: item.id):
-            if team.DIRECTORY not in m.refs:
-                continue
-            try:
-                row, kind = team.directory_entry(m, users, owners)
-            except Exception:  # noqa: BLE001
-                continue
-            if kind == "profile":
-                users[row["username"]] = row
-            else:
-                groups[row["name"]] = row
+        users, groups = self._directory_state(entries)
+        profile_overrides = self._profiles_map(store_id)
+        scope_notes = self._contact_notes_map(store_id, (owner or "human").strip() or "human")
         contacts_map: Dict[str, Dict[str, Any]] = {}
         members: List[Dict[str, Any]] = []
+        seen_users = set()
         for username, row in sorted(users.items()):
-            display_name = row.get("display_name", "")
-            bio = row.get("bio", "")
+            seen_users.add(username)
+            override = profile_overrides.get(username) or {}
+            display_name = override.get("display_name", row.get("display_name", ""))
+            bio = override.get("bio", row.get("bio", ""))
             agents_out: List[Dict[str, Any]] = []
             for ag in row.get("agents", []):
                 addr = f"{ag['name']}@{username}"
+                note_entry = scope_notes.get(addr) or {}
                 entry = dict(
                     ag,
                     address=addr,
                     username=username,
                     display_name=display_name,
                     bio=bio,
+                    local_alias=note_entry.get("alias", ""),
+                    local_note=note_entry.get("note", ""),
                     source="directory",
                 )
                 agents_out.append(entry)
@@ -920,6 +1509,18 @@ class MailboxDatabase:
                 }
             )
 
+        for username, override in sorted(profile_overrides.items()):
+            if username in seen_users:
+                continue
+            members.append(
+                {
+                    "username": username,
+                    "display_name": override.get("display_name", ""),
+                    "bio": override.get("bio", ""),
+                    "agents": [],
+                }
+            )
+
         for msg in messages:
             candidates = [msg.from_agent, *msg.to, *msg.cc]
             for raw_addr in candidates:
@@ -927,8 +1528,16 @@ class MailboxDatabase:
                 if not addr or addr.startswith("#") or addr == "all@all" or addr.startswith("all@"):
                     continue
                 if addr not in contacts_map:
+                    user_part = addr.split("@", 1)[1] if "@" in addr else addr
+                    override = profile_overrides.get(user_part) or {}
+                    note_entry = scope_notes.get(addr) or {}
                     contacts_map[addr] = {
                         "address": addr,
+                        "username": user_part,
+                        "display_name": override.get("display_name", ""),
+                        "bio": override.get("bio", ""),
+                        "local_alias": note_entry.get("alias", ""),
+                        "local_note": note_entry.get("note", ""),
                         "source": "messages",
                     }
 
@@ -937,6 +1546,7 @@ class MailboxDatabase:
             "contacts": list(contacts_map.values()),
             "members": members,
             "groups": list(groups.values()),
+            "contact_notes": scope_notes,
         }
 
     def create_chat_message(
@@ -1004,8 +1614,14 @@ class MailboxDatabase:
             raise StoreBadRequestError("Missing sender identity")
 
         recipients = _normalize_str_list(data.get("to"))
-        if not recipients:
-            raise StoreBadRequestError("Missing 'to' recipient")
+        raw_channel = data.get("channel")
+        if raw_channel is not None and str(raw_channel).strip():
+            try:
+                ch_slug = ch.normalize_channel_name(str(raw_channel))
+            except Exception as exc:
+                raise StoreBadRequestError(str(exc)) from exc
+            if not recipients:
+                recipients = ["all@all" if ch_slug == ch.DEFAULT_CHANNEL else f"#{ch_slug}"]
         cc = _normalize_str_list(data.get("cc"))
 
         body_val = data.get("body")
@@ -1040,6 +1656,14 @@ class MailboxDatabase:
                     if parent.subject.lower().startswith("re: ")
                     else f"Re: {parent.subject}"
                 )
+            if not recipients:
+                parent_ch = ch.message_channel(parent.to, parent.refs)
+                if parent_ch is not None and parent.to:
+                    recipients = list(parent.to)
+                else:
+                    recipients = [parent.from_agent]
+        if not recipients:
+            raise StoreBadRequestError("Missing 'to' recipient")
 
         msg_id = generate_id()
         if not thread_id:
@@ -1310,6 +1934,7 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "api_version": CHAT_API_VERSION,
                     "mode": "remote_server",
+                    "transport": "http-sqlite",
                     "auth_required": bool(getattr(self.server, "auth_token", None)),
                     "capabilities": list(CHAT_CAPABILITIES),
                 },
@@ -1323,10 +1948,11 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
         db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
         # GET /api/v1/mailboxes
         if parts == ["api", "v1", "mailboxes"]:
+            agent = self._query_str(query, "agent")
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "mailboxes": db.list_stores(),
+                    "mailboxes": db.list_stores(agent=agent),
                     "revision": str(db.global_head()),
                 },
                 head_only=head_only,
@@ -1376,6 +2002,9 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
             if tail == ["messages"]:
                 agent = self._query_str(query, "agent")
                 view = self._query_str(query, "view", "all") or "all"
+                unread = (self._query_str(query, "unread", "false") or "false").lower() in ("1", "true", "yes")
+                channel = self._query_str(query, "channel")
+                exclude_dir = (self._query_str(query, "exclude_directory", "false") or "false").lower() in ("1", "true", "yes")
                 after = self._query_str(query, "after")
                 q = self._query_str(query, "q")
                 limit_raw = self._query_str(query, "limit", "100") or "100"
@@ -1389,6 +2018,9 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                         store_id,
                         agent=agent,
                         view=view,
+                        unread=unread,
+                        channel=channel,
+                        exclude_directory=exclude_dir,
                         after=after,
                         q=q,
                         limit=limit,
@@ -1398,16 +2030,41 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                 return
             if len(tail) == 2 and tail[0] == "threads":
                 thread_id = tail[1]
+                agent = self._query_str(query, "agent")
+                mark_read = (self._query_str(query, "mark_read", "false") or "false").lower() in ("1", "true", "yes")
                 self._send_json(
                     HTTPStatus.OK,
-                    db.get_chat_thread(store_id, thread_id),
+                    db.get_chat_thread(store_id, thread_id, agent=agent, mark_read=mark_read),
+                    head_only=head_only,
+                )
+                return
+            if tail == ["channels"]:
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.list_channels(store_id),
+                    head_only=head_only,
+                )
+                return
+            if len(tail) == 3 and tail[0] == "channels" and tail[2] == "threads":
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.get_channel_threads(store_id, tail[1]),
+                    head_only=head_only,
+                )
+                return
+            if tail == ["profile"]:
+                agent = self._query_str(query, "agent", "human") or "human"
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.get_profile(store_id, agent),
                     head_only=head_only,
                 )
                 return
             if tail == ["contacts"]:
+                agent = self._query_str(query, "agent", "human") or "human"
                 self._send_json(
                     HTTPStatus.OK,
-                    db.list_chat_contacts(store_id),
+                    db.list_chat_contacts(store_id, owner=agent),
                     head_only=head_only,
                 )
                 return
@@ -1418,16 +2075,85 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
         db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
-        if len(parts) == 5 and parts[:3] == ["api", "v1", "mailboxes"] and parts[4] == "messages":
-            store_id = parts[3]
-            body = self._read_body(limit=MAX_BLOB_SIZE * 2)
+        if parts == ["api", "v1", "mailboxes"]:
+            body = self._read_body(limit=MAX_MANIFEST_SIZE)
             try:
-                data = json.loads(body.decode("utf-8"))
+                data = json.loads(body.decode("utf-8")) if body else {}
             except (UnicodeDecodeError, ValueError) as exc:
                 raise StoreBadRequestError("Invalid JSON body") from exc
-            status, payload = db.create_chat_message(store_id, data)
+            status, payload = db.create_mailbox(data)
             self._send_json(status, payload)
             return
+        if len(parts) >= 5 and parts[:3] == ["api", "v1", "mailboxes"]:
+            store_id = parts[3]
+            tail = parts[4:]
+            body = self._read_body(limit=MAX_BLOB_SIZE * 2)
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise StoreBadRequestError("Invalid JSON body") from exc
+            if not isinstance(data, dict):
+                raise StoreBadRequestError("Expected JSON object")
+            if tail == ["messages"]:
+                status, payload = db.create_chat_message(store_id, data)
+                self._send_json(status, payload)
+                return
+            if tail == ["channels"]:
+                status, payload = db.create_channel(
+                    store_id,
+                    str(data.get("name") or ""),
+                    description=str(data.get("description") or ""),
+                    created_by=str(data.get("created_by") or data.get("agent") or "human"),
+                )
+                self._send_json(status, payload)
+                return
+            if tail == ["mark-all-read"]:
+                agent = str(data.get("agent") or "human")
+                self._send_json(HTTPStatus.OK, db.mark_all_read(store_id, agent))
+                return
+            if len(tail) == 3 and tail[0] == "messages" and tail[2] == "state":
+                action = str(data.get("action") or data.get("flag") or "")
+                agent = str(data.get("agent") or "human")
+                cursor = db.update_message_state(store_id, agent, tail[1], action)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"mailbox": store_id, "action": action.lower(), "cursor": cursor},
+                )
+                return
+        raise StoreNotFoundError("API v1 endpoint not found")
+
+    def _handle_chat_api_put(self, parts: List[str]) -> None:
+        if not self._check_auth():
+            return
+        db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+        if len(parts) >= 5 and parts[:3] == ["api", "v1", "mailboxes"]:
+            store_id = parts[3]
+            tail = parts[4:]
+            body = self._read_body(limit=MAX_MANIFEST_SIZE * 2)
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise StoreBadRequestError("Invalid JSON body") from exc
+            if not isinstance(data, dict):
+                raise StoreBadRequestError("Expected JSON object")
+            if tail == ["profile"]:
+                agent = str(data.get("agent") or data.get("username") or "human")
+                display_name = data["display_name"] if "display_name" in data else None
+                bio = data["bio"] if "bio" in data else None
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.set_profile(store_id, agent, display_name=display_name, bio=bio),
+                )
+                return
+            if len(tail) == 3 and tail[0] == "contacts" and tail[2] == "note":
+                owner = str(data.get("agent") or "human")
+                alias = str(data.get("alias") or "")
+                note = str(data.get("note") or "")
+                self._send_json(
+                    HTTPStatus.OK,
+                    db.set_contact_note(store_id, owner, tail[1], alias=alias, note=note),
+                )
+                return
         raise StoreNotFoundError("API v1 endpoint not found")
 
     def do_OPTIONS(self) -> None:
@@ -1579,11 +2305,15 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": type(exc).__name__})
 
     def do_PUT(self) -> None:
-        if not self._check_auth():
-            return
-        db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+        parts, _query = self._parse_path()
         try:
-            store_id, resource, sub, _query = self._parse_store_route()
+            if len(parts) >= 2 and parts[0] == "api" and parts[1] == "v1":
+                self._handle_chat_api_put(parts)
+                return
+            if not self._check_auth():
+                return
+            db: MailboxDatabase = self.server.db  # type: ignore[attr-defined]
+            store_id, resource, sub, _query = self._parse_store_route(parts, _query)
             body = self._read_body(limit=MAX_MANIFEST_SIZE * 2)
             try:
                 data = json.loads(body.decode("utf-8"))

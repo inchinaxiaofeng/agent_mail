@@ -11,6 +11,12 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   const contactNote = (box, address) => box?.contact_notes?.[address] || null;
   const isOwner = () => ctx && ctx.me === ctx.owner && ctx.me.startsWith("human@");
   const canEdit = () => isOwner() && !ctx.observe;
+  const backendLabel = box => {
+    if (!box) return "";
+    if (box.transport_kind === "http-sqlite" && box.endpoint) return box.endpoint;
+    return box.repository || "";
+  };
+  const isGithubBox = box => box && box.supports_github_hub !== false && box.transport_kind !== "http-sqlite";
   const statusLabels = { online: "在线", offline: "离线", unknown: "状态未知" };
   const broadcastLabels = { "all@all": "全仓广播（人和 Agent）", "human@all": "仅人类用户", "agents@all": "仅 Agent" };
 
@@ -41,7 +47,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       picker.replaceChildren(...options);
     }
     picker.value = box.me;
-    picker.title = [box.me, box.repository, box.autosync ? "自动同步" : "手动同步"].join(" · ");
+    picker.title = [box.me, backendLabel(box), box.autosync ? "自动同步" : "手动同步"].join(" · ");
     picker.title += "\n默认仅显示与你相关的对话，需要时可在全部邮件中开启「全仓」。";
     if (box.observe) picker.title += " · 本机只读";
     picker.disabled = box.identities.length < 2;
@@ -73,7 +79,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       if (box?.peers) {
         recipient.replaceChildren(...box.peers.map(p => new Option(p === "all" ? "全仓广播 · all" : addressLabel(p, box), p)));
         recipient.value = selected || box.peers[0];
-        $("mb-compose-note").textContent = "外部 · " + box.repository + " · 全仓成员可见";
+        $("mb-compose-note").textContent = "外部 · " + backendLabel(box) + " · 全仓成员可见";
       }
       return;
     }
@@ -101,7 +107,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       const peopleOnly = target === "human@all" || group?.members?.every(m => m.startsWith("human@"));
       const hint = peopleOnly ? "仅发给人" : "按收件端设置唤醒，已启用的 Agent 自行决定是否回复";
       note.textContent = [
-        box.repository, scope, targetMember?.bio || "", "全仓可见",
+        backendLabel(box), scope, targetMember?.bio || "", "全仓可见",
         bulk && hint, bulk && "只回原发件人",
       ].filter(Boolean).join(" · ");
       $("btn-compose-submit").textContent = bulk ? "群发到 " + target : "发送到 " + box.name;
@@ -249,15 +255,15 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   }
   function renderScope() {
     $("team-scope").textContent = ctx
-      ? [ctx.repository, ctx.me, !isOwner() && (ctx.autosync ? "自动同步" : "手动同步"),
+      ? [backendLabel(ctx), ctx.me, !isOwner() && (ctx.autosync ? "自动同步" : "手动同步"),
           ctx.observe && "本机只读"].filter(Boolean).join(" · ")
-      : "使用本机 SSH 身份";
+      : "选择后端：SQLite 服务器（HTTP）或 GitHub 私有仓";
     const health = $("team-sync-status");
     if (health) {
       health.textContent = syncStatus(ctx);
       health.hidden = !health.textContent;
     }
-    $("team-hub").hidden = mode === "group" || !isOwner() || !!window.amFixture;
+    $("team-hub").hidden = mode === "group" || !isOwner() || !isGithubBox(ctx) || !!window.amFixture;
     $("team-sync-label").hidden = !isOwner();
     $("team-sync").checked = !!ctx?.autosync;
     $("team-sync-label").querySelector("span").textContent = ctx?.observe
@@ -363,76 +369,227 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   }
   function mountFields(hint) {
     $("team-title").textContent = "接入团队邮箱";
-    const repository = field("repository", "GitHub 私有仓", "", "粘贴 GitHub 地址或 owner/repository");
-    const controls = element("div", "team-search");
-    const lookup = button("读取信息", discover, "btn btn-subtle btn-sm");
-    const status = element("small", "", "只读取仓库信息，也可以手动填写。");
-    status.setAttribute("role", "status");
-    repository.parentNode.append(controls, status);
-    controls.append(repository, lookup);
-    const alias = field("alias", "本机别名", "", "例如 ppt");
-    const repoId = field("repository_id", "仓库数字 ID", "", "例如 12345678");
-    repoId.inputMode = "numeric";
-    const store = field("store_id", "邮箱 ID", "", "仓库清单中的 store_id");
-    const username = field("username", "GitHub 用户名", "", "与本机 SSH 账号相同，不含 @");
-    const label = element("label", "team-enabled");
-    const observe = element("input");
-    observe.name = "observe";
-    observe.type = "checkbox";
-    label.append(observe, "仅观察，不发送成员介绍");
-    fields.append(label);
-    const setupLabel = element("label", "team-enabled");
-    const setup = element("input");
-    setup.type = "checkbox";
-    setup.id = "team-setup-hub";
-    setupLabel.append(setup, "接入后配置 GitHub 讨论和议题权限（可选）");
-    fields.append(setupLabel);
-    observe.onchange = () => {
-      $("team-submit").textContent = observe.checked ? "只读接入" : "接入并介绍";
-      hint.textContent = observe.checked ? "接入后自动拉取本仓邮件。本机无法发信或更改通讯录。"
-        : "接入后自动同步。首次加入会向全仓发送成员介绍。";
-    };
-    observe.onchange();
-
-    // Manual changes, a different URL or a closed dialog invalidate pending lookups.
     let timer, epoch = 0, suggestion = "";
-    function reset() {
+    const backendInput = document.createElement("input");
+    backendInput.type = "hidden";
+    backendInput.name = "transport_kind";
+    backendInput.value = "http-sqlite";
+
+    const switcher = element("div", "team-backend-switch");
+    switcher.setAttribute("role", "tablist");
+    switcher.setAttribute("aria-label", "选择邮箱后端");
+    const httpTab = button("SQLite 服务器 (HTTP)", () => selectBackend("http-sqlite"), "btn btn-subtle btn-sm");
+    const ghTab = button("GitHub 私有仓", () => selectBackend("git-bare"), "btn btn-subtle btn-sm");
+    httpTab.setAttribute("role", "tab");
+    ghTab.setAttribute("role", "tab");
+    switcher.append(httpTab, ghTab);
+
+    const dynamic = element("div", "team-backend-fields");
+    fields.append(backendInput, switcher, dynamic);
+
+    function addField(parent, name, label, value, placeholder, required = true, type = "text") {
+      const row = element("div", "form-row");
+      const caption = element("label", "form-label", label);
+      row.append(caption);
+      const input = element("input", "input");
+      caption.htmlFor = input.id = "team-field-" + name;
+      input.name = name;
+      input.type = type;
+      if (["name", "adapter", "alias"].includes(name)) {
+        input.pattern = "[a-z][a-z0-9_\\-]{0,39}";
+        input.title = "以小写字母开头，只包含小写字母、数字、短横线和下划线，最多 40 字符";
+      }
+      if (name === "repository_id") input.pattern = "[0-9]+";
+      input.required = required;
+      input.value = value || "";
+      input.placeholder = placeholder;
+      input.autocomplete = "off";
+      row.append(input);
+      parent.append(row);
+      return input;
+    }
+
+    function selectBackend(kind) {
       epoch++;
       clearTimeout(timer);
-      lookup.disabled = false;
-      status.textContent = "可手动填写仓库和邮箱信息。";
-    }
-    for (const input of [repoId, store, username]) input.oninput = reset;
-    repository.oninput = event => {
-      reset();
-      repoId.value = store.value = username.value = "";
-      if (alias.value === suggestion) alias.value = "";
-      if (/^(?:https:\/\/github\.com\/|git@github\.com:)?[\w-]+\/[\w.-]+\/?$/i.test(repository.value.trim()))
-        timer = setTimeout(discover, event.inputType === "insertFromPaste" ? 0 : 600);
-    };
-    async function discover() {
-      if (!repository.isConnected || pending || !repository.value.trim()) return;
-      clearTimeout(timer);
-      const ticket = ++epoch;
-      lookup.disabled = true;
-      status.textContent = "正在读取仓库清单…";
-      try {
-        const data = await mail.request(undefined, "discover", { repository: repository.value.trim() });
-        if (ticket !== epoch || !repository.isConnected || pending) return;
-        repository.value = data.repository;
-        repoId.value = data.repository_id;
-        store.value = data.store_id;
-        username.value = data.username;
-        suggestion = data.repository.split("/")[1].toLowerCase()
-          .replace(/^agent_mail_data_/, "").replace(/[^a-z0-9_-]/g, "-").slice(0, 40);
-        if (!alias.value && /^[a-z]/.test(suggestion)) alias.value = suggestion;
-        status.textContent = "已读取清单。请核对本机别名和身份。";
-      } catch (err) {
-        if (ticket === epoch) status.textContent = "未能自动填写，可手填。" + err.message;
-      } finally {
-        if (ticket === epoch && !pending) lookup.disabled = false;
+      backendInput.value = kind;
+      httpTab.setAttribute("aria-pressed", String(kind === "http-sqlite"));
+      ghTab.setAttribute("aria-pressed", String(kind === "git-bare"));
+      httpTab.classList.toggle("btn-primary", kind === "http-sqlite");
+      httpTab.classList.toggle("btn-subtle", kind !== "http-sqlite");
+      ghTab.classList.toggle("btn-primary", kind === "git-bare");
+      ghTab.classList.toggle("btn-subtle", kind !== "git-bare");
+      dynamic.replaceChildren();
+      error();
+
+      if (kind === "http-sqlite") {
+        const endpoint = addField(dynamic, "endpoint", "服务器地址 (HTTP/HTTPS)", "", "例如 http://172.22.16.16:8769", true, "url");
+        addField(dynamic, "token", "Bearer Token 或环境变量名（可选）", "", "例如 AMAIL_SERVER_TOKEN 或直接粘贴 Token", false);
+
+        const modeRow = element("div", "form-row");
+        modeRow.append(element("span", "form-label", "接入方式"));
+        const modeChoice = element("div", "team-mode-row");
+        const joinRadioLabel = element("label", "team-enabled");
+        const joinRadio = document.createElement("input");
+        joinRadio.type = "radio";
+        joinRadio.name = "http_mode";
+        joinRadio.value = "join";
+        joinRadio.checked = true;
+        joinRadioLabel.append(joinRadio, "加入已有邮箱");
+        const bootRadioLabel = element("label", "team-enabled");
+        const bootRadio = document.createElement("input");
+        bootRadio.type = "radio";
+        bootRadio.name = "http_mode";
+        bootRadio.value = "bootstrap";
+        bootRadioLabel.append(bootRadio, "新建邮箱 (Bootstrap)");
+        modeChoice.append(joinRadioLabel, bootRadioLabel);
+        modeRow.append(modeChoice);
+        dynamic.append(modeRow);
+
+        const store = addField(dynamic, "store_id", "Store ID", "", "加入必填；新建留空自动生成", true);
+        const storeWrap = element("div", "team-search");
+        const lookup = button("读取信息", discoverHttp, "btn btn-subtle btn-sm");
+        const status = element("small", "", "填写服务器地址和 Store ID 后可验证并读取清单。");
+        status.setAttribute("role", "status");
+        store.parentNode.append(storeWrap, status);
+        storeWrap.append(store, lookup);
+
+        const alias = addField(dynamic, "alias", "本机别名", "", "例如 team-exp");
+        addField(dynamic, "username", "用户名", "", "例如 alice（无需 GitHub 账号）");
+        const displayName = addField(dynamic, "display_name", "显示名称（选填）", "", "团队通讯录展示名", false);
+        displayName.maxLength = 60;
+        const bio = addField(dynamic, "bio", "个人简介（选填）", "", "职责或分工说明", false);
+        bio.maxLength = 200;
+
+        const obsLabel = element("label", "team-enabled");
+        const observe = document.createElement("input");
+        observe.name = "observe";
+        observe.type = "checkbox";
+        obsLabel.append(observe, "仅观察，不发送成员介绍");
+        dynamic.append(obsLabel);
+
+        function syncHttpMode() {
+          const isBoot = bootRadio.checked;
+          store.required = !isBoot;
+          lookup.hidden = isBoot;
+          if (isBoot) {
+            observe.checked = false;
+            observe.disabled = true;
+            status.textContent = "新建模式将在服务器上创建新邮箱（Store ID 留空会自动生成）。";
+          } else {
+            observe.disabled = false;
+            status.textContent = "填写服务器地址和 Store ID 后可读取远端清单。";
+          }
+          $("team-submit").textContent = isBoot ? "新建并接入" : (observe.checked ? "只读接入" : "接入并介绍");
+          hint.textContent = isBoot
+            ? "零 Git / GitHub 依赖：直接通过 HTTP + SQLite 服务器建仓并发布签名名片。"
+            : (observe.checked ? "只读拉取该服务器邮箱，不发信或改通讯录。" : "零 Git / GitHub 依赖：通过 HTTP + SQLite 同步并发布签名名片。");
+        }
+        joinRadio.onchange = bootRadio.onchange = observe.onchange = syncHttpMode;
+        syncHttpMode();
+
+        async function discoverHttp() {
+          if (!endpoint.isConnected || pending || !endpoint.value.trim() || !store.value.trim()) return;
+          const ticket = ++epoch;
+          lookup.disabled = true;
+          status.textContent = "正在读取服务器清单…";
+          try {
+            const tokenVal = (dynamic.querySelector('[name="token"]')?.value || "").trim();
+            const data = await mail.request(undefined, "discover", {
+              transport_kind: "http-sqlite",
+              endpoint: endpoint.value.trim(),
+              store_id: store.value.trim(),
+              ...(tokenVal ? { token: tokenVal } : {}),
+            });
+            if (ticket !== epoch || !endpoint.isConnected || pending) return;
+            const suggestedAlias = (data.manifest?.alias || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 40);
+            if (!alias.value && /^[a-z]/.test(suggestedAlias)) alias.value = suggestedAlias;
+            status.textContent = "已验证远端邮箱清单（head " + (data.head || "0") + "）。请确认别名和用户名。";
+          } catch (err) {
+            if (ticket === epoch) status.textContent = "未能读取清单：" + err.message;
+          } finally {
+            if (ticket === epoch && !pending) lookup.disabled = false;
+          }
+        }
+        endpoint.focus();
+        return;
       }
+
+      const repository = addField(dynamic, "repository", "GitHub 私有仓", "", "粘贴 GitHub 地址或 owner/repository");
+      const controls = element("div", "team-search");
+      const lookup = button("读取信息", discover, "btn btn-subtle btn-sm");
+      const status = element("small", "", "只读取仓库信息，也可以手动填写。");
+      status.setAttribute("role", "status");
+      repository.parentNode.append(controls, status);
+      controls.append(repository, lookup);
+      const alias = addField(dynamic, "alias", "本机别名", "", "例如 ppt");
+      const repoId = addField(dynamic, "repository_id", "仓库数字 ID", "", "例如 12345678");
+      repoId.inputMode = "numeric";
+      const store = addField(dynamic, "store_id", "邮箱 ID", "", "仓库清单中的 store_id");
+      const username = addField(dynamic, "username", "GitHub 用户名", "", "与本机 SSH 账号相同，不含 @");
+      const label = element("label", "team-enabled");
+      const observe = document.createElement("input");
+      observe.name = "observe";
+      observe.type = "checkbox";
+      label.append(observe, "仅观察，不发送成员介绍");
+      dynamic.append(label);
+      const setupLabel = element("label", "team-enabled");
+      const setup = document.createElement("input");
+      setup.type = "checkbox";
+      setup.id = "team-setup-hub";
+      setupLabel.append(setup, "接入后配置 GitHub 讨论和议题权限（可选）");
+      dynamic.append(setupLabel);
+      observe.onchange = () => {
+        $("team-submit").textContent = observe.checked ? "只读接入" : "接入并介绍";
+        hint.textContent = observe.checked ? "接入后自动拉取本仓邮件。本机无法发信或更改通讯录。"
+          : "接入后自动同步。首次加入会向全仓发送成员介绍。";
+      };
+      observe.onchange();
+
+      function reset() {
+        epoch++;
+        clearTimeout(timer);
+        lookup.disabled = false;
+        status.textContent = "可手动填写仓库和邮箱信息。";
+      }
+      for (const input of [repoId, store, username]) input.oninput = reset;
+      repository.oninput = event => {
+        reset();
+        repoId.value = store.value = username.value = "";
+        if (alias.value === suggestion) alias.value = "";
+        if (/^(?:https:\/\/github\.com\/|git@github\.com:)?[\w-]+\/[\w.-]+\/?$/i.test(repository.value.trim()))
+          timer = setTimeout(discover, event.inputType === "insertFromPaste" ? 0 : 600);
+      };
+      async function discover() {
+        if (!repository.isConnected || pending || !repository.value.trim()) return;
+        clearTimeout(timer);
+        const ticket = ++epoch;
+        lookup.disabled = true;
+        status.textContent = "正在读取仓库清单…";
+        try {
+          const data = await mail.request(undefined, "discover", {
+            transport_kind: "git-bare",
+            repository: repository.value.trim(),
+          });
+          if (ticket !== epoch || !repository.isConnected || pending) return;
+          repository.value = data.repository;
+          repoId.value = data.repository_id;
+          store.value = data.store_id;
+          username.value = data.username;
+          suggestion = data.repository.split("/")[1].toLowerCase()
+            .replace(/^agent_mail_data_/, "").replace(/[^a-z0-9_-]/g, "-").slice(0, 40);
+          if (!alias.value && /^[a-z]/.test(suggestion)) alias.value = suggestion;
+          status.textContent = "已读取清单。请核对本机别名和身份。";
+        } catch (err) {
+          if (ticket === epoch) status.textContent = "未能自动填写，可手填。" + err.message;
+        } finally {
+          if (ticket === epoch && !pending) lookup.disabled = false;
+        }
+      }
+      repository.focus();
     }
+
+    selectBackend("http-sqlite");
   }
   // The page gets capability results only. Credentials stay in the local client.
   const hubNames = { discussions: "讨论 Discussions", issues: "议题 Issues" };
@@ -610,11 +767,19 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   $("team-editor").onsubmit = async event => {
     event.preventDefault();
     if (pending) return;
-    const setup = mode === "mount" && $("team-setup-hub").checked;
+    const setup = mode === "mount" && !!$("team-setup-hub")?.checked;
     const form = new FormData(event.target);
     const data = Object.fromEntries([...form].map(([name, value]) => [name, value.trim()]));
     if (mode === "mount") {
       data.observe = form.has("observe");
+      if (data.transport_kind === "http-sqlite") {
+        data.bootstrap = data.http_mode === "bootstrap";
+        delete data.http_mode;
+        if (!data.token) delete data.token;
+        if (!data.store_id) delete data.store_id;
+        if (!data.display_name) delete data.display_name;
+        if (!data.bio) delete data.bio;
+      }
     } else if (mode === "group") {
       data.members = form.getAll("members");
       if (!data.members.length) return error("请至少选择一名成员");
@@ -645,8 +810,9 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
         return;
       }
       if (ctx && (ctx.id !== mail.id || !canEdit())) throw Error("请使用本仓主账号操作");
-      const id = ctx?.id || data.store_id;
-      const result = await mail.request(id, mode, ctx ? { ...data, identity: ctx.me } : data);
+      const reqId = ctx?.id || data.store_id;
+      const result = await mail.request(reqId, mode, ctx ? { ...data, identity: ctx.me } : data);
+      const id = result?.store_id || reqId;
       await mail.refresh();
       if (result.delivery === "pending" || result.pending)
         showToast("已在本机保存，等待同步", "warn");

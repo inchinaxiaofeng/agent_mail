@@ -19,6 +19,7 @@ from . import mailboxes as mb
 from . import publish, team
 from .exchange import Exchange, VisibilityRateLimit
 from .github_auth import token_configured
+from .transport import transport_kind
 from .sync import _sync_lock
 
 
@@ -195,6 +196,8 @@ def mount(
                 "observe": True,
                 "mounting": True,
             }
+            if transport is not None:
+                boxes[alias]["transport"] = dict(transport)
             mb.save(boxes)
     elif alias in mb.entries():
         old = mb.entries()[alias]
@@ -434,16 +437,20 @@ def _route_verified(box, store):
     return counts
 
 
+def _fast_poll_configured(box):
+    return transport_kind(box) == "http-sqlite" or token_configured(box)
+
+
 def _live_interval(box, tmp, now, idle):
     marker = tmp / "live-reply"
     recent_reply = marker.exists() and now - marker.stat().st_mtime < 180
-    if not token_configured(box):
+    if not _fast_poll_configured(box):
         return 20 if recent_reply else idle
-    # Includes manual sends and newly imported mail. Unchanged ls-remote
+    # Includes manual sends and newly imported mail. Unchanged remote
     # probes update last-sync.json only, so they cannot keep a mailbox hot.
     anchor = tmp / "verified.json"
     recent_sync = anchor.exists() and now - anchor.stat().st_mtime < 180
-    return 5 if recent_reply or recent_sync else 60
+    return 5 if recent_reply or recent_sync else (15 if transport_kind(box) == "http-sqlite" else 60)
 
 
 def _delay(box, live, now, idle=180):
@@ -655,7 +662,7 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                 if remote and "error" not in remote:
                     if once:
                         continue  # refresh() already routed synchronously.
-                    if (alias in live and token_configured(box)
+                    if (alias in live and _fast_poll_configured(box)
                             and _local_delay(box, live, time.time(), after_poll=True) != 0):
                         continue
                 elif not _local_due(box, live):

@@ -5,13 +5,27 @@ import json
 import re
 from pathlib import Path
 
+from . import channels as ch
 from . import contact_notes
 from . import mailboxes as mb
 from . import team, team_client
 from .store import MailStore, ValidationError
+from .transport import transport_kind
 from .web_reviews import ACTIONS
 
 CONTROL_ACTIONS = ("live-settings", "coop", "update-profile", *ACTIONS)
+
+
+def _transport_meta(box):
+    kind = transport_kind(box)
+    cfg = box.get("transport") if isinstance(box.get("transport"), dict) else {}
+    return {
+        "transport_kind": kind,
+        "endpoint": cfg.get("endpoint", "") if kind == "http-sqlite" else "",
+        "auth_ref": cfg.get("auth_ref", "") if kind == "http-sqlite" else "",
+        "supports_github_hub": kind == "git-bare",
+        "supports_channels": True,
+    }
 
 
 def revision(store):
@@ -89,6 +103,7 @@ def request(server, body, method):
         data = []
         for b in boxes:
             row = {k: b[k] for k in ("alias", "store_id", "me", "peers", "repository")}
+            row.update(_transport_meta(b))
             store = mb.open_box(b)
             ids = mb.senders(b)
             messages = list(store._iter_messages())
@@ -166,13 +181,91 @@ def request(server, body, method):
     if action in ACTIONS and sid == "internal":
         mb.require(enabled and body.get("identity") == "human", "请选择本机 human 身份")
         return review_action(internal, body)
+    if action in ("channels", "channel-threads"):
+        if sid == "internal":
+            store = internal
+            groups = []
+        else:
+            target_box = next((b for b in boxes if b["store_id"] == sid), None)
+            mb.require(target_box, "Unknown mailbox")
+            store = mb.open_box(target_box)
+            groups = list(team.directory(store._iter_messages())[1].values()) if mb.team(target_box) else []
+        normalized = [m.to_dict(include_body=True) for m in store._iter_messages()]
+        if action == "channels":
+            return {"mailbox": sid, "channels": ch.build_channels(normalized, groups=groups)}
+        slug = ch.normalize_channel_name(body.get("channel") or "all")
+        threads = ch.list_channel_threads(normalized, slug)
+        return {"mailbox": sid, "channel": slug, "threads": threads, "count": len(threads)}
     if action == "discover":
         mb.require(enabled, "Only available in the default owner workspace")
+        kind = body.get("transport_kind")
+        endpoint = body.get("endpoint")
+        if kind == "http-sqlite" or endpoint or team_client._is_http_url(body.get("repository")):
+            url = (endpoint or body.get("repository") or "").strip()
+            store_id = (body.get("store_id") or "").strip()
+            mb.require(url and store_id, "Specify endpoint and store_id")
+            token = body.get("token") or (f"env:{body['auth_ref']}" if body.get("auth_ref") else None)
+            return team_client.discover_http(url, store_id, token=token)
         return team_client.discover(body.get("repository"))
     if action == "mount":
+        mb.require(enabled, "Only available in the default owner workspace")
+        kind = body.get("transport_kind") or ("http-sqlite" if body.get("endpoint") else "git-bare")
+        mb.require(kind in ("git-bare", "http-sqlite"), "Unsupported mailbox transport")
+        display_name = body.get("display_name") if "display_name" in body else None
+        bio = body.get("bio") if "bio" in body else None
+        if kind == "http-sqlite":
+            from .http_transport import parse_http_token
+
+            endpoint = (body.get("endpoint") or "").strip()
+            alias = (body.get("alias") or "").strip()
+            is_create = bool(body.get("bootstrap") or body.get("create"))
+            observe = bool(body.get("observe", False))
+            username = (body.get("username") or team_client._default_username()).strip().lower()
+            raw_store_id = (body.get("store_id") or "").strip()
+            mb.require(
+                alias
+                and endpoint
+                and (endpoint.startswith("http://") or endpoint.startswith("https://"))
+                and username
+                and type(body.get("observe", False)) is bool
+                and (is_create or bool(raw_store_id)),
+                "Incomplete HTTP+SQLite team configuration",
+            )
+            token_arg = (body.get("token") or "").strip() or (
+                f"env:{body['auth_ref'].strip()}" if isinstance(body.get("auth_ref"), str) and body["auth_ref"].strip() else None
+            )
+            if is_create:
+                store_id = raw_store_id or mb.generate_id()
+                repo = f"http-sqlite/{store_id.lower()}"
+                repo_id = str(body.get("repository_id") or team_client._synthetic_repo_id(store_id))
+            else:
+                store_id = raw_store_id
+                found = team_client.discover_http(endpoint, store_id, token=token_arg)
+                repo = found["repository"]
+                repo_id = str(body.get("repository_id") or found["repository_id"])
+            transport = {
+                "kind": "http-sqlite",
+                "endpoint": endpoint.rstrip("/"),
+                **parse_http_token(token_arg),
+            }
+            specs = body.get("agents") if isinstance(body.get("agents"), list) else ()
+            local_list = body.get("local") if isinstance(body.get("local"), list) else ()
+            return team_client.mount(
+                alias,
+                repo,
+                repo_id,
+                username,
+                store_id,
+                create=is_create,
+                agents=specs,
+                local=local_list,
+                observe=observe,
+                transport=transport,
+                display_name=display_name,
+                bio=bio,
+            )
         mb.require(
-            enabled
-            and all(
+            all(
                 isinstance(body.get(k), str) and body[k]
                 for k in ("alias", "repository", "store_id", "username")
             )
@@ -187,6 +280,8 @@ def request(server, body, method):
             body["username"],
             body["store_id"],
             observe=body.get("observe", False),
+            display_name=display_name,
+            bio=bio,
         )
     if action == "list":
         rows, quarantine = [], []
@@ -237,6 +332,7 @@ def request(server, body, method):
     box = next((b for b in boxes if b["store_id"] == sid), None)
     mb.require(box, "Select one external mailbox")
     if action == "hub-settings":
+        mb.require(transport_kind(box) == "git-bare", "GitHub 协作权限仅适用于 GitHub 仓库邮箱")
         from .hub_access import settings
         return settings(box, body)
     store = mb.open_box(box)
@@ -303,6 +399,16 @@ def request(server, body, method):
                 body.get("enabled", True),
             )
         return team.announce(box, team.group(body["name"], body["members"]))
+    if action == "create-channel":
+        mb.require(mb.team(box) and not box.get("observe") and me.startswith("human@"), "Select the workspace owner")
+        slug = ch.normalize_channel_name(body.get("name"), allow_default=False)
+        members = body.get("members")
+        if not isinstance(members, list) or not members:
+            roster = team.directory(store._iter_messages())
+            members = [a for a in team.targets(box, store, roster) if not a.startswith("#") and not a.startswith("all@") and a not in ("human@all", "agents@all")]
+            if box["me"] not in members:
+                members.append(box["me"])
+        return team.announce(box, team.group(slug, members))
     if action == "sync":
         return mb.sync(box, pull_only=body.get("pull_only") is True)
     if action == "thread":

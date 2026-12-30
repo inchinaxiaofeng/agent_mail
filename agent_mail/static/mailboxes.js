@@ -15,6 +15,11 @@ function createMailboxes(api, onSelect, onMount) {
       const alias = boxes.find(b => b.store_id === id)?.alias;
       return labels[id] || (alias === "chelsea" ? "Chelsea" : ["de", "ppt"].includes(alias) ? alias.toUpperCase() : alias || "已停用");
     },
+    backendLabel(box) {
+      if (!box) return "";
+      if (box.transport_kind === "http-sqlite" && box.endpoint) return box.endpoint;
+      return box.repository || "";
+    },
     context(id, persona) {
       if (id === "internal") return { id, me: mb.id === "all" ? "human" : persona };
       const box = boxes.find(b => b.store_id === id);
@@ -104,10 +109,10 @@ function createMailboxes(api, onSelect, onMount) {
       return result;
     },
     request(id, action, args = {}) {
-      if ((id === "internal" && action !== "contact-note") || (id === "all" && !["list", "mark-all-read"].includes(action)))
+      if ((id === "internal" && !["contact-note", "channels", "channel-threads"].includes(action)) || (id === "all" && !["list", "mark-all-read"].includes(action)))
         throw Error("请选择目标邮箱");
       const ctx = id === "all" || id === "internal" || ["mount", "discover"].includes(action) ? null : mb.context(id);
-      if (ctx?.observe && ["send", "register-agent", "group", "update-profile"].includes(action)) throw Error("本机只读");
+      if (ctx?.observe && ["send", "register-agent", "group", "create-channel", "update-profile"].includes(action)) throw Error("本机只读");
       const scoped = ctx?.team ? { identity: ctx.me } : {};
       if (args.identity && args.identity !== ctx?.me) throw Error("当前邮箱身份已变更，请重新打开");
       return api("/api/mailboxes", {

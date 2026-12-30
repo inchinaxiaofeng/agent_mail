@@ -105,6 +105,8 @@ def validate_transport(cfg):
         )
         auth_ref = cfg.get("auth_ref")
         require(auth_ref is None or isinstance(auth_ref, str), "Invalid transport auth_ref")
+        token = cfg.get("token")
+        require(token is None or isinstance(token, str), "Invalid transport token")
 
 
 def validate_members(me, peers, local_agents=()):
@@ -112,7 +114,7 @@ def validate_members(me, peers, local_agents=()):
     if directory.address(me):
         require(
             len(set(names)) == len(names) and all(directory.address(n) for n in names),
-            "Use unique agent@github-login addresses",
+            "Use unique agent@username addresses",
         )
         require(
             all(
@@ -160,7 +162,7 @@ def bind(
     require(NAME.fullmatch(alias) and alias not in ("internal", "all"), "Invalid alias")
     require(
         REPO.fullmatch(repository) and str(repository_id).isdigit(),
-        "Invalid GitHub repository",
+        "Invalid mailbox repository identifier",
     )
     validate_members(me, peers, local_agents)
     if transport is not None:
