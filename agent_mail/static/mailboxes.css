@@ -53,8 +53,9 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
   #btn-refresh-mail[aria-busy=true] svg {animation:mb-rotate 1.5s linear infinite}
 }
 
-/* Unified identity picker lives in the topbar; team-tools stays hidden. */
-#team-tools { display: none !important; }
+/* Unified identity picker lives in the Web topbar; Float uses compact #team-tools when on a team mailbox. */
+html.web #team-tools { display: none !important; }
+#team-tools:not([hidden]) { display: flex; align-items: center; gap: 8px; padding: 0 14px 8px; }
 html.mb-scoped .internal-only { display: none !important; }
 html:not(.mb-team) .team-only { display: none !important; }
 #team-tools label { color:var(--text-secondary); font-size:12px; white-space:nowrap }

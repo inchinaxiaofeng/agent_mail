@@ -514,8 +514,6 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             self.assertEqual(team_signing.account_key("alice"), (key, public))
 
     def test_missing_registered_key_cannot_be_replaced_by_sending(self):
-        from agent_mail import room_git
-
         key = mb.config().parent / "signing" / "alice.pem"
         saved = key.rename(key.with_suffix(".saved"))
         before = list(self.store.messages_dir.iterdir())
@@ -523,12 +521,6 @@ class Live(unittest.TestCase, _LiveWebServerMixin):
             self.store.send_message(ME, PEER, "No key", "Do not queue")
         self.assertFalse(key.exists())
         self.assertCountEqual(self.store.messages_dir.iterdir(), before)
-        with self.assertRaisesRegex(ValidationError, "registered account key"):
-            room_git.signed(
-                self.box, "https://github.com/owner/repo/issues/7#issuecomment-1",
-                ME, "/amail codex@alice\nAny update?",
-            )
-        self.assertFalse(key.exists())
         saved.rename(key)
         self.assertEqual(self.store.send_message(ME, PEER, "Restored", "OK")["delivery"], "verified")
 

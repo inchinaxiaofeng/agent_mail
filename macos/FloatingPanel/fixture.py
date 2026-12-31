@@ -45,21 +45,15 @@ issue_room._get = sample
 from agent_mail import hub
 def hub_sample(path, token, payload=None, **kwargs):
     if path.startswith("repos/example/project/issues?"):
-        return [dict(sample("example/project/issues/42"), assignees=[], user=dict(login="researcher"))]
-    if path == "repos/example/project/issues/42":
-        return dict(sample(path[6:]), assignees=[], user=dict(login="researcher"))
-    if path.startswith("repos/example/project/issues/42/comments?"):
-        return sample(path[6:])
-    raise ValueError("Unexpected hub request")
+        out = [dict(sample("example/project/issues/42"), assignees=[], user=dict(login="researcher"))]
+    elif path == "repos/example/project/issues/42":
+        out = dict(sample(path[6:]), assignees=[], user=dict(login="researcher"))
+    elif path.startswith("repos/example/project/issues/42/comments?"):
+        out = sample(path[6:])
+    else:
+        raise ValueError("Unexpected hub request: " + str(path))
+    return (out, "") if kwargs.get("return_etag") else out
 hub.request = hub_sample
-from agent_mail import room_live
-def signals(url, op, target=None):
-    if op == "list":
-        return dict(rooms=[dict(alias="demo", issue=42, mode="wake", url="https://github.com/example/project/issues/42")])
-    return dict(mode="wake",session="fixture-live",peer="human@example",signals=[dict(
-        state="draft",sender="human@example",question="离线恢复后会重复吗？",answer="同一条点名只生成一次草稿。",
-        url="https://github.com/example/project/issues/42#issuecomment-88")])
-room_live.local = signals
 server=create_server(home=store.home, host='127.0.0.1', port=0, default_agent='codex',quiet=True)
 (temp/'url').write_text('http://127.0.0.1:%s/' % server.server_port)
 server.serve_forever()

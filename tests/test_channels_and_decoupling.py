@@ -197,7 +197,7 @@ class TestHttpServerDecoupledFeatures(unittest.TestCase):
         self.assertEqual(st, 201, raw)
         self.assertEqual(json.loads(raw)["channel"]["target"], "#rtl")
 
-        # Directory control message should be excluded from unread and exclude_directory=true
+        # Directory control message and [amail-invite:v1] control packet should be excluded from unread and exclude_directory=true
         st, _, _ = _raw_http(
             self.port,
             "POST",
@@ -208,6 +208,21 @@ class TestHttpServerDecoupledFeatures(unittest.TestCase):
                 "subject": "profile",
                 "body": json.dumps(team.profile("alice", [{"name": "human", "type": "human"}])),
                 "refs": [team.DIRECTORY],
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(st, 201)
+        st, _, _ = _raw_http(
+            self.port,
+            "POST",
+            f"/api/v1/mailboxes/{sid}/messages",
+            body={
+                "from_agent": "human@bob",
+                "to": ["human@alice"],
+                "subject": "[amail-invite:v1] Join room #7",
+                "body": "Invite packet",
+                "type": "question",
+                "expects_reply": True,
             },
             headers=self.auth,
         )
@@ -350,8 +365,8 @@ class TestHttpServerDecoupledFeatures(unittest.TestCase):
         )
         self.assertEqual(json.loads(raw)["total"], 0)
 
-        # Incremental events pull
-        st, _, raw = _raw_http(self.port, "GET", f"/api/v1/events?mailbox={sid}&since=2&wait=0", headers=self.auth)
+        # Incremental events pull (6 total appended: profile, invite, topic, reply, dm)
+        st, _, raw = _raw_http(self.port, "GET", f"/api/v1/events?mailbox={sid}&since=3&wait=0", headers=self.auth)
         self.assertEqual(st, 200)
         ev = json.loads(raw)
         self.assertTrue(ev["changed"])

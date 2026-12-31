@@ -86,6 +86,7 @@
   }
   $('app').prepend(nav);
   const toolbar = pane.querySelector('.pane-toolbar');
+  if ($('btn-mark-all-read')) toolbar.append($('btn-mark-all-read'));
   toolbar.append($('filter-unread-btn'),$('btn-refresh-mail'));
   $('filter-unread-btn').textContent='未读';
   $('mail-search-input').placeholder='搜索主题、正文或发件人';
@@ -143,6 +144,7 @@
     const folded=root.classList.contains('am-folded');
     const enlarged=root.classList.contains('am-enlarged');
     const modal=!!q('.modal-overlay:not([hidden]),#room[open]');
+    const menuOpen=!!(moreMenu && !moreMenu.hidden);
     const detail=view.classList.contains('mobile-detail-open') || view.hidden;
     const unread=Number($('count-unread').textContent)||0;
     const attention=Number($('count-attention').textContent)||0;
@@ -208,16 +210,17 @@
     // Include the actual tile gaps and footer inset so a short list never clips its last row.
     const rows = Array.from(list.children).slice(0,4);
     const listHeight = rows.reduce((n,v)=>n+v.getBoundingClientRect().height+parseFloat(getComputedStyle(v).marginTop),0);
-    const notice = ($('mb-sync-note')?.offsetHeight || 0) + ($('system-notices-wrap')?.offsetHeight || 0);
+    const notice = ($('mb-sync-note')?.offsetHeight || 0) + ($('team-tools')?.offsetHeight || 0) + ($('system-notices-wrap')?.offsetHeight || 0);
     const headerHeight = bar.offsetHeight + nav.offsetHeight + toolbar.offsetHeight + notice;
-    const h = folded?52:enlarged?780:modal?690:detail?638:empty?288+notice:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
+    const baseH = folded?52:enlarged?780:modal?690:detail?638:empty?288+notice:Math.min(630,headerHeight+listHeight+parseFloat(getComputedStyle(list).paddingBottom));
+    const h = (!folded && menuOpen) ? Math.max(baseH, 540) : baseH;
     const key=h+':'+unread+':'+(enlarged?1:0);
     if(last!==key){last=key;post({height:h});}
   }
   function schedule() { if(!queued){queued=true; queueMicrotask(update);} }
   const obs=new MutationObserver(schedule);
   for(const el of [list,$("mb-sync-note"),$("system-notices-wrap"),$('count-unread'),$('count-attention'),$('count-room'),$('count-invites'),$('count-reviews'),$('thread-messages'),$('btn-compose-submit'),$('btn-reply-send'),$('thread-msg-count'),$('reply-as-hint')])if(el)obs.observe(el,{childList:true,subtree:true,characterData:true});
-  for(const el of [root,view,$('count-room'),...document.querySelectorAll('.modal-overlay,.nav-item')])
+  for(const el of [root,view,moreMenu,$('count-room'),...document.querySelectorAll('.modal-overlay,.nav-item')])
     if(el)obs.observe(el,{attributes:true,attributeFilter:['class','hidden']});
   // A handoff can finish without changing the total pending count.
   if ($('review-alert')) obs.observe($('review-alert'),{attributes:true,attributeFilter:['data-confirm-count','hidden','title']});

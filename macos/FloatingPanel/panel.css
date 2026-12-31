@@ -69,7 +69,7 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 #app {height:calc(100dvh - 52px)}
 #am-bar {height:52px;display:flex;align-items:center;gap:4px;padding:0 12px 0 14px;-webkit-user-select:none}
 /* Reserve the native 118px drag target before any interactive control. */
-.am-brand {flex:none;display:flex;align-items:center;gap:4px;min-width:104px}
+.am-brand {flex:none;display:flex;align-items:center;gap:4px;min-width:106px}
 .am-brand:has(#am-status:not(:empty)) strong {display:none}
 #am-bar strong {font:850 11.5px ui-rounded,-apple-system,sans-serif;letter-spacing:.8px;
   text-transform:uppercase;white-space:nowrap;margin:0 3px 0 1px;color:var(--text-primary)}
@@ -90,7 +90,7 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 .am-folded #am-fold svg {transform:rotate(180deg)}
 .am-folded body>:not(#am-bar):not(script) {visibility:hidden!important}
 .am-folded #am-bar {border:none}
-.topbar,#primary-nav,.sidebar,#sidebar-backdrop,#global-claim-conflicts-banner,.pane-title-row,.filter-bar,#team-tools {display:none!important}
+.topbar,#primary-nav,.sidebar,#sidebar-backdrop,#global-claim-conflicts-banner,.pane-title-row,.filter-bar {display:none!important}
 #am-nav {display:flex;align-items:center;gap:1px;margin:0 14px;padding:3px;height:31px;flex:none;
   background:var(--am-segment);border-radius:11px;-webkit-user-select:none}
 #am-nav button {flex:1;height:25px;font-size:12px;font-weight:500;padding:0 4px;min-width:fit-content;gap:4px}
@@ -105,8 +105,11 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 #am-bar #am-reviews:disabled {opacity:.6;cursor:default}
 #am-bar :is(.am-role,.mb-pick) {margin-right:auto}
 @media (max-width: 480px) {
-  #am-bar:has(#am-reviews:not([hidden])) #am-compose {width:28px;padding:0}
-  #am-bar:has(#am-reviews:not([hidden])) #am-compose span {display:none}
+  #am-bar {gap:3px;padding:0 10px 0 14px}
+  #am-bar button {min-width:24px}
+  #am-bar:has(.mb-pick) .am-role {display:none}
+  #am-bar #am-compose {width:28px;padding:0}
+  #am-bar #am-compose span {display:none}
   #am-bar #am-reviews {padding:0 6px}
 }
 #am-nav #am-invites, #am-nav #am-reviews {color:var(--type-question-fg);background:var(--warning-soft);font-weight:650}
@@ -177,7 +180,7 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 }
 #am-nav small {font-variant-numeric:tabular-nums}
 #am-bar #am-status {overflow:hidden;text-overflow:ellipsis}
-#am-bar:has(.mb-pick) .mb-pick {margin-left:2px;min-width:64px;max-width:92px;color:var(--am-link);background-color:var(--am-field)}
+#am-bar:has(.mb-pick) .mb-pick {margin-left:2px;min-width:58px;max-width:74px;color:var(--am-link);background-color:var(--am-field)}
 html.am-enlarged #am-bar:has(.mb-pick) .mb-pick {max-width:160px}
 #am-bar:has(.mb-pick) strong {font-size:10px}
 #am-bar .mb-pick {border:1px solid var(--am-stroke);border-radius:9px;height:26px}
@@ -185,7 +188,7 @@ html.am-enlarged #am-bar:has(.mb-pick) .mb-pick {max-width:160px}
 #reply-form.mb-external .reply-dock-footer {gap:4px}
 #reply-form.mb-external .reply-as-hint {display:none}
 #am-bar #am-compose {flex-shrink:0}
-#more-menu-popover {top:50px;right:12px;background:var(--am-segment);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--am-stroke)}
+#more-menu-popover {top:50px;right:12px;max-height:calc(100dvh - 60px);overflow-y:auto;background:var(--am-segment);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--am-stroke)}
 
 /* The room covers the mail pane, keeping the island controls accessible. */
 #am-bar ~ #room[open] {

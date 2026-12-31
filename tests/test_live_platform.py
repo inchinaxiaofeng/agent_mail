@@ -11,8 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_mail import live_platform as platform, room_git, team_live
-from agent_mail.room_live import dbopen
+from agent_mail import live_platform as platform, team_delivery, team_live
 from agent_mail.store import ValidationError
 from agent_mail.sync import _file_lock
 
@@ -33,21 +32,13 @@ class LivePlatform(unittest.TestCase):
             public = team_signing.sign("team", mail)
             self.assertEqual(team_signing.verify("team", mail), public)
             self.assertEqual(mail.body, "你好\n")
-            box = dict(me="human@alice", local_agents=["cc@alice"], repository="demo/mail",
-                       store_id="team", repository_id="123")
-            body = "/amail agy@bob from cc@alice\n能复现吗？"
-            url = "https://github.com/demo/mail/issues/1#issuecomment-2"
-            with patch.object(room_git, "sender_key", return_value=public):
-                request = room_git.signed(box, url, "agy@bob", body, "cc@alice")
-                event = {"request": request, "body": body}
-                self.assertEqual(room_git.verify(box, event, 2), "能复现吗？")
             platform.ensure_private_file(self.root / "test.wake", touch=True)
 
     def test_private_database(self):
         with patch("agent_mail.mailboxes.config", return_value=self.root / "config.json"):
             for _ in range(2):
-                with dbopen() as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM room_in").fetchone()[0], 0)
+                with team_delivery._database() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM receivers").fetchone()[0], 0)
         path = self.root / "receivers.sqlite3"
         self.assertTrue(platform.private_file(path))
         if os.name == "nt":
@@ -115,7 +106,3 @@ class LivePlatform(unittest.TestCase):
             probe.return_value.returncode = 1
             self.assertEqual(platform.agy_command("agy", self.root), ["agy"])
             self.assertEqual(config.read_bytes(), b"original")
-
-    def test_actions_have_stable_line_endings(self):
-        for data in (room_git.WORKFLOW, room_git.AGENT_WORKFLOW):
-            self.assertNotIn(b"\r", data)

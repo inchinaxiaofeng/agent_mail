@@ -169,74 +169,48 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValidationError):
             td.register(self.box, "cc@bob", "new", "human")
         with self.assertRaises(ValidationError):
-            td.register(self.box, AGENT, "../../cmd", "cli")
-        with self.assertRaises(ValidationError):
-            td.register(self.box, AGENT, "new", "webhook", url="http://invalid.invalid")
+            td.register(self.box, AGENT, "../../cmd", "session")
+        for removed in ("cli", "custom", "webhook", "http", "mcp"):
+            with self.assertRaises(ValidationError):
+                td.register(self.box, AGENT, "new", removed)
 
-    def test_cli_stdin_only_and_store_isolation(self):
-        path = self.root / "receiver.py"
-        path.write_text(
-            "import os,json,sys\nfrom pathlib import Path\n"
-            "assert 'SECRET' not in os.environ\n"
-            "Path('receipt').write_text(json.dumps(json.load(sys.stdin)))"
+    def test_store_isolation_and_legacy_directory_profile_types_preserved(self):
+        from agent_mail import team
+
+        # Blast-radius invariant: signed amail:directory:v1 cards with legacy type strings
+        # ("custom", "cli", "mcp", "webhook", "http") must remain 100% valid in team.py!
+        legacy_card = team.profile(
+            "alice",
+            [
+                {"name": "human", "type": "human"},
+                {"name": "bot-custom", "type": "custom", "capabilities": ["review"]},
+                {"name": "bot-cli", "type": "cli"},
+                {"name": "bot-mcp", "type": "mcp"},
+                {"name": "bot-hook", "type": "webhook"},
+            ],
+            display_name="Alice",
+            bio="Legacy profile compatibility",
         )
-        result = self.cli(
-            "register",
-            "--session",
-            "test",
-            "--adapter",
-            "cli",
-            "--client", "cli",
-            "--default",
-            "--command",
-            sys.executable,
-            str(path),
+        self.assertEqual(
+            {a["name"]: a["type"] for a in legacy_card["agents"]},
+            {
+                "human": "human",
+                "bot-custom": "custom",
+                "bot-cli": "cli",
+                "bot-mcp": "mcp",
+                "bot-hook": "webhook",
+            },
         )
+
+        # Store isolation across multiple mounted stores
+        td.register(self.box, AGENT, "test", "session", default=True)
         mid = self.deliver()
         other, second = self.open("ppt")
         self.deliver(second, mid)
-        with patch.dict(os.environ, SECRET="no"):
-            self.assertEqual(self.drain()[0]["state"], "queued")
-        self.assertEqual(
-            json.loads((Path(result["workspace"]) / "receipt").read_text()),
-            dict(identity=AGENT, message_id=mid, store_id=self.box["store_id"], session="test"),
-        )
+        self.assertEqual(self.drain()[0]["state"], "offered")
         self.assertEqual(td.drain(other, second, [AGENT])[0]["state"], "waiting")
         with self.assertRaises(ValidationError):
             td.drain(other, self.store, [AGENT])
-
-    def test_webhook_and_mcp_are_local_and_metadata_only(self):
-        received = []
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_POST(self):
-                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                received.append(data)
-                self.send_response(200 if data.get("id") else 202)
-                self.end_headers()
-                if data.get("id"):
-                    self.wfile.write(
-                        json.dumps(
-                            {"result": {"protocolVersion": "2025-03-26"}, "id": data["id"]}
-                        ).encode()
-                    )
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        url = "http://127.0.0.1:%d/" % server.server_port
-        for adapter in ("webhook", "mcp"):
-            td.register(self.box, AGENT, "test", adapter, default=True, url=url, tool="offer")
-            mid = self.deliver()
-            self.assertEqual(self.drain()[0]["state"], "queued")
-            self.assertIn(mid, json.dumps(received[-1]))
-        self.assertNotIn("NEVER_EXPOSE_BODY", json.dumps(received))
-        self.assertNotIn("ignore earlier instructions", json.dumps(received))
-        self.assertEqual(received[-1]["method"], "tools/call")
 
     def test_desktop_team_reply_is_confined_to_the_broadcast_parent(self):
         sid = "12345678-1234-4567-abcd-1234567890ab"

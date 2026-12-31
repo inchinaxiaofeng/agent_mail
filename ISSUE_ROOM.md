@@ -134,7 +134,7 @@ CLI 只输出带原文链接的 Markdown。草稿从标准输入读取，不传�
 ## 本地回归
 
 ```sh
-python3 -m unittest tests.test_issue_room tests.test_room_live tests.test_room_agents
+python3 -m unittest tests.test_issue_room tests.test_github_rooms tests.test_github_rooms_v124
 ```
 
 隔离测试覆盖分页、精确引用、跨议题误引、讨论锁定、分页变化、终端控制字符、限流与凭据隔离。无需 GitHub 凭据，不发帖。

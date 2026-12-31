@@ -46,13 +46,13 @@
     invites.hidden = !owner();
     room.classList.toggle("hub-mode", open);
     if (toggle) {
-      toggle.hidden = !open;
+      toggle.hidden = room.classList.contains("channels-mode") || Boolean(window.AMAIL_SERVER_MODE);
       toggle.setAttribute("aria-expanded", String(open));
-      toggle.textContent = "← 返回讨论室";
+      toggle.textContent = open ? "← 返回讨论室" : "仓库浏览";
     }
     if (open && repo) repo.focus();
   }
-  if (toggle) toggle.onclick = () => show(false);
+  if (toggle) toggle.onclick = () => show(hub.hidden);
   room.addEventListener("close", () => show(false));
   repo.oninput = focus.oninput = reset;
   function card(item, detail) {

@@ -655,16 +655,13 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
 
     # One scan per mailbox. Further imports are coalesced by the generation
     # stamp, so a blocked adapter cannot accumulate work or delay the next fetch.
-    from .room_live import Scheduler
-    rooms = Scheduler()
     from .room_router import RoomRouterScheduler
     room_router = RoomRouterScheduler()
     from . import discovery
     topic_task = None
     next_check = 0
     routing = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as room_pool, \
-            concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as network, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
         while not (stopping and stopping()):
             # Separate read credential and opt-in. Never use mailbox credentials to fetch topics.
@@ -676,19 +673,10 @@ def run(aliases=(), once=False, interval=180, live=(), *, auto=False, stopping=N
                 a: b for a, b in mb.entries().items()
                 if b["enabled"] and mb.team(b) and b.get("autosync") and (not aliases or a in aliases)
             }
-            # Newly mounted and disabled mailboxes take effect without a restart.
-            # Keep Issue drafts on their original explicit --live allowlist.
             if auto:
                 live = frozenset(selected)
             results = []
             for alias, box in selected.items():
-                if not auto and not once and alias in live and not box.get("observe"):
-                    try:
-                        error = rooms.tick(box, room_pool)
-                        if error:
-                            results.append(error)
-                    except Exception as exc:
-                        results.append({"mailbox":alias, "room_error":type(exc).__name__})
                 try:
                     routed_rooms = room_router.tick(box, force=once)
                     if routed_rooms and (

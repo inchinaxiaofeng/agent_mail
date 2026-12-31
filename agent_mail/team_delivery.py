@@ -43,15 +43,10 @@ ADAPTERS = (
     "codex-live",
     "agy-live",
     "agy-desktop",
-    "custom",
-    "cli",
-    "mcp",
-    "webhook",
-    "http",
 )
 LIVE_ADAPTERS = {"codex-live": "codex@", "agy-live": "agy@"}
 DESKTOP_ADAPTERS = {"codex-desktop", "agy-desktop"}
-COMMAND_ADAPTERS = {"cli", "custom", *LIVE_ADAPTERS}
+COMMAND_ADAPTERS = set(LIVE_ADAPTERS)
 UNMATCHED_RETRY_SECONDS = 1800
 
 
@@ -311,9 +306,6 @@ def register(
     message="",
     default=False,
     new=False,
-    command=None,
-    url="",
-    tool="",
     project="",
     ttl=0,
     live_peer=None,
@@ -333,19 +325,6 @@ def register(
         all(not value or mb.ID.fullmatch(value) for value in [thread, message]),
         "Use full thread and message IDs",
     )
-    if adapter in ("custom", "cli"):
-        mb.require(
-            isinstance(command, list)
-            and command
-            and Path(command[0]).is_absolute()
-            and all(isinstance(arg, str) for arg in command)
-            and os.access(command[0], os.X_OK),
-            "Provide a local executable and fixed argv",
-        )
-    if adapter in ("webhook", "http", "mcp"):
-        _endpoint(url)
-        if adapter == "mcp":
-            mb.require(SESSION.fullmatch(tool), "Provide the local MCP tool name")
     if adapter in LIVE_ADAPTERS:
         snapshot = VerifiedInbox(mb.open_box(box))
         active = active_addresses(snapshot)
@@ -380,9 +359,6 @@ def register(
         message=message,
         default=default,
         new=new,
-        command=command,
-        url=url,
-        tool=tool,
         project=project,
     )
     if adapter in LIVE_ADAPTERS:
@@ -515,38 +491,6 @@ def _post(url, body, headers=None):
         return response.read(65536), response.headers
 
 
-def _mcp(cfg, event):
-    url = cfg["url"]
-
-    def rpc(method, params, call_id=None, headers=None):
-        data = dict(jsonrpc="2.0", method=method, params=params)
-        if call_id is not None:
-            data["id"] = call_id
-        raw, response_headers = _post(url, data, headers)
-        if call_id is None:
-            return
-        parsed = json.loads(raw)
-        mb.require(parsed.get("id") == call_id and "result" in parsed, "MCP request failed")
-        return parsed["result"], response_headers
-
-    init, response = rpc(
-        "initialize",
-        dict(
-            protocolVersion="2025-03-26",
-            capabilities={},
-            clientInfo=dict(name="agent-mail", version="1"),
-        ),
-        1,
-    )
-    headers = {"MCP-Protocol-Version": init["protocolVersion"]}
-    if response.get("Mcp-Session-Id"):
-        headers["Mcp-Session-Id"] = response["Mcp-Session-Id"]
-    rpc("notifications/initialized", {}, headers=headers)
-    result, _ = rpc("tools/call", dict(name=cfg["tool"], arguments=event), 2, headers)
-    mb.require(not result.get("isError"), "MCP adapter failed")
-    return "queued"
-
-
 def _still_pending(store, event):
     current = store.read_message(event["message_id"], agent_id=event["identity"], mark_read=False)
     return not any(current.get(k) for k in ("is_read", "is_archived", "is_acked", "is_replied"))
@@ -607,26 +551,6 @@ def _dispatch(box, cfg, event, is_broadcast=False, *, store=None):
         return "notified"
     if adapter == "session":
         return "offered"
-    if adapter in ("cli", "custom"):
-        root = _workspace(box, event["identity"])
-        mb.require(root.resolve() == root, "Receiver workspace changed")
-        subprocess.run(
-            cfg["command"],
-            input=json.dumps(event).encode(),
-            cwd=root,
-            env={"PATH": os.defpath, "HOME": str(root)},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            timeout=30,
-        )
-        return "queued"
-    if adapter in ("webhook", "http", "mcp"):
-        _endpoint(cfg["url"])
-        if adapter == "mcp":
-            return _mcp(cfg, event)
-        _post(cfg["url"], event)
-        return "queued"
 
     if is_broadcast:
         from .team_desktop import broadcast_prompt
@@ -1095,7 +1019,7 @@ def main(argv=None):
             p.add_argument("--adapter", required=True, choices=ADAPTERS)
             p.add_argument("--desktop-session", default="", help="Existing registered agy Desktop UUID (local only)")
             p.add_argument("--reply-once", default="", help="Permit one answer to this verified local Codex question ID")
-            for opt in ("thread", "repo", "message", "url", "tool", "project"):
+            for opt in ("thread", "repo", "message", "project"):
                 p.add_argument("--" + opt, default="")
             p.add_argument(
                 "--live-peer",
@@ -1106,7 +1030,6 @@ def main(argv=None):
             p.add_argument("--default", action="store_true")
             p.add_argument("--new", action="store_true")
             p.add_argument("--ttl", type=int, default=0)
-            p.add_argument("--command", nargs=argparse.REMAINDER)
         if name == "heartbeat":
             p.add_argument("--ttl", type=int, default=120)
         if name == "finish":

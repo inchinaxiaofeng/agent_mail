@@ -29,10 +29,14 @@ extension PanelApp {
                     (() => {
                         const target = document.querySelector('\(selector)');
                         window.fixtureClicks = 0;
-                        // A visibility refresh can replace individual mail cards.
-                        document.addEventListener('click', e => {
+                        if (window._fixtureClickHandler) {
+                            document.removeEventListener('click', window._fixtureClickHandler, true);
+                        }
+                        window._fixtureClickHandler = e => {
                             if (e.isTrusted && e.target.closest('\(selector)')) window.fixtureClicks++;
-                        }, true);
+                        };
+                        // A visibility refresh can replace individual mail cards.
+                        document.addEventListener('click', window._fixtureClickHandler, true);
                         const r = target.getBoundingClientRect();
                         return [r.left+r.width/2, r.top+r.height/2];
                     })()
@@ -179,7 +183,7 @@ extension PanelApp {
                 heartbeat(at: Date().addingTimeInterval(Island.keepaliveInterval + 1))
                 precondition(island.simulatedPosts.count == before+1)
                 for data in island.simulatedPosts {
-                    precondition(Set(data.keys)==["unread","expanded","online","reviews","confirmations"] && PropertyListSerialization.propertyList(data,isValidFor:.binary))
+                    precondition(Set(data.keys)==["unread","room_unread","expanded","online","reviews","confirmations"] && PropertyListSerialization.propertyList(data,isValidFor:.binary))
                 }
                 @MainActor func shortcut(_ code: UInt16, up: Bool = false, shift: Bool = false) -> NSEvent {
                     NSEvent.keyEvent(with: up ? .keyUp : .keyDown, location:.zero, modifierFlags:shift ? .shift : [],
@@ -344,14 +348,17 @@ extension PanelApp {
                 precondition(booted && panel.level == .floating && !panel.hidesOnDeactivate)
                 try await wait("innerHeight===52", "I('am-fold').click()")
                 try await wait("innerHeight>400", "I('am-fold').click()")
-                try await firstClick("#am-sent")
-                try await wait("I('am-sent').ariaPressed==='true' && !!Q('.am-done')")
+                try await wait("!!Q('.pane-toolbar #btn-mark-all-read + #filter-unread-btn + #btn-refresh-mail') && !I('btn-mark-all-read').hidden")
+                try await firstClick("#am-more")
+                try await wait("!I('more-menu-popover').hidden && I('am-more').getAttribute('aria-expanded')==='true' && innerHeight>=540")
+                try await firstClick("[data-menu-nav=\"mail:sent\"]")
+                try await wait("I('more-menu-popover').hidden && !!Q('.am-done') && innerHeight===288")
                 try await snap("empty")
-                try await wait("!!Q('.pane-toolbar #btn-mark-all-read + #filter-unread-btn + #am-archived + #btn-refresh-mail') && !I('btn-mark-all-read').hidden && !!Q('#am-archived svg path')")
-                try await firstClick("#am-archived")
-                try await wait("I('am-archived').ariaPressed==='true' && I('am-sent').ariaPressed==='false' && !!Q('.am-done')")
-                try await wait("!!Q('.msg-card') && !I('mail-list').innerText.includes('PRIVATE_FIXTURE')","I('am-inbox').click()")
-                try await wait("I('am-archived').ariaPressed==='false' && !!Q('#am-archived svg path')")
+                try await firstClick("#am-more")
+                try await wait("!I('more-menu-popover').hidden && innerHeight>=540")
+                try await firstClick("[data-menu-nav=\"mail:archived\"]")
+                try await wait("I('more-menu-popover').hidden && !!Q('.am-done') && innerHeight===288")
+                try await wait("!!Q('.msg-card') && !I('mail-list').innerText.includes('PRIVATE_FIXTURE') && I('am-inbox').ariaPressed==='true'","I('am-inbox').click()")
                 try await wait("I('mail-list').childElementCount===1 && I('mail-list').innerText.includes('时间')","I('mail-search-input').value='本周'; I('mail-search-input').dispatchEvent(new Event('input'))")
                 try await wait("I('mail-list').childElementCount===4","I('btn-search-clear').click()")
                 hostChanged(replacing(host(true)))

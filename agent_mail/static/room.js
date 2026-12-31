@@ -1295,6 +1295,9 @@
       room.classList.remove("hub-mode");
       loadChannels();
     } else {
+      hubToggle.hidden = false;
+      hubToggle.textContent = "仓库浏览";
+      hubToggle.setAttribute("aria-expanded", "false");
       loadRepos({ backgroundSync: true });
     }
   }

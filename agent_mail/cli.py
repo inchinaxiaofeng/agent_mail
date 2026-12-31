@@ -157,17 +157,7 @@ def _build_parser() -> argparse.ArgumentParser:
     room.add_argument("--body", dest="room_body", default=None)
     room.add_argument("--body-file", dest="room_body_file", default=None)
     room.add_argument("--dispatch", dest="room_dispatch", action="store_true")
-    actions = room.add_mutually_exclusive_group()
-    for flag, action in [("list","list"), ("subscribe","subscribe"), ("unsubscribe","unsubscribe"), ("signals","signals"),
-                         ("install-action","install"), ("install-agent-action","install-agent"), ("check","check")]:
-        actions.add_argument("--"+flag, dest="action", action="store_const", const=action)
-    actions.add_argument("--ping", metavar="AGENT@LOGIN", help="Sign your original Issue comment from stdin")
-    room.add_argument("--from", dest="room_sender", metavar="AGENT@LOGIN", help="Local sender for --ping only (default human)")
-    room.add_argument("--as", dest="room_target", metavar="AGENT@LOGIN", help="Local subscriber (default codex)")
-    room.add_argument("--client", dest="room_client", choices=("cli",), help="Explicit local CLI draft permission, never implied by Desktop")
-    room.add_argument("--wake", default="", metavar="SESSION", help="Local Codex/AGY Live session or claude:MODEL for cc")
-    room.add_argument("--allow", default="", metavar="ROLE@LOGIN", help="Allow this exact signed sender")
-    actions.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
+    room.add_argument("--draft", action="store_true", help="Read your reply from stdin and print local Markdown only")
 
     p_afk = sub.add_parser("afk", parents=[common], help="Show local AFK status")
     p_afk.add_argument("action", choices=["status"])
@@ -1059,10 +1049,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
     if args.command == "room":
         from . import issue_room
-        if args.url in ("repos", "list", "show", "join", "mute", "comment", "sync") and not (
-            args.action or args.ping is not None or args.room_client or args.wake
-            or args.allow or args.room_sender is not None or args.room_target is not None or args.draft
-        ):
+        if args.url in ("repos", "list", "show", "join", "mute", "comment", "sync") and not args.draft:
             if args.mailbox or home or node:
                 raise ValueError("room subcommands do not use --mailbox, --home or --node")
             from . import github_rooms, mailboxes as mb, room_router
@@ -1136,12 +1123,6 @@ def _dispatch(args: argparse.Namespace) -> int:
                     ]
                     result = {"results": results}
             _print_json(result, pretty=pretty)
-            return 0
-        if args.action or args.ping is not None or args.room_client or args.wake or args.allow or args.room_sender is not None or args.room_target is not None:
-            if not args.mailbox or home or node:
-                raise ValueError("Specify --mailbox ALIAS before room")
-            from . import room_live
-            _print_json(room_live.dispatch(args), pretty=pretty)
             return 0
         if args.mailbox or home or node or not args.url:
             raise ValueError("room uses an explicit GitHub link, not a mailbox or mail home")

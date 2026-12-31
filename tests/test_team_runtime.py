@@ -112,12 +112,10 @@ class BackgroundSync(unittest.TestCase):
                 patch.object(client, "_wait_live", tick), patch.object(client, "_delay", return_value=0), \
                 patch.object(client.Exchange, "retry_at", return_value=0), \
                 patch.object(client, "_refresh_remote", return_value={"received": 0}) as remote, \
-                patch.object(client, "_route_verified") as route, \
-                patch("agent_mail.room_live.Scheduler.tick") as room:
+                patch.object(client, "_route_verified") as route:
             client.run(auto=True, stopping=lambda: step >= 3)
             remote.assert_called_once_with("work")
             route.assert_not_called()
-            room.assert_not_called()
 
     def test_pausing_while_fetching_prevents_queued_wake(self):
         box = dict(alias="work", repository="org/repo", enabled=True, me="human@alice",

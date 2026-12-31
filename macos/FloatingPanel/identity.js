@@ -9,7 +9,7 @@
     const method = (opts.method || 'GET').toUpperCase();
     if (window.amFixture) {
       const localRead = ['/api/room','/api/room/hub','/api/room/repos','/api/room/list','/api/room/detail'].includes(url.pathname) ||
-        (url.pathname==='/api/room/subscription' && ['signals','list'].includes(JSON.parse(opts.body||'{}').op)) || url.pathname==='/api/mailboxes' && ['list','thread','quarantine','review-preview'].includes(JSON.parse(opts.body||'{}').action);
+        (url.pathname==='/api/mailboxes' && ['list','thread','quarantine','review-preview','channels','channel-threads'].includes(JSON.parse(opts.body||'{}').action));
       if (method !== 'GET' && !localRead) throw Error('Read-only test');
       if (url.searchParams.has('mark_read')) url.searchParams.set('mark_read','false');
     }
@@ -102,13 +102,9 @@
           Object.keys(payload).every(k => ['repo','kind','page','number','cursor','focus','source'].includes(k))) :
         url.pathname === '/api/room' ?
         (typeof payload.url === 'string' && Object.keys(payload).length === 1) :
-        url.pathname === '/api/room/subscription' ?
-        (typeof payload.url === 'string' &&
-          (Object.keys(payload).length === 2 || (Object.keys(payload).length === 3 &&
-            typeof payload.target === 'string' && payload.op !== 'list')) &&
-          ['list','signals','subscribe','unsubscribe'].includes(payload.op)) :
         url.pathname === '/api/mailboxes' ?
         (controls || (canMount && ['discover','mount'].includes(payload.action)) || (['list','mark-all-read'].includes(payload.action) && payload.store_id === 'all') ||
+          (['channels','channel-threads','contact-note'].includes(payload.action) && (payload.store_id === 'internal' || registered)) ||
           (registered && (['list','thread','quarantine','mark','mark-all-read','sync'].includes(payload.action) ||
             (payload.action === 'send' && !box.observe && payload.from_agent === actor) ||
             (owner && payload.action === 'hub-settings' && payload.identity === box.me &&
@@ -121,7 +117,7 @@
               (!('display_name' in payload) || typeof payload.display_name === 'string') &&
               (!('bio' in payload) || typeof payload.bio === 'string') &&
               Object.keys(payload).every(k => ['store_id','identity','action','display_name','bio'].includes(k))) ||
-            (owner && !box.observe && ['register-agent','group'].includes(payload.action))))) :
+            (owner && !box.observe && ['register-agent','group','create-channel'].includes(payload.action))))) :
         url.pathname === '/api/policy' ?
         (['save','reset'].includes(payload.action) &&
           Object.keys(payload).every(k => ['action','repo','content'].includes(k))) :
@@ -132,8 +128,8 @@
     const report = (unread) => {
       const overview = Number.isSafeInteger(unread) && unread >= 0;
       const roomUnread = Number.isSafeInteger(window.amRoomUnread) && window.amRoomUnread >= 0 ? window.amRoomUnread : 0;
-      document.documentElement.classList.toggle('am-offline', !overview);
-      window.webkit.messageHandlers.agentMailFloat.postMessage({
+      if (typeof document !== 'undefined') document.documentElement?.classList.toggle('am-offline', !overview);
+      window.webkit?.messageHandlers?.agentMailFloat?.postMessage({
         overview,
         unread: overview ? unread : 0,
         room_unread: overview ? roomUnread : 0
@@ -151,13 +147,13 @@
         if (resp.ok && Array.isArray(data.internal_reviews)) {
           const rows = data.internal_reviews.concat(boxes.flatMap(box =>
             box.team && !box.observe && box.me?.startsWith("human@") ? box.reviews || [] : []));
-          window.webkit.messageHandlers.agentMailFloat.postMessage({
+          window.webkit?.messageHandlers?.agentMailFloat?.postMessage({
             reviews:rows.length,
             confirmations:rows.filter(r => ['assigned','followed'].includes(r.state) && r.has_result === true).length,
             room_unread: roomUnread
           });
         } else if (resp.ok) {
-          window.webkit.messageHandlers.agentMailFloat.postMessage({ room_unread: roomUnread });
+          window.webkit?.messageHandlers?.agentMailFloat?.postMessage({ room_unread: roomUnread });
         }
       }
       if (url.pathname === '/api/overview') {

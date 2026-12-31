@@ -34,7 +34,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   }
   function refresh() {
     const box = mail.id === "internal" || mail.id === "all" ? null : mail.context(mail.id);
-    if ($("team-tools")) $("team-tools").hidden = true;
+    if ($("team-tools")) $("team-tools").hidden = !box?.team;
     document.documentElement.classList.toggle("mb-team", !!box?.team);
     if (!box?.team) return;
     const options = box.identities.map(id => {
@@ -426,7 +426,7 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
       error();
 
       if (kind === "http-sqlite") {
-        const endpoint = addField(dynamic, "endpoint", "服务器地址 (HTTP/HTTPS)", "", "例如 http://172.22.16.16:8769", true, "url");
+        const endpoint = addField(dynamic, "endpoint", "服务器地址 (HTTP/HTTPS)", "", "例如 http://127.0.0.1:8765", true, "url");
         addField(dynamic, "token", "Bearer Token 或环境变量名（可选）", "", "例如 AMAIL_SERVER_TOKEN 或直接粘贴 Token", false);
 
         const modeRow = element("div", "form-row");
