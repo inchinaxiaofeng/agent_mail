@@ -728,6 +728,221 @@
     }
   };
 
+  const modeTabs = $("room-mode-tabs");
+  const hubToggle = $("hub-toggle");
+  const channelsPane = $("mail-channels-pane");
+  const chListEl = $("ch-list");
+  const chStatusEl = $("ch-status");
+  const chFeedEl = $("ch-feed");
+  const chRefreshBtn = $("ch-refresh");
+  const chSubjectInput = $("ch-subject");
+  const chBodyInput = $("ch-body");
+  const chNoteEl = $("ch-note");
+  const chBackBtn = $("ch-back");
+  const chSendBtn = $("ch-send");
+  let roomMode = "channels";
+  let chItems = [];
+  let activeChannel = "all";
+  let activeChThread = null;
+  let chBusy = false;
+
+  async function mailboxPost(payload) {
+    const res = await fetch("/api/mailboxes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Amail": "mailboxes" },
+      body: JSON.stringify(payload || {})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "请求失败（HTTP " + res.status + "）");
+    return data;
+  }
+
+  function currentMailboxInfo() {
+    const sel = document.querySelector(".mb-pick");
+    const val = sel && sel.value && sel.value !== "all" && sel.value !== "mount" ? sel.value : "internal";
+    return val;
+  }
+
+  function renderChannelTabs() {
+    chListEl.replaceChildren();
+    for (const c of chItems) {
+      const chip = el("button", "", "room-repo-chip");
+      chip.type = "button";
+      chip.setAttribute("aria-pressed", String(c.name === activeChannel));
+      chip.append(el("span", "#" + c.name, "room-repo-name"), el("span", String(c.thread_count || 0), "room-repo-count"));
+      chip.onclick = () => {
+        activeChannel = c.name;
+        activeChThread = null;
+        renderChannelTabs();
+        loadChannelThreads();
+      };
+      chListEl.append(chip);
+    }
+  }
+
+  async function loadChannels() {
+    const sid = currentMailboxInfo();
+    chStatusEl.textContent = "正在加载公开频道…";
+    try {
+      const data = await mailboxPost({ action: "channels", store_id: sid });
+      chItems = Array.isArray(data.channels) ? data.channels : [];
+      if (!chItems.some(c => c.name === activeChannel)) activeChannel = chItems[0]?.name || "all";
+      renderChannelTabs();
+      await loadChannelThreads();
+    } catch (err) {
+      chStatusEl.textContent = errMessage(err);
+    }
+  }
+
+  async function loadChannelThreads() {
+    const sid = currentMailboxInfo();
+    chBackBtn.hidden = true;
+    chSubjectInput.hidden = false;
+    chSendBtn.textContent = "发布话题";
+    chStatusEl.textContent = "正在加载 #" + activeChannel + " 话题…";
+    try {
+      const data = await mailboxPost({ action: "channel-threads", store_id: sid, channel: activeChannel });
+      const threads = Array.isArray(data.threads) ? data.threads : [];
+      chFeedEl.replaceChildren();
+      if (!threads.length) {
+        chFeedEl.append(el("p", "当前频道暂无公开话题，可在下方直接发布。", "room-empty"));
+      } else {
+        for (const t of threads) {
+          const card = el("article", "", "room-item");
+          const head = el("div", "", "room-item-head");
+          const titleBtn = btn(t.subject || "（无标题）", () => openChannelThread(t), "room-item-title");
+          head.append(titleBtn, el("span", t.message_count + " 条", "room-badge room-badge-joined"));
+          const meta = el("div", "", "room-item-meta");
+          meta.append(el("span", [t.author, formatTime(t.latest_at)].filter(Boolean).join(" · "), "room-meta-text"));
+          card.append(head, meta);
+          if (t.latest_preview) card.append(el("p", t.latest_preview, "room-reason"));
+          card.onclick = e => { if (!e.target.closest("button, a")) openChannelThread(t); };
+          chFeedEl.append(card);
+        }
+      }
+      chStatusEl.textContent = "#" + activeChannel + " · " + threads.length + " 个公开话题 · 标准邮件线程存储";
+      chNoteEl.textContent = "目标地址：" + (activeChannel === "all" ? "all@all" : "#" + activeChannel) + " · 零 GitHub 依赖。";
+    } catch (err) {
+      chStatusEl.textContent = errMessage(err);
+    }
+  }
+
+  async function openChannelThread(t) {
+    const sid = currentMailboxInfo();
+    activeChThread = t;
+    chBackBtn.hidden = false;
+    chSubjectInput.hidden = true;
+    chSendBtn.textContent = "回复话题";
+    chStatusEl.textContent = "正在加载话题详情…";
+    try {
+      let messages = [];
+      if (sid === "internal") {
+        const res = await fetch("/api/threads/" + encodeURIComponent(t.thread_id));
+        const data = await res.json();
+        messages = data.messages || [];
+      } else {
+        const data = await mailboxPost({ action: "thread", store_id: sid, thread_id: t.thread_id });
+        messages = data.messages || [];
+      }
+      chFeedEl.replaceChildren();
+      for (const m of messages) {
+        const card = el("article", "", "room-comment");
+        const head = el("div", "", "room-comment-head");
+        head.append(el("strong", m.from || m.from_agent || "unknown", "room-comment-author"),
+          el("span", formatTime(m.created_at), "room-comment-time"));
+        card.append(head, el("p", m.body || "", "room-comment-body"));
+        chFeedEl.append(card);
+      }
+      chStatusEl.textContent = (t.subject || "（无标题）") + " · " + messages.length + " 条消息";
+    } catch (err) {
+      chStatusEl.textContent = errMessage(err);
+    }
+  }
+
+  async function sendChannelMessage() {
+    if (chBusy) return;
+    const sid = currentMailboxInfo();
+    const body = chBodyInput.value.trim();
+    const subject = chSubjectInput.value.trim();
+    if (!body) return;
+    if (!activeChThread && !subject) {
+      chNoteEl.textContent = "新建公开话题请填写标题。";
+      return;
+    }
+    chBusy = true;
+    chSendBtn.disabled = true;
+    try {
+      const target = activeChannel === "all" ? "all@all" : "#" + activeChannel;
+      if (sid === "internal") {
+        const res = await fetch("/api/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            from_agent: localStorage.getItem("agent_mail_persona") || "human",
+            to: activeChThread ? [activeChThread.author] : ["all@all"],
+            subject: activeChThread ? "Re: " + activeChThread.subject : subject,
+            body,
+            type: "note",
+            ...(activeChThread ? { reply_to: activeChThread.latest_id } : {})
+          })
+        });
+        if (!res.ok) throw new Error("发送失败（HTTP " + res.status + "）");
+      } else {
+        const boxesRes = await fetch("/api/mailboxes").then(r => r.json());
+        const box = (boxesRes.boxes || []).find(b => b.store_id === sid);
+        if (!box) throw new Error("未找到当前邮箱");
+        if (box.observe) throw new Error("当前邮箱为只读模式");
+        const to = activeChThread ? activeChThread.author : target;
+        await mailboxPost({
+          action: "send",
+          store_id: sid,
+          identity: box.me,
+          from_agent: box.me,
+          to,
+          subject: activeChThread ? "Re: " + activeChThread.subject : subject,
+          body,
+          type: "note",
+          ...(activeChThread ? { reply_to: activeChThread.latest_id } : {})
+        });
+      }
+      chBodyInput.value = "";
+      chSubjectInput.value = "";
+      if (activeChThread) await openChannelThread(activeChThread);
+      else await loadChannels();
+    } catch (err) {
+      chNoteEl.textContent = "发送失败：" + errMessage(err);
+    } finally {
+      chBusy = false;
+      chSendBtn.disabled = false;
+    }
+  }
+
+  function setRoomMode(nextMode) {
+    roomMode = nextMode === "github" ? "github" : "channels";
+    for (const b of modeTabs.querySelectorAll("button[data-room-mode]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.roomMode === roomMode));
+    }
+    const isChannels = roomMode === "channels";
+    room.classList.toggle("channels-mode", isChannels);
+    channelsPane.hidden = !isChannels;
+    hubToggle.hidden = isChannels;
+    if (isChannels) {
+      room.classList.remove("hub-mode");
+      loadChannels();
+    } else {
+      loadRepos();
+    }
+  }
+
+  modeTabs.addEventListener("click", e => {
+    const b = e.target.closest("button[data-room-mode]");
+    if (!b || b.dataset.roomMode === roomMode) return;
+    setRoomMode(b.dataset.roomMode);
+  });
+  chRefreshBtn.onclick = () => activeChThread ? openChannelThread(activeChThread) : loadChannels();
+  chBackBtn.onclick = () => { activeChThread = null; loadChannelThreads(); };
+  chSendBtn.onclick = sendChannelMessage;
+
   $("btn-room").onclick = () => {
     if (!room.open) bridge ? room.show() : room.showModal();
     viewMode = "list";
@@ -735,7 +950,7 @@
     detailBar.hidden = true;
     replyFooter.hidden = true;
     feed.classList.remove("room-detail-mode");
-    loadRepos();
+    setRoomMode("channels");
   };
 
   $("room-close").onclick = () => room.close();

@@ -14,19 +14,23 @@ from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import __version__, contact_notes, mailboxes as mb, team
+from . import __version__, channels as ch, contact_notes, mailboxes as mb, team, team_client
 from .mailbox_api import revision
 from .models import CursorState, utc_now_iso
 from .store import MailStore, NotFoundError, ValidationError, _build_reply_lookup
 from .sync import _file_lock
+from .transport import transport_kind
 
 API_VERSION = "v1"
 CAPABILITIES = [
     "mailboxes",
     "messages",
     "threads",
+    "channels",
     "contacts",
     "contact_notes",
+    "profile",
+    "mark_all_read",
     "sync",
     "events_poll",
     "events_sse",
@@ -177,6 +181,8 @@ def _list_mailboxes(server: Any) -> Dict[str, Any]:
             "id": "internal",
             "alias": "internal",
             "kind": "internal",
+            "transport": "local",
+            "supports_github_hub": False,
             "me": server.default_agent,
             "observe": False,
             **internal_counts,
@@ -187,12 +193,17 @@ def _list_mailboxes(server: Any) -> Dict[str, Any]:
         msgs = list(store._iter_messages())
         replies = _build_reply_lookup(msgs)
         counts = _mail_counts(store, box["me"], msgs, replies)
+        tk = transport_kind(box)
+        tcfg = box.get("transport") if isinstance(box.get("transport"), dict) else {}
         items.append(
             {
                 "id": box["store_id"],
                 "alias": box["alias"],
                 "store_id": box["store_id"],
                 "kind": "team" if mb.team(box) else "external",
+                "transport": tk,
+                "endpoint": tcfg.get("endpoint", "") if tk == "http-sqlite" else "",
+                "supports_github_hub": tk == "git-bare",
                 "repository": box["repository"],
                 "me": box["me"],
                 "identities": mb.senders(box),
@@ -295,6 +306,7 @@ def handle_v1_request(
             "ok": True,
             "version": __version__,
             "api_version": API_VERSION,
+            "mode": "local_gateway",
             "auth_required": bool(server.api_token),
             "capabilities": list(CAPABILITIES),
         }
@@ -336,6 +348,7 @@ def handle_v1_request(
             scope = _query_str(qs, "scope", "mine") or "mine"
             unread = _query_bool(qs, "unread", default=False)
             after = _query_str(qs, "after")
+            channel = _query_str(qs, "channel")
             q = _query_str(qs, "q")
             limit = _query_int(qs, "limit", default=100, minimum=0)
             include_system = _query_bool(qs, "include_system", default=False)
@@ -350,6 +363,10 @@ def handle_v1_request(
                 include_system=include_system,
             )
             msgs = _filter_after_cursor(store, listed["messages"], after)
+            if channel:
+                slug = ch.normalize_channel_name(channel)
+                ch_tids = {t["thread_id"] for t in ch.list_channel_threads([m.to_dict(include_body=True) for m in store._iter_messages()], slug)}
+                msgs = [m for m in msgs if (m.get("thread_id") or m.get("id")) in ch_tids]
             if limit > 0:
                 msgs = msgs[:limit]
             next_cursor = msgs[0]["id"] if msgs else after
@@ -448,6 +465,73 @@ def handle_v1_request(
                     reason=reason,
                 )
             return HTTPStatus.OK, {"mailbox": mailbox_id, "action": action, "cursor": cursor}
+
+        # GET /api/v1/mailboxes/<mailbox>/channels
+        if tail == ["channels"] and method in ("GET", "HEAD"):
+            all_msgs = list(store._iter_messages())
+            groups = list(team.directory(all_msgs)[1].values()) if box is not None and mb.team(box) else []
+            normalized = [m.to_dict(include_body=True) for m in all_msgs]
+            return HTTPStatus.OK, {
+                "mailbox": mailbox_id,
+                "channels": ch.build_channels(normalized, groups=groups),
+            }
+
+        # POST /api/v1/mailboxes/<mailbox>/channels
+        if tail == ["channels"] and method == "POST":
+            body = handler._read_json_body(allow_empty=False)
+            slug = ch.normalize_channel_name(body.get("name"), allow_default=False)
+            mb.require(box is not None and mb.team(box) and not box.get("observe"), "Writable team mailbox required")
+            members = body.get("members")
+            if not members:
+                roster = team.directory(store._iter_messages())
+                members = [a for a in team.targets(box, store, roster) if not a.startswith("#") and not a.startswith("all@") and a not in ("human@all", "agents@all")]
+                if box["me"] not in members:
+                    members.append(box["me"])
+            announced = team.announce(box, team.group(slug, list(members)))
+            return HTTPStatus.CREATED, {
+                "mailbox": mailbox_id,
+                "channel": {"name": slug, "target": f"#{slug}", "kind": "group", "members": sorted(set(members))},
+                "delivery": announced.get("delivery", "verified"),
+            }
+
+        # GET /api/v1/mailboxes/<mailbox>/channels/<name>/threads
+        if len(tail) == 3 and tail[0] == "channels" and tail[2] == "threads" and method in ("GET", "HEAD"):
+            slug = ch.normalize_channel_name(tail[1])
+            normalized = [m.to_dict(include_body=True) for m in store._iter_messages()]
+            threads = ch.list_channel_threads(normalized, slug)
+            return HTTPStatus.OK, {"mailbox": mailbox_id, "channel": slug, "threads": threads, "count": len(threads)}
+
+        # GET /api/v1/mailboxes/<mailbox>/profile
+        if tail == ["profile"] and method in ("GET", "HEAD"):
+            if box is not None and mb.team(box):
+                roster = team.directory(store._iter_messages())
+                owner_user = box["me"].split("@")[1]
+                published = (roster[0] or {}).get(owner_user)
+                own_local = team.local_profile(box)
+                return HTTPStatus.OK, {
+                    "mailbox": mailbox_id,
+                    "agent": box["me"],
+                    "username": owner_user,
+                    "display_name": published.get("display_name", "") if published is not None else own_local.get("display_name", ""),
+                    "bio": published.get("bio", "") if published is not None else own_local.get("bio", ""),
+                }
+            return HTTPStatus.OK, {
+                "mailbox": mailbox_id,
+                "agent": default_agent,
+                "username": default_agent,
+                "display_name": "",
+                "bio": "",
+            }
+
+        # PUT /api/v1/mailboxes/<mailbox>/profile
+        if tail == ["profile"] and method == "PUT":
+            mb.require(box is not None and mb.team(box) and not box.get("observe") and box["me"].startswith("human@"), "Writable team owner mailbox required")
+            body = handler._read_json_body(allow_empty=False)
+            display_name = body.get("display_name") if "display_name" in body else None
+            bio = body.get("bio") if "bio" in body else None
+            mb.require(display_name is not None or bio is not None, "Provide display_name or bio")
+            res = team_client.update_profile(box, display_name=display_name, bio=bio)
+            return HTTPStatus.OK, {"mailbox": mailbox_id, "agent": box["me"], **res}
 
         # GET /api/v1/mailboxes/<mailbox>/contacts
         if tail == ["contacts"] and method in ("GET", "HEAD"):

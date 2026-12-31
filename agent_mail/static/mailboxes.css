@@ -188,3 +188,7 @@ html:not(.web) #reply-form.mb-external :is(#reply-type-pills,#am-options) { disp
 .hub-setup summary, .hub-setup a { color:var(--accent-text,var(--accent)); cursor:pointer }
 .hub-setup > div { margin-top:8px }
 .hub-setup code { display:block; margin-top:6px; padding:8px; background:var(--bg-subtle); white-space:pre-wrap; user-select:all; -webkit-user-select:all }
+.team-backend-switch { display:flex; gap:6px; padding:3px; border-radius:var(--radius-sm); background:var(--bg-subtle); border:1px solid var(--border) }
+.team-backend-switch .btn { flex:1; justify-content:center }
+.team-backend-fields { display:flex; flex-direction:column; gap:12px }
+.team-mode-row { display:flex; gap:12px; flex-wrap:wrap }

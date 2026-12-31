@@ -517,6 +517,24 @@
 #room #hub article.hub-child { margin-left: 20px; border-left: 2px solid var(--accent); padding-left: 10px; }
 #room #hub div { flex-wrap: wrap; }
 #room #hub div:empty { display: none; }
+#room.channels-mode > :not(header, #mail-channels-pane),
+#room #mail-channels-pane[hidden] { display: none !important; }
+#room #room-mode-tabs {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 9px; background: var(--bg-subtle); border: 1px solid var(--border);
+}
+#room #room-mode-tabs button { padding: 4px 9px; font-size: 12.5px; color: var(--text-secondary); border-radius: 7px; }
+#room #room-mode-tabs button[aria-pressed=true] {
+  background: var(--bg-surface); color: var(--accent-text); font-weight: 600;
+}
+#room #mail-channels-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#room #ch-toolbar { display: flex; align-items: center; gap: 8px; padding: 4px 20px 10px; flex-shrink: 0; }
+#room #ch-list { display: flex; align-items: center; gap: 6px; overflow-x: auto; flex: 1; }
+#room #ch-status { margin: 0; padding: 0 20px 8px; font-size: 12.5px; color: var(--text-secondary); flex-shrink: 0; }
+#room #ch-feed { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--border); padding: 8px 20px 16px; }
+#room #ch-composer { display: flex; flex-direction: column; gap: 6px; padding: 10px 20px 14px; border-top: 1px solid var(--border); background: var(--bg-app); flex-shrink: 0; }
+#room #ch-send { background: var(--accent); color: #fff; font-weight: 600; padding: 7px 14px; }
+#room #ch-note { margin-right: auto; font-size: 12px; color: var(--text-secondary); }
 @media (max-width: 510px) {
   #room #hub-repo { flex-basis: 100%; }
   #room #hub { padding: 10px 14px; gap: 6px; }

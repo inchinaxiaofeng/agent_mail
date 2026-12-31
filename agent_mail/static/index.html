@@ -168,9 +168,9 @@
           <div class="nav-section">
             <div class="nav-section-title">协作</div>
             <nav class="nav-list">
-              <button class="nav-item" id="btn-room" type="button" aria-haspopup="dialog" title="GitHub 讨论室">
+              <button class="nav-item" id="btn-room" type="button" aria-haspopup="dialog" title="频道与公开话题">
                 <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 4h16v12H9l-5 4zM8 8h8m-8 4h5"/></svg></span>
-                <span class="nav-label">讨论室</span>
+                <span class="nav-label">频道 / 讨论</span>
               </button>
               <button class="nav-item" data-nav="plans" type="button">
                 <span class="nav-icon">
@@ -937,10 +937,33 @@
   <script src="/static/delivery.js" defer></script>
   <dialog id="room" aria-labelledby="room-title">
     <header>
-      <h2 id="room-title">GitHub 讨论室</h2>
-      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub">高级浏览 / Board</button>
-      <button type="button" id="room-close" aria-label="关闭讨论室">×</button>
+      <h2 id="room-title">频道与公开话题</h2>
+      <div id="room-mode-tabs" role="tablist" aria-label="讨论后端">
+        <button type="button" data-room-mode="channels" role="tab" aria-pressed="true">公开频道</button>
+        <button type="button" data-room-mode="github" role="tab" aria-pressed="false">GitHub 扩展</button>
+      </div>
+      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub" hidden>高级浏览 / Board</button>
+      <button type="button" id="room-close" aria-label="关闭频道">×</button>
     </header>
+    <section id="mail-channels-pane" aria-label="基于邮件线程的公开频道">
+      <div id="ch-toolbar">
+        <nav id="ch-list" aria-label="频道列表"></nav>
+        <div id="ch-actions">
+          <button type="button" id="ch-refresh">刷新</button>
+        </div>
+      </div>
+      <p role="status" id="ch-status">正在加载公开频道…</p>
+      <section id="ch-feed" tabindex="0" aria-label="话题线程"></section>
+      <footer id="ch-composer">
+        <input id="ch-subject" type="text" maxlength="200" placeholder="话题标题（新建公开线程时必填）" aria-label="话题标题">
+        <textarea id="ch-body" maxlength="16000" rows="2" placeholder="发布到当前频道的邮件线程…" aria-label="消息正文"></textarea>
+        <div class="room-reply-actions">
+          <small id="ch-note" role="status">通过标准邮件线程存储，零 GitHub 依赖。</small>
+          <button type="button" id="ch-back" hidden>← 返回话题</button>
+          <button type="button" id="ch-send">发布话题</button>
+        </div>
+      </footer>
+    </section>
     <section id="hub" hidden aria-label="GitHub 仓库协作">
       <form id="hub-open">
         <input id="hub-repo" required maxlength="145" placeholder="OWNER/REPO" aria-label="GitHub 仓库" spellcheck="false" autocomplete="off">

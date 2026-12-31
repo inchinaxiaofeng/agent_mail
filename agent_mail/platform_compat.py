@@ -511,7 +511,10 @@ def connect_sqlite(
     for attempt in range(attempts):
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(dsn, timeout=timeout, uri=use_uri, **kwargs)
+            connect_kwargs = dict(kwargs)
+            if use_uri:
+                connect_kwargs["uri"] = True
+            conn = sqlite3.connect(dsn, timeout=timeout, **connect_kwargs)
             conn.execute(f"PRAGMA busy_timeout = {wait_ms}")
             return conn
         except sqlite3.OperationalError as exc:
