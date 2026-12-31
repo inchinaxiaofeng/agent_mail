@@ -9,7 +9,7 @@ from .store import ValidationError
 
 CHANNEL_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 DIRECTORY_REF = "amail:directory:v1"
-BROADCAST_TARGETS = ("all@all", "human@all", "agents@all")
+BROADCAST_TARGETS = ("all", "all@all", "human@all", "agents@all")
 DEFAULT_CHANNEL = "all"
 
 

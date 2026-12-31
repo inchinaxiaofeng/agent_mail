@@ -21,14 +21,14 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top Header Bar -->
+    <!-- Row 1: Top Header Bar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button id="btn-sidebar-toggle" class="icon-btn mobile-only" type="button" aria-label="打开导航" title="打开导航">
+        <button id="btn-sidebar-toggle" class="icon-btn mobile-only" type="button" aria-label="打开导航" title="打开导航" hidden>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
 
-        <button class="brand" id="brand-home" type="button" title="返回待处理" aria-label="返回待处理">
+        <button class="brand" id="brand-home" type="button" title="返回收件箱" aria-label="返回收件箱">
           <span class="brand-mark" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="2" y="4" width="20" height="16" rx="3"/>
@@ -38,36 +38,6 @@
           <span class="brand-title">Amail</span>
         </button>
         <div id="mailbox-switch"></div>
-      </div>
-      <div id="mail-search-slot"></div>
-
-      <div class="topbar-right">
-        <button id="review-alert" class="btn btn-sm" type="button" aria-haspopup="dialog" aria-controls="modal-reviews" hidden>
-          <span class="review-alert-total">待审 <span id="review-alert-count" aria-live="polite" aria-atomic="true">0</span></span>
-          <span id="review-alert-confirm" aria-live="polite" aria-atomic="true" hidden></span>
-        </button>
-        <button id="btn-invites" class="btn btn-subtle btn-sm" type="button" aria-haspopup="dialog" title="待处理邀请" hidden>
-          <span>邀请</span><span id="count-invites" class="nav-badge badge-attention" aria-live="polite"></span>
-        </button>
-        <button id="btn-poll-toggle" class="poll-pill" type="button" aria-pressed="true" title="每 5 秒刷新一次，点击暂停或恢复">
-          <span class="poll-dot" id="poll-dot"></span>
-          <span id="poll-label">自动刷新</span>
-        </button>
-
-        <div class="git-bar" id="git-bar">
-          <button id="btn-sync-now" class="btn btn-subtle btn-sm" type="button" aria-label="同步邮箱" title="同步当前邮箱仓库">
-            <svg class="sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-            <span>同步</span>
-          </button>
-        </div>
-        <button id="btn-policy-open" class="btn btn-subtle btn-sm" type="button" aria-haspopup="dialog" aria-controls="modal-policy" title="编辑自然语言审批与回复规则">
-          <span>审批规则</span>
-        </button>
-        <button id="btn-theme-toggle" class="icon-btn" type="button" aria-label="切换主题" title="切换浅色或深色主题">
-          <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
-          <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-        </button>
-
         <div class="persona-control" title="切换当前身份">
           <label for="persona-select" class="persona-label">身份</label>
           <div class="persona-picker">
@@ -80,10 +50,136 @@
             <button id="btn-custom-persona-cancel" class="icon-btn icon-btn-xs" type="button" title="取消">&times;</button>
           </div>
         </div>
+      </div>
 
-        <button id="btn-mobile-compose" class="btn btn-primary mobile-only" type="button">写信</button>
+      <div id="mail-search-slot"></div>
+
+      <div class="topbar-right">
+        <button id="review-alert" class="btn btn-sm" type="button" aria-haspopup="dialog" aria-controls="modal-reviews" hidden>
+          <span class="review-alert-total">待审 <span id="review-alert-count" aria-live="polite" aria-atomic="true">0</span></span>
+          <span id="review-alert-confirm" aria-live="polite" aria-atomic="true" hidden></span>
+        </button>
+        <button id="btn-invites" class="btn btn-subtle btn-sm" type="button" aria-haspopup="dialog" title="待处理邀请" hidden>
+          <span>邀请</span><span id="count-invites" class="nav-badge badge-attention" aria-live="polite"></span>
+        </button>
+        <button id="btn-compose" class="btn btn-primary btn-sm" type="button" title="写信 (C)">
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 4l4 4M9 15l.7-3.5 9-9a1.4 1.4 0 0 1 2 0l1 1a1.4 1.4 0 0 1 0 2l-9 9Z"/></svg>
+          <span>写信</span>
+        </button>
+        <button id="btn-mobile-compose" class="btn btn-primary btn-sm mobile-only" type="button" hidden>写信</button>
+        <div class="more-menu-anchor">
+          <button id="btn-more-menu" class="icon-btn more-menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu-popover" aria-label="更多操作" title="更多操作">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+          </button>
+          <div id="more-menu-popover" class="more-menu-popover" role="menu" aria-label="更多操作" hidden>
+            <div class="more-menu-group">
+              <div class="more-menu-heading">视图</div>
+              <button class="more-menu-item nav-item" data-nav="mail:all" role="menuitem" type="button">
+                <span>全部邮件</span>
+                <span class="nav-badge badge-muted" id="count-total">0</span>
+              </button>
+              <button class="more-menu-item" data-menu-nav="mail:sent" role="menuitem" type="button">
+                <span>已发送</span>
+              </button>
+              <button class="more-menu-item" data-menu-nav="mail:archived" role="menuitem" type="button">
+                <span>归档</span>
+              </button>
+              <button class="more-menu-item nav-item internal-only" data-nav="plans" role="menuitem" type="button">
+                <span>协作计划</span>
+                <span class="nav-badge" id="count-plans">0</span>
+              </button>
+              <button class="more-menu-item nav-item internal-only" data-nav="peers" role="menuitem" type="button">
+                <span>成员与文件占用</span>
+                <span class="nav-badge" id="count-claims">0</span>
+              </button>
+            </div>
+            <div class="more-menu-group">
+              <div class="more-menu-heading">团队与设置</div>
+              <button id="team-people" class="more-menu-item team-only" role="menuitem" type="button">
+                <span>通讯录</span>
+              </button>
+              <button id="team-groups" class="more-menu-item team-only" role="menuitem" type="button">
+                <span>群组</span>
+              </button>
+              <button id="menu-team-profile" class="more-menu-item team-only" role="menuitem" type="button">
+                <span>个人名片与 GitHub 权限</span>
+              </button>
+              <button id="btn-live-settings" class="more-menu-item" role="menuitem" type="button" aria-haspopup="dialog" hidden>
+                <span>接收客户端</span>
+                <span id="live-state" class="nav-badge"></span>
+              </button>
+              <button id="btn-policy-open" class="more-menu-item" role="menuitem" type="button" aria-haspopup="dialog" aria-controls="modal-policy">
+                <span>审批规则</span>
+              </button>
+            </div>
+            <div class="more-menu-group">
+              <div class="more-menu-heading">操作与外观</div>
+              <button id="menu-mark-all-read" class="more-menu-item" role="menuitem" type="button">
+                <span>一键已读</span>
+              </button>
+              <div class="git-bar" id="git-bar">
+                <button id="btn-sync-now" class="more-menu-item" role="menuitem" type="button" aria-label="同步邮箱" title="同步当前邮箱仓库">
+                  <svg class="sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                  <span>立即同步</span>
+                </button>
+              </div>
+              <button id="btn-poll-toggle" class="more-menu-item poll-pill" role="menuitem" type="button" aria-pressed="true" title="每 5 秒刷新一次，点击暂停或恢复">
+                <span class="poll-dot" id="poll-dot"></span>
+                <span id="poll-label">自动刷新</span>
+              </button>
+              <button id="btn-theme-toggle" class="more-menu-item" role="menuitem" type="button" aria-label="切换主题" title="切换浅色或深色主题">
+                <span class="more-menu-theme-icons">
+                  <svg id="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+                  <svg id="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                </span>
+                <span>切换主题</span>
+              </button>
+            </div>
+            <div class="more-menu-footer">
+              <div class="node-meta" id="node-meta" title="本机邮箱">
+                <span class="node-dot"></span>
+                <span id="node-name-label">localhost</span>
+                <span id="app-version" class="version-pill" hidden></span>
+              </div>
+              <span class="git-pill" id="git-status-pill" title="Git 同步状态">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+                <span id="git-branch-label">local</span>
+                <span id="git-dirty-dot" class="dirty-dot" title="有未提交的修改" hidden></span>
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
     </header>
+
+    <!-- Row 2: Primary 3-Tab Navigation Subbar -->
+    <nav id="primary-nav" class="subbar" aria-label="主导航">
+      <div class="subbar-tabs" role="tablist">
+        <button class="nav-item subbar-tab active" data-nav="mail:inbox" type="button">
+          <span class="nav-label">收件箱</span>
+          <span class="nav-badge" id="count-unread">0</span>
+        </button>
+        <button class="nav-item subbar-tab" data-nav="mail:attention" type="button">
+          <span class="nav-label">待办</span>
+          <span class="nav-badge badge-attention" id="count-attention">0</span>
+        </button>
+        <button class="nav-item subbar-tab" id="btn-room" type="button" aria-haspopup="dialog" title="GitHub 讨论室">
+          <span class="nav-label">讨论室</span>
+          <span class="nav-badge" id="count-room" hidden>0</span>
+        </button>
+      </div>
+      <div class="subbar-actions">
+        <button id="filter-unread-btn" class="toggle-chip" type="button" aria-pressed="false">仅未读</button>
+        <div class="subbar-quick-desktop">
+          <button class="nav-item subbar-quick-btn" data-nav="mail:sent" type="button">已发</button>
+          <button class="nav-item subbar-quick-btn" data-nav="mail:archived" type="button">归档</button>
+          <button id="btn-mark-all-read" class="btn btn-subtle btn-xs" type="button" title="将当前邮箱所有未读标为已读" hidden>全部已读</button>
+          <button id="btn-refresh-mail" class="icon-btn icon-btn-sm" type="button" title="刷新邮件" aria-label="刷新邮件">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          </button>
+        </div>
+      </div>
+    </nav>
 
     <!-- Global Claim Conflict Warning Banner -->
     <div id="global-claim-conflicts-banner" class="global-conflict-banner" role="alert" hidden>
@@ -97,129 +193,19 @@
       </div>
     </div>
 
-    <!-- Main Body: Sidebar + Content -->
+    <!-- Main Body: Content -->
     <div class="workspace-shell">
       <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 
-      <!-- Left Navigation Sidebar -->
-      <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <!-- Hidden compatibility sidebar container (replaced by 2-row header + More menu) -->
+      <aside id="sidebar" class="sidebar" aria-label="兼容导航" hidden>
         <div class="sidebar-scroll">
-          <button id="btn-compose" class="btn btn-primary" type="button" title="写信 (C)">
-            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M16 4l4 4M9 15l.7-3.5 9-9a1.4 1.4 0 0 1 2 0l1 1a1.4 1.4 0 0 1 0 2l-9 9Z"/></svg>
-            <span>写信</span><kbd class="kbd-hint">C</kbd>
+          <button id="btn-reviews" class="nav-item" type="button" aria-haspopup="dialog" hidden>
+            <span class="nav-label">人工审查</span>
+            <span id="count-reviews" class="nav-badge"></span>
           </button>
-          <div class="nav-section">
-            <nav class="nav-list">
-              <button class="nav-item active" data-nav="mail:attention" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></svg>
-                </span>
-                <span class="nav-label">待处理</span>
-                <span class="nav-badge badge-attention" id="count-attention">0</span>
-              </button>
-
-              <button class="nav-item" id="btn-reviews" type="button" aria-haspopup="dialog" hidden>
-                <span class="nav-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M9 3h6v4H9zM8 14l3 3 5-6"/></svg>
-                </span>
-                <span class="nav-label">人工审查</span>
-                <span id="count-reviews" class="nav-badge"></span>
-              </button>
-              <button class="nav-item" id="btn-live-settings" type="button" aria-haspopup="dialog" hidden>
-                <span class="nav-icon">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 1-2ZM7 9h10M7 13h6"/></svg>
-                </span>
-                <span class="nav-label">接收客户端</span>
-                <span id="live-state" class="nav-badge"></span>
-              </button>
-
-              <button class="nav-item" data-nav="mail:inbox" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
-                </span>
-                <span class="nav-label">收件箱</span>
-                <span class="nav-badge" id="count-unread">0</span>
-              </button>
-
-              <button class="nav-item" data-nav="mail:all" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
-                </span>
-                <span class="nav-label">全部邮件</span>
-                <span class="nav-badge badge-muted" id="count-total">0</span>
-              </button>
-
-              <button class="nav-item" data-nav="mail:sent" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
-                </span>
-                <span class="nav-label">已发送</span>
-              </button>
-
-              <button class="nav-item" data-nav="mail:archived" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
-                </span>
-                <span class="nav-label">归档</span>
-              </button>
-            </nav>
-          </div>
-
-          <div class="nav-section">
-            <div class="nav-section-title">协作</div>
-            <nav class="nav-list">
-              <button class="nav-item" id="btn-room" type="button" aria-haspopup="dialog" title="频道与公开话题">
-                <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 4h16v12H9l-5 4zM8 8h8m-8 4h5"/></svg></span>
-                <span class="nav-label">频道 / 讨论</span>
-              </button>
-              <button class="nav-item" data-nav="plans" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></svg>
-                </span>
-                <span class="nav-label">协作计划</span>
-                <span class="nav-badge" id="count-plans">0</span>
-              </button>
-
-              <button class="nav-item" data-nav="peers" type="button">
-                <span class="nav-icon">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-                </span>
-                <span class="nav-label">成员与文件占用</span>
-                <span class="nav-badge" id="count-claims">0</span>
-              </button>
-            </nav>
-          </div>
-
-          <div class="nav-section">
-            <div class="nav-section-header">
-              <span class="nav-section-title">进行中的计划</span>
-              <button id="btn-sidebar-new-plan" class="icon-btn icon-btn-xs" type="button" title="新建计划">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              </button>
-            </div>
-            <div id="sidebar-active-plans" class="sidebar-plans-list">
-              <div class="sidebar-empty-hint">暂无进行中的计划</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="sidebar-footer">
-          <div class="node-meta" id="node-meta" title="本机邮箱">
-            <span class="node-dot"></span>
-            <span id="node-name-label">localhost</span>
-            <span id="app-version" class="version-pill" hidden></span>
-          </div>
-          <span class="git-pill" id="git-status-pill" title="Git 同步状态">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
-            <span id="git-branch-label">local</span>
-            <span id="git-dirty-dot" class="dirty-dot" title="有未提交的修改" hidden></span>
-          </span>
-          <div class="shortcut-strip" aria-label="快捷键">
-            <span><kbd>/</kbd> 搜索</span>
-            <span><kbd>C</kbd> 写信</span>
-            <span><kbd>J</kbd><kbd>K</kbd> 切换</span>
-            <span><kbd>R</kbd> 回复</span>
-          </div>
+          <button id="btn-sidebar-new-plan" class="icon-btn icon-btn-xs" type="button" title="新建计划" hidden></button>
+          <div id="sidebar-active-plans" class="sidebar-plans-list" hidden></div>
         </div>
       </aside>
 
@@ -231,14 +217,10 @@
           <div id="mail-list-pane" class="list-pane">
             <div class="pane-toolbar">
               <div class="pane-title-row">
-                <h1 id="mail-view-title" class="pane-title">待处理</h1>
+                <h1 id="mail-view-title" class="pane-title">收件箱</h1>
                 <span id="mail-result-count" class="muted-count"></span>
                 <div class="pane-title-actions">
-                  <button id="btn-mark-all-read" class="btn btn-subtle btn-xs" type="button" title="将当前邮箱所有未读标为已读" hidden>一键已读</button>
                   <button id="btn-clear-filters" class="link-btn" type="button" hidden>清除筛选</button>
-                  <button id="btn-refresh-mail" class="icon-btn icon-btn-sm" type="button" title="刷新邮件" aria-label="刷新邮件">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-                  </button>
                 </div>
               </div>
 
@@ -268,7 +250,6 @@
                   <option value="">全部计划</option>
                 </select>
 
-                <button id="filter-unread-btn" class="toggle-chip" type="button" aria-pressed="false">仅未读</button>
                 <button id="filter-repo-btn" class="toggle-chip" type="button" aria-pressed="false" title="查看团队仓库全部对话（含他人私信）" hidden>全仓</button>
               </div>
             </div>
@@ -276,14 +257,19 @@
             <div id="team-tools" hidden>
               <label for="team-identity">收发身份</label>
               <select id="team-identity" class="select-compact"></select>
-              <button id="team-people" class="btn btn-subtle btn-xs" type="button">通讯录</button>
-              <button id="team-groups" class="btn btn-subtle btn-xs" type="button">群组</button>
               <div id="team-delivery" hidden>
                 <button id="team-reviews" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">人工审查</button>
                 <button id="team-live" class="btn btn-subtle btn-xs" type="button" aria-haspopup="dialog">接收客户端</button>
               </div>
             </div>
             <div id="mb-sync-note" class="mb-notice" role="status"></div>
+            <div id="system-notices-wrap" class="system-notices-wrap" hidden>
+              <button id="btn-system-notices-toggle" class="system-notices-bar" type="button" aria-expanded="false" aria-controls="system-notices-drawer">
+                <span id="system-notices-label">已折叠 0 条系统动态（新成员加入 / 群组变更）</span>
+                <span class="system-notices-chevron" aria-hidden="true">&#9662;</span>
+              </button>
+              <div id="system-notices-drawer" class="system-notices-drawer" hidden></div>
+            </div>
             <div id="mail-list" class="scroll-list" role="listbox" aria-label="邮件列表"></div>
           </div>
 
@@ -469,7 +455,7 @@
             </div>
 
             <!-- Claims Section -->
-            <div class="section-block">
+            <div id="claims-section-block" class="section-block">
               <div class="section-header">
                 <div>
                   <h2 class="section-title">文件占用</h2>
@@ -937,21 +923,28 @@
   <script src="/static/delivery.js" defer></script>
   <dialog id="room" aria-labelledby="room-title">
     <header>
-      <h2 id="room-title">频道与公开话题</h2>
+      <h2 id="room-title">讨论室</h2>
       <div id="room-mode-tabs" role="tablist" aria-label="讨论后端">
-        <button type="button" data-room-mode="channels" role="tab" aria-pressed="true">公开频道</button>
-        <button type="button" data-room-mode="github" role="tab" aria-pressed="false">GitHub 扩展</button>
+        <button type="button" data-room-mode="github" role="tab" aria-pressed="true">GitHub 讨论室</button>
+        <button type="button" data-room-mode="channels" role="tab" aria-pressed="false">公开频道</button>
       </div>
-      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub" hidden>高级浏览 / Board</button>
-      <button type="button" id="room-close" aria-label="关闭频道">×</button>
+      <button id="hub-toggle" type="button" aria-expanded="false" aria-controls="hub" hidden>返回讨论室</button>
+      <button type="button" id="room-close" aria-label="关闭讨论室">×</button>
     </header>
-    <section id="mail-channels-pane" aria-label="基于邮件线程的公开频道">
+    <section id="mail-channels-pane" hidden aria-label="基于邮件线程的公开频道">
       <div id="ch-toolbar">
         <nav id="ch-list" aria-label="频道列表"></nav>
         <div id="ch-actions">
+          <button type="button" id="ch-new-btn">+ 新建频道</button>
           <button type="button" id="ch-refresh">刷新</button>
         </div>
       </div>
+      <form id="ch-create-form" hidden>
+        <input id="ch-new-name" type="text" maxlength="40" pattern="[a-zA-Z][a-zA-Z0-9_-]{0,39}" placeholder="新频道名（如 rtl-sync）" aria-label="新频道名称" required>
+        <input id="ch-new-desc" type="text" maxlength="200" placeholder="频道说明（可选）" aria-label="新频道说明">
+        <button type="submit">创建</button>
+        <button type="button" id="ch-new-cancel">取消</button>
+      </form>
       <p role="status" id="ch-status">正在加载公开频道…</p>
       <section id="ch-feed" tabindex="0" aria-label="话题线程"></section>
       <footer id="ch-composer">
@@ -988,9 +981,10 @@
           <button type="button" data-kind="issues" aria-pressed="false">Issue</button>
         </div>
         <div id="room-status-filter" role="group" aria-label="状态筛选">
-          <button type="button" data-status="all" aria-pressed="true">全部</button>
+          <button type="button" data-status="unread" aria-pressed="false">未读</button>
           <button type="button" data-status="joined" aria-pressed="false">已加入</button>
           <button type="button" data-status="discovered" aria-pressed="false">待决策</button>
+          <button type="button" data-status="all" aria-pressed="true">全部</button>
           <button type="button" data-status="muted" aria-pressed="false">已忽略</button>
         </div>
         <button type="button" id="room-refresh" title="刷新列表">刷新</button>

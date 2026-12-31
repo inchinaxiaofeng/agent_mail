@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import re
 import sqlite3
@@ -57,7 +58,49 @@ CHAT_CAPABILITIES = [
 VALID_STATE_ACTIONS = ("read", "unread", "archive", "unarchive", "ack")
 ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 VALID_CHAT_VIEWS = ("all", "inbox", "attention", "sent", "archived")
-SERVER_UI_PATH = Path(__file__).resolve().parent / "static" / "server.html"
+STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
+SERVER_UI_PATH = STATIC_DIR / "index.html"
+STATIC_MIME_TYPES: Dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+}
+_SERVER_MODE_HEAD_TAG = (
+    '  <script>window.AMAIL_SERVER_MODE = true; '
+    'document.documentElement.classList.add("server-mode");</script>\n'
+)
+_SERVER_ADAPTER_SCRIPT_TAG = '  <script src="/static/server_adapter.js" defer></script>\n'
+
+
+def _render_server_index() -> bytes:
+    if not SERVER_UI_PATH.is_file():
+        raise StoreNotFoundError("Server UI not found")
+    html = SERVER_UI_PATH.read_text(encoding="utf-8")
+    if "</head>" in html:
+        html = html.replace("</head>", _SERVER_MODE_HEAD_TAG + "</head>", 1)
+    else:
+        html = _SERVER_MODE_HEAD_TAG + html
+    app_tag = '<script src="/static/app.js" defer></script>'
+    if app_tag in html:
+        html = html.replace(app_tag, _SERVER_ADAPTER_SCRIPT_TAG + "  " + app_tag, 1)
+    elif "</body>" in html:
+        html = html.replace("</body>", _SERVER_ADAPTER_SCRIPT_TAG + "</body>", 1)
+    else:
+        html += _SERVER_ADAPTER_SCRIPT_TAG
+    return html.encode("utf-8")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stores (
@@ -889,7 +932,7 @@ class MailboxDatabase:
             unread = 0
             attention = 0
             for _seq, msg, _norm in entries:
-                if ch.is_directory_message(msg.refs):
+                if team.is_system_message(msg):
                     continue
                 total += 1
                 st = cursors.get(msg.id) or {}
@@ -1044,7 +1087,7 @@ class MailboxDatabase:
         matched: List[Dict[str, Any]] = []
         total = 0
         for seq, msg, normalized in reversed(entries):
-            is_dir = ch.is_directory_message(msg.refs)
+            is_dir = team.is_system_message(msg)
             if exclude_directory and is_dir:
                 continue
             if after:
@@ -1241,7 +1284,7 @@ class MailboxDatabase:
         to_mark = [
             msg.id
             for _seq, msg, _norm in entries
-            if not ch.is_directory_message(msg.refs)
+            if not team.is_system_message(msg)
             and not (cursors.get(msg.id) or {}).get("read")
         ]
         if to_mark:
@@ -2169,15 +2212,59 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._handle_get(head_only=False)
 
+    def _serve_static(self, raw_rel_path: str, *, head_only: bool = False) -> None:
+        rel_unquoted = unquote(raw_rel_path)
+        if "\x00" in rel_unquoted or "\\" in rel_unquoted:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden path"}, head_only=head_only)
+            return
+        rel_clean = rel_unquoted.lstrip("/")
+        if not rel_clean:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"}, head_only=head_only)
+            return
+        segments = [p for p in rel_clean.split("/") if p != ""]
+        if any(p in (".", "..") for p in segments):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden path"}, head_only=head_only)
+            return
+        target = (STATIC_DIR / Path(*segments)).resolve()
+        try:
+            common = os.path.commonpath([str(STATIC_DIR), str(target)])
+        except ValueError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden path"}, head_only=head_only)
+            return
+        if common != str(STATIC_DIR) or target == STATIC_DIR:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden path"}, head_only=head_only)
+            return
+        if not target.is_file():
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": f"Static file not found: {rel_clean}"},
+                head_only=head_only,
+            )
+            return
+        suffix = target.suffix.lower()
+        content_type = STATIC_MIME_TYPES.get(suffix)
+        if not content_type:
+            guessed, _enc = mimetypes.guess_type(str(target))
+            content_type = guessed or "application/octet-stream"
+        self._send_bytes(
+            HTTPStatus.OK,
+            target.read_bytes(),
+            content_type=content_type,
+            extra_headers={
+                "Cache-Control": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+            head_only=head_only,
+        )
+
     def _handle_get(self, *, head_only: bool = False) -> None:
+        raw_path = urlsplit(self.path).path
         parts, query = self._parse_path()
         try:
-            if parts == [] or parts == ["index.html"]:
-                if not SERVER_UI_PATH.is_file():
-                    raise StoreNotFoundError("Server UI not found")
+            if raw_path in ("/", "/index.html"):
                 self._send_bytes(
                     HTTPStatus.OK,
-                    SERVER_UI_PATH.read_bytes(),
+                    _render_server_index(),
                     content_type="text/html; charset=utf-8",
                     extra_headers={
                         "Cache-Control": "no-store",
@@ -2185,6 +2272,9 @@ class MailboxRequestHandler(BaseHTTPRequestHandler):
                     },
                     head_only=head_only,
                 )
+                return
+            if raw_path.startswith("/static/"):
+                self._serve_static(raw_path[len("/static/"):], head_only=head_only)
                 return
             if len(parts) >= 2 and parts[0] == "api" and parts[1] == "v1":
                 self._handle_chat_api_get(parts, query, head_only=head_only)

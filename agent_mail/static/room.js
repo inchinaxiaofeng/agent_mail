@@ -21,13 +21,18 @@
 
   const HEADERS = { "Content-Type": "application/json", "X-Amail": "room" };
   const drafts = new Map();
+  const listCache = new Map(); // key `${repo}::${kind}` -> { items, next, synced_at, stale, can_comment }
+  const lastSyncAt = new Map(); // repo -> ms
+  const SYNC_COOLDOWN_MS = 25000;
 
   let repos = [];
   let selectedRepo = "";
   let selectedKind = "discussions";
   let selectedStatus = "all";
-  let listItems = [];
+  let allItems = [];
   let listNext = null;
+  let listSyncedAt = "";
+  let listCanComment = true;
   let listScrollTop = 0;
 
   let viewMode = "list"; // "list" | "detail"
@@ -37,8 +42,13 @@
   let reposCtrl = null;
   let listCtrl = null;
   let detailCtrl = null;
+  let syncCtrl = null;
 
   window.amRoomDraft = () => drafts.size > 0;
+
+  function cacheKey(repo, kind) {
+    return (repo || "") + "::" + (kind || "discussions");
+  }
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -131,6 +141,18 @@
     return repos.find(r => r.repo === repoName) || null;
   }
 
+  function syncGlobalBadge(count) {
+    if (typeof count === "number" && Number.isFinite(count)) {
+      window.amRoomUnread = Math.max(0, count);
+      window.amUpdateRoomBadge?.(window.amRoomUnread);
+    }
+  }
+
+  function recomputeUnreadFromRepos() {
+    const total = repos.reduce((sum, r) => sum + Math.max(0, Number(r.unread || 0)), 0);
+    syncGlobalBadge(total);
+  }
+
   function makeBadge(membership) {
     const m = membership || {};
     const st = m.status || "discovered";
@@ -178,21 +200,47 @@
       return;
     }
     for (const r of repos) {
-      const chip = el("button", "", "room-repo-chip");
+      const unread = Math.max(0, Number(r.unread || 0));
+      const joined = Number(r.counts?.joined || 0);
+      const chip = el("button", "", unread > 0 ? "room-repo-chip has-unread" : "room-repo-chip");
       chip.type = "button";
       const active = r.repo === selectedRepo;
       chip.setAttribute("aria-pressed", String(active));
       const label = r.alias && r.alias !== r.repo ? r.alias + " · " + r.repo : r.repo;
       chip.append(el("span", label, "room-repo-name"));
-      const joined = Number(r.counts?.joined || 0);
-      chip.append(el("span", String(joined), "room-repo-count"));
-      chip.title = r.repo + "（已加入 " + joined + "）";
+      chip.append(el("span", String(unread), "room-repo-count"));
+      chip.title = r.repo + "（未读 " + unread + " · 已加入 " + joined + "）";
       chip.onclick = () => {
         if (selectedRepo === r.repo && viewMode === "list") return;
         selectRepo(r.repo);
       };
       reposBar.append(chip);
     }
+  }
+
+  function filteredItems() {
+    if (selectedStatus === "unread") {
+      return allItems.filter(it => Boolean(it.unread));
+    }
+    if (selectedStatus === "all") {
+      return allItems;
+    }
+    return allItems.filter(it => (it.membership?.status || "discovered") === selectedStatus);
+  }
+
+  function updateListStatusLine(syncing = false) {
+    if (!selectedRepo) return;
+    const kindLabel = selectedKind === "discussions" ? "Discussions" : "Issues";
+    const visible = filteredItems().length;
+    const freshText = listSyncedAt ? formatTime(listSyncedAt) + "同步" : "尚未同步";
+    const parts = [
+      selectedRepo,
+      kindLabel,
+      syncing ? "本地缓存 · 后台同步中…" : "本地缓存 · " + freshText,
+      "显示 " + visible + " 条"
+    ];
+    if (listCanComment === false) parts.push("只读");
+    statusEl.textContent = parts.join(" · ");
   }
 
   function selectRepo(repoName) {
@@ -210,18 +258,21 @@
     showListView(true);
   }
 
-  async function loadRepos() {
+  async function loadRepos({ backgroundSync = true } = {}) {
     reposCtrl?.abort();
     const ctrl = reposCtrl = new AbortController();
-    statusEl.textContent = "正在加载团队仓库…";
+    if (!repos.length) {
+      statusEl.textContent = "正在加载团队仓库…";
+    }
     try {
       const data = await apiPost("/api/room/repos", {}, ctrl.signal);
       if (reposCtrl !== ctrl) return;
       repos = Array.isArray(data.repos) ? data.repos : [];
+      if (typeof data.room_unread === "number") syncGlobalBadge(data.room_unread);
       renderRepos();
       if (!repos.length) {
         selectedRepo = "";
-        listItems = [];
+        allItems = [];
         listNext = null;
         if (viewMode === "list") {
           feed.replaceChildren();
@@ -240,12 +291,10 @@
       renderRepos();
       syncToolbarState();
       if (viewMode === "list") {
-        loadList({ append: false });
+        await loadListCached({ backgroundSync });
       }
     } catch (err) {
       if (reposCtrl !== ctrl) return;
-      repos = [];
-      renderRepos();
       statusEl.textContent = errMessage(err);
     } finally {
       if (reposCtrl === ctrl) reposCtrl = null;
@@ -271,14 +320,16 @@
       });
       const updated = data.membership || { status: nextStatus, decided_by: "human" };
       targetObj.membership = updated;
+      if (nextStatus === "muted") targetObj.unread = false;
 
-      // Sync matching item in cached listItems
-      const cached = listItems.find(
+      const cached = allItems.find(
         it => it.number === number && (it.repo || selectedRepo) === repo && (it.kind || selectedKind) === kind
       );
-      if (cached) cached.membership = updated;
+      if (cached) {
+        cached.membership = updated;
+        if (nextStatus === "muted") cached.unread = false;
+      }
 
-      // Sync currentDetail if open on same item
       if (
         currentDetail &&
         currentDetail.repo === repo &&
@@ -288,12 +339,14 @@
         currentDetail.membership = updated;
       }
 
+      if (typeof data.room_unread === "number") syncGlobalBadge(data.room_unread);
       adjustRepoCounts(repo, oldStatus, updated.status || nextStatus);
 
       if (viewMode === "detail") {
         renderDetailBar();
       } else {
         renderList();
+        updateListStatusLine(false);
       }
     } catch (err) {
       if (triggerBtn) triggerBtn.disabled = false;
@@ -301,12 +354,60 @@
     }
   }
 
+  async function saveRoomSettings(targetObj, patch, triggerBtn) {
+    const repo = targetObj.repo || selectedRepo;
+    const kind = targetObj.kind || selectedKind;
+    const number = targetObj.number;
+    if (!repo || !kind || !number) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const data = await apiPost("/api/room/settings", {
+        repo,
+        kind,
+        number,
+        ...patch
+      });
+      const updated = data.membership || targetObj.membership || {};
+      targetObj.membership = updated;
+      const cached = allItems.find(
+        it => it.number === number && (it.repo || selectedRepo) === repo && (it.kind || selectedKind) === kind
+      );
+      if (cached) {
+        cached.membership = updated;
+        if (updated.notify_mode === "muted") cached.unread = false;
+      }
+      if (
+        currentDetail &&
+        currentDetail.repo === repo &&
+        currentDetail.kind === kind &&
+        currentDetail.number === number
+      ) {
+        currentDetail.membership = updated;
+      }
+      if (typeof data.room_unread === "number") syncGlobalBadge(data.room_unread);
+      if (viewMode === "detail") {
+        renderDetailBar();
+        statusEl.textContent = "讨论室设置已保存";
+      }
+    } catch (err) {
+      statusEl.textContent = "保存设置失败：" + errMessage(err);
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
   function renderListItem(item) {
-    const card = el("article", "", "room-item");
+    const isUnread = Boolean(item.unread);
+    const card = el("article", "", isUnread ? "room-item room-item-unread" : "room-item");
     const membership = item.membership || { status: "discovered" };
     const st = membership.status || "discovered";
 
     const head = el("div", "", "room-item-head");
+    if (isUnread) {
+      const dot = el("span", "", "room-unread-dot");
+      dot.title = "未读动态";
+      head.append(dot);
+    }
     const titleBtn = btn("", () => openDetail({
       repo: selectedRepo,
       kind: selectedKind,
@@ -325,6 +426,8 @@
     if (ts) infoParts.push(ts);
     const commentCount = Number(item.comments || 0);
     infoParts.push(commentCount + " 条评论");
+    if (membership.assigned_sid) infoParts.push("已绑会话");
+    if (membership.notify_mode === "muted") infoParts.push("已静音");
     meta.append(el("span", infoParts.join(" · "), "room-meta-text"));
 
     const actions = el("div", "", "room-item-actions");
@@ -364,24 +467,135 @@
   }
 
   function renderList() {
-    feed.replaceChildren();
-    if (!listItems.length) {
-      feed.append(el("p", "当前筛选条件下没有讨论。", "room-empty"));
-      return;
+    const items = filteredItems();
+    const frag = document.createDocumentFragment();
+    if (!items.length) {
+      frag.append(el("p", "当前筛选条件下没有讨论。", "room-empty"));
+    } else {
+      for (const item of items) {
+        frag.append(renderListItem(item));
+      }
+      if (listNext) {
+        const pager = el("div", "", "room-pager");
+        const moreBtn = btn("加载更多", () => loadListRemote({ append: true, triggerBtn: moreBtn }), "room-more-btn");
+        pager.append(moreBtn);
+        frag.append(pager);
+      }
     }
-    for (const item of listItems) {
-      feed.append(renderListItem(item));
+    feed.replaceChildren(frag);
+  }
+
+  function applyListData(repo, kind, data, { append = false } = {}) {
+    const incoming = Array.isArray(data.items) ? data.items : [];
+    const nextItems = append ? allItems.concat(incoming) : incoming;
+    const entry = {
+      items: nextItems,
+      next: data.next || null,
+      synced_at: data.synced_at || "",
+      stale: Boolean(data.stale),
+      can_comment: data.can_comment !== false
+    };
+    listCache.set(cacheKey(repo, kind), entry);
+    if (typeof data.repo_unread === "number") {
+      const r = getRepoObj(repo);
+      if (r && r.unread !== data.repo_unread) {
+        r.unread = data.repo_unread;
+        renderRepos();
+        recomputeUnreadFromRepos();
+      }
     }
-    if (listNext) {
-      const pager = el("div", "", "room-pager");
-      const moreBtn = btn("加载更多", () => loadList({ append: true, triggerBtn: moreBtn }), "room-more-btn");
-      pager.append(moreBtn);
-      feed.append(pager);
+    if (repo === selectedRepo && kind === selectedKind) {
+      allItems = entry.items;
+      listNext = entry.next;
+      listSyncedAt = entry.synced_at;
+      listCanComment = entry.can_comment;
+      if (viewMode === "list") {
+        renderList();
+        updateListStatusLine(false);
+      }
     }
   }
 
-  async function loadList({ append = false, triggerBtn = null } = {}) {
+  async function backgroundSyncRepo(repo, { force = false } = {}) {
+    if (!repo) return;
+    const now = Date.now();
+    if (!force && now - (lastSyncAt.get(repo) || 0) < SYNC_COOLDOWN_MS) return;
+    lastSyncAt.set(repo, now);
+    syncCtrl?.abort();
+    const ctrl = syncCtrl = new AbortController();
+    if (viewMode === "list" && repo === selectedRepo) {
+      updateListStatusLine(true);
+    }
+    try {
+      const syncRes = await apiPost("/api/room/sync", { repo }, ctrl.signal);
+      if (syncCtrl !== ctrl) return;
+      if (typeof syncRes.room_unread === "number") syncGlobalBadge(syncRes.room_unread);
+      const repoData = await apiPost("/api/room/repos", {}, ctrl.signal);
+      if (syncCtrl !== ctrl) return;
+      if (Array.isArray(repoData.repos)) {
+        repos = repoData.repos;
+        renderRepos();
+      }
+      if (typeof repoData.room_unread === "number") syncGlobalBadge(repoData.room_unread);
+      const refreshed = await apiPost("/api/room/list", {
+        repo,
+        kind: selectedKind,
+        status: "all",
+        cached_only: true
+      }, ctrl.signal);
+      if (syncCtrl !== ctrl) return;
+      applyListData(repo, selectedKind, refreshed, { append: false });
+    } catch (err) {
+      if (syncCtrl !== ctrl) return;
+      if (viewMode === "list" && repo === selectedRepo) {
+        updateListStatusLine(false);
+      }
+    } finally {
+      if (syncCtrl === ctrl) syncCtrl = null;
+    }
+  }
+
+  async function loadListCached({ backgroundSync = true } = {}) {
     if (!selectedRepo) return;
+    const repo = selectedRepo;
+    const kind = selectedKind;
+    const cached = listCache.get(cacheKey(repo, kind));
+    if (cached) {
+      allItems = cached.items;
+      listNext = cached.next;
+      listSyncedAt = cached.synced_at;
+      listCanComment = cached.can_comment;
+      renderList();
+      updateListStatusLine(false);
+    }
+
+    listCtrl?.abort();
+    const ctrl = listCtrl = new AbortController();
+    try {
+      const data = await apiPost("/api/room/list", {
+        repo,
+        kind,
+        status: "all",
+        cached_only: true
+      }, ctrl.signal);
+      if (listCtrl !== ctrl) return;
+      applyListData(repo, kind, data, { append: false });
+      const needRemote = !data.items?.length || data.stale || backgroundSync;
+      if (needRemote) {
+        backgroundSyncRepo(repo, { force: !data.items?.length });
+      }
+    } catch (err) {
+      if (listCtrl !== ctrl) return;
+      statusEl.textContent = errMessage(err);
+    } finally {
+      if (listCtrl === ctrl) listCtrl = null;
+    }
+  }
+
+  async function loadListRemote({ append = false, triggerBtn = null } = {}) {
+    if (!selectedRepo) return;
+    const repo = selectedRepo;
+    const kind = selectedKind;
     listCtrl?.abort();
     const ctrl = listCtrl = new AbortController();
     refreshBtn.disabled = true;
@@ -389,20 +603,14 @@
       triggerBtn.disabled = true;
       triggerBtn.textContent = "加载中…";
     }
-    if (!append) {
-      listItems = [];
-      listNext = null;
-      feed.replaceChildren();
-      statusEl.textContent = "正在拉取 " + selectedRepo + " 的 " + (selectedKind === "discussions" ? "Discussions" : "Issues") + "…";
-    }
-
     const payload = {
-      repo: selectedRepo,
-      kind: selectedKind,
-      status: selectedStatus
+      repo,
+      kind,
+      status: "all",
+      force_remote: true
     };
     if (append && listNext) {
-      if (typeof listNext === "number" || (selectedKind === "issues" && /^\d+$/.test(String(listNext)))) {
+      if (typeof listNext === "number" || (kind === "issues" && /^\d+$/.test(String(listNext)))) {
         payload.page = Number(listNext);
       } else {
         payload.cursor = String(listNext);
@@ -410,19 +618,11 @@
     } else {
       payload.page = 1;
     }
-
     try {
       const data = await apiPost("/api/room/list", payload, ctrl.signal);
       if (listCtrl !== ctrl) return;
-      const incoming = Array.isArray(data.items) ? data.items : [];
-      listItems = append ? listItems.concat(incoming) : incoming;
-      listNext = data.next || null;
-      renderList();
+      applyListData(repo, kind, data, { append });
       if (!append) feed.scrollTop = 0;
-
-      const kindLabel = selectedKind === "discussions" ? "Discussions" : "Issues";
-      statusEl.textContent = selectedRepo + " · " + kindLabel + " · 已加载 " + listItems.length + " 条" +
-        (data.can_comment === false ? " · 只读" : "");
     } catch (err) {
       if (listCtrl !== ctrl) return;
       if (triggerBtn) {
@@ -448,14 +648,13 @@
     replyFooter.hidden = true;
     feed.classList.remove("room-detail-mode");
     if (reload) {
-      loadList({ append: false });
-    } else if (listItems.length) {
+      loadListCached({ backgroundSync: true });
+    } else if (allItems.length) {
       renderList();
       feed.scrollTop = listScrollTop;
-      const kindLabel = selectedKind === "discussions" ? "Discussions" : "Issues";
-      statusEl.textContent = selectedRepo + " · " + kindLabel + " · 已加载 " + listItems.length + " 条";
+      updateListStatusLine(false);
     } else if (selectedRepo) {
-      loadList({ append: false });
+      loadListCached({ backgroundSync: true });
     } else {
       feed.replaceChildren();
       statusEl.textContent = "当前没有已挂载的团队仓库，请粘贴 GitHub Discussion 或 Issue 链接直达。";
@@ -499,12 +698,45 @@
           actionRow.append(muteBtn);
         }
       }
+      if (window.amHubTools && currentDetail.url) {
+        actionRow.append(btn("当前结论", () => window.amHubTools.openBoard(currentDetail), "room-act-btn"));
+        if (currentDetail.kind === "issues") {
+          actionRow.append(btn("对比方案", () => window.amHubTools.openCompare(currentDetail), "room-act-btn"));
+        }
+      }
     }
     if (currentDetail.url) {
       actionRow.append(extLink("在 GitHub 打开 ↗", currentDetail.url, "room-ext-link"));
     }
 
     detailBar.append(topRow, actionRow);
+
+    if (currentDetail.repo && currentDetail.kind && currentDetail.number) {
+      const settingsRow = el("div", "", "room-detail-settings");
+      const sidGroup = el("div", "", "room-sid-group");
+      const sidLabel = el("span", "专职会话", "room-sid-label");
+      const sidInput = el("input", "", "room-sid-input");
+      sidInput.type = "text";
+      sidInput.placeholder = "绑定 assigned_sid（留空不自动唤醒）";
+      sidInput.value = membership.assigned_sid || "";
+      sidInput.maxLength = 128;
+      sidInput.setAttribute("aria-label", "绑定专职会话 ID");
+      const sidSaveBtn = btn("保存", () => {
+        saveRoomSettings(currentDetail, { assigned_sid: sidInput.value.trim() }, sidSaveBtn);
+      }, "room-act-btn");
+      sidGroup.append(sidLabel, sidInput, sidSaveBtn);
+
+      const isMuted = (membership.notify_mode || "default") === "muted";
+      const notifyBtn = btn(
+        isMuted ? "通知：已静音" : "通知：已开启",
+        () => saveRoomSettings(currentDetail, { notify_mode: isMuted ? "default" : "muted" }, notifyBtn),
+        isMuted ? "room-act-btn room-notify-btn is-muted" : "room-act-btn room-notify-btn"
+      );
+      notifyBtn.setAttribute("aria-pressed", String(!isMuted));
+
+      settingsRow.append(sidGroup, notifyBtn);
+      detailBar.append(settingsRow);
+    }
   }
 
   function renderCommentCard(comment, isReply = false) {
@@ -550,6 +782,35 @@
     }
   }
 
+  function markLocalItemRead(repo, kind, number, membership) {
+    const key = cacheKey(repo, kind);
+    const cached = listCache.get(key);
+    let wasUnread = false;
+    if (cached) {
+      const hit = cached.items.find(it => it.number === number);
+      if (hit) {
+        wasUnread = Boolean(hit.unread);
+        hit.unread = false;
+        if (membership) hit.membership = membership;
+      }
+    }
+    const inCurrent = allItems.find(
+      it => it.number === number && (it.repo || selectedRepo) === repo && (it.kind || selectedKind) === kind
+    );
+    if (inCurrent) {
+      wasUnread = wasUnread || Boolean(inCurrent.unread);
+      inCurrent.unread = false;
+      if (membership) inCurrent.membership = membership;
+    }
+    if (wasUnread) {
+      const r = getRepoObj(repo);
+      if (r && r.unread > 0) {
+        r.unread -= 1;
+        renderRepos();
+      }
+    }
+  }
+
   function renderDetailView(data, { scrollToBottom = false } = {}) {
     currentDetail = data;
     viewMode = "detail";
@@ -558,10 +819,16 @@
     replyFooter.hidden = false;
     feed.classList.add("room-detail-mode");
 
-    renderDetailBar();
-    feed.replaceChildren();
+    if (data.repo && data.kind && data.number) {
+      markLocalItemRead(data.repo, data.kind, data.number, data.membership);
+    }
+    if (typeof data.room_unread === "number") {
+      syncGlobalBadge(data.room_unread);
+    }
 
-    // Main post
+    renderDetailBar();
+    const frag = document.createDocumentFragment();
+
     const op = el("article", "", "room-op");
     const opHead = el("div", "", "room-comment-head");
     opHead.append(el("strong", (data.author || "unknown") + "（主帖）", "room-comment-author"));
@@ -569,20 +836,21 @@
     if (opTime) opHead.append(el("span", opTime, "room-comment-time"));
     if (data.url) opHead.append(extLink("原文 ↗", data.url, "room-comment-link"));
     op.append(opHead, el("p", data.body || "（主帖暂无正文）", "room-comment-body"));
-    feed.append(op);
+    frag.append(op);
 
-    // Comments
     const comments = Array.isArray(data.comments) ? data.comments : [];
     if (!comments.length) {
-      feed.append(el("p", "暂无评论。", "room-empty"));
+      frag.append(el("p", "暂无评论。", "room-empty"));
     } else {
       for (const c of comments) {
-        feed.append(renderCommentCard(c, false));
+        frag.append(renderCommentCard(c, false));
       }
     }
+    feed.replaceChildren(frag);
     feed.scrollTop = scrollToBottom ? feed.scrollHeight : 0;
 
     statusEl.textContent = "共 " + comments.length + " 条顶层评论" +
+      (data.from_cache ? " · 本地缓存" : "") +
       (data.can_comment ? "" : " · 当前账号无写权限");
 
     const key = draftKey(data);
@@ -597,7 +865,7 @@
     syncReplyControls();
   }
 
-  async function openDetail(query, { scrollToBottom = false } = {}) {
+  async function openDetail(query, { scrollToBottom = false, forceRefresh = false } = {}) {
     if (viewMode === "list") listScrollTop = feed.scrollTop;
     detailCtrl?.abort();
     const ctrl = detailCtrl = new AbortController();
@@ -605,19 +873,19 @@
     viewMode = "detail";
     toolbar.hidden = true;
     detailBar.hidden = false;
-    detailBar.replaceChildren(
-      el("div", "", "room-detail-top")
-    );
-    detailBar.firstChild.append(
-      btn("← 返回列表", () => showListView(false), "room-back-btn"),
-      el("strong", "正在加载详情…", "room-detail-title")
-    );
+    if (!currentDetail || currentDetail.number !== query.number) {
+      detailBar.replaceChildren(el("div", "", "room-detail-top"));
+      detailBar.firstChild.append(
+        btn("← 返回列表", () => showListView(false), "room-back-btn"),
+        el("strong", "正在加载详情…", "room-detail-title")
+      );
+    }
     replyFooter.hidden = true;
-    if (!scrollToBottom) feed.replaceChildren();
-    statusEl.textContent = "正在读取 GitHub 讨论详情…";
+    statusEl.textContent = "正在读取讨论详情…";
 
     try {
-      const data = await apiPost("/api/room/detail", query, ctrl.signal);
+      const payload = forceRefresh ? { ...query, force_refresh: true } : query;
+      const data = await apiPost("/api/room/detail", payload, ctrl.signal);
       if (detailCtrl !== ctrl) return false;
       renderDetailView(data, { scrollToBottom });
       return true;
@@ -654,8 +922,7 @@
       sendingComment = false;
       draftInput.disabled = false;
 
-      // Refresh detail first, then display published confirmation link
-      await openDetail({ repo, kind, number }, { scrollToBottom: true });
+      await openDetail({ repo, kind, number }, { scrollToBottom: true, forceRefresh: true });
       replyFooter.hidden = false;
       replyNote.replaceChildren(el("span", "已发布到 GitHub "));
       if (data.url) {
@@ -675,7 +942,7 @@
     if (!b || b.dataset.kind === selectedKind) return;
     selectedKind = b.dataset.kind;
     syncToolbarState();
-    loadList({ append: false });
+    loadListCached({ backgroundSync: false });
   });
 
   statusFilter.addEventListener("click", e => {
@@ -683,14 +950,17 @@
     if (!b || b.dataset.status === selectedStatus) return;
     selectedStatus = b.dataset.status;
     syncToolbarState();
-    loadList({ append: false });
+    renderList();
+    updateListStatusLine(false);
   });
 
   refreshBtn.onclick = () => {
     if (viewMode === "detail" && currentDetail) {
-      openDetail({ repo: currentDetail.repo, kind: currentDetail.kind, number: currentDetail.number });
+      openDetail({ repo: currentDetail.repo, kind: currentDetail.kind, number: currentDetail.number }, { forceRefresh: true });
+    } else if (selectedRepo) {
+      backgroundSyncRepo(selectedRepo, { force: true });
     } else {
-      loadRepos();
+      loadRepos({ backgroundSync: true });
     }
   };
 
@@ -728,10 +998,17 @@
     }
   };
 
+  const isServerMode = Boolean(window.AMAIL_SERVER_MODE);
+  const roomTitleEl = $("room-title");
   const modeTabs = $("room-mode-tabs");
   const hubToggle = $("hub-toggle");
   const channelsPane = $("mail-channels-pane");
   const chListEl = $("ch-list");
+  const chNewBtn = $("ch-new-btn");
+  const chCreateForm = $("ch-create-form");
+  const chNewNameInput = $("ch-new-name");
+  const chNewDescInput = $("ch-new-desc");
+  const chNewCancelBtn = $("ch-new-cancel");
   const chStatusEl = $("ch-status");
   const chFeedEl = $("ch-feed");
   const chRefreshBtn = $("ch-refresh");
@@ -740,36 +1017,67 @@
   const chNoteEl = $("ch-note");
   const chBackBtn = $("ch-back");
   const chSendBtn = $("ch-send");
-  let roomMode = "channels";
+  let roomMode = isServerMode ? "channels" : "github";
   let chItems = [];
   let activeChannel = "all";
   let activeChThread = null;
   let chBusy = false;
+  let localBoxesCache = [];
 
-  async function mailboxPost(payload) {
-    const res = await fetch("/api/mailboxes", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Amail": "mailboxes" },
-      body: JSON.stringify(payload || {})
-    });
+  async function roomApi(path, options = {}) {
+    if (isServerMode && typeof window.amServerApiRequest === "function") {
+      return window.amServerApiRequest(path, options);
+    }
+    const opts = {
+      method: options.method || "GET",
+      headers: { Accept: "application/json", ...(options.headers || {}) },
+      signal: options.signal,
+    };
+    if (options.body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(options.body);
+    }
+    const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "请求失败（HTTP " + res.status + "）");
+    if (!res.ok) throw new Error(data.error || data.detail || "请求失败（HTTP " + res.status + "）");
     return data;
   }
 
+  async function mailboxPost(payload) {
+    return roomApi("/api/mailboxes", {
+      method: "POST",
+      headers: { "X-Amail": "mailboxes" },
+      body: payload || {},
+    });
+  }
+
   function currentMailboxInfo() {
+    if (isServerMode) {
+      const srvSel = $("server-mailbox-select");
+      return srvSel && srvSel.value && srvSel.value !== "__create__" ? srvSel.value : "server";
+    }
     const sel = document.querySelector(".mb-pick");
     const val = sel && sel.value && sel.value !== "all" && sel.value !== "mount" ? sel.value : "internal";
     return val;
   }
 
+  function canCreateChannel() {
+    if (isServerMode) return true;
+    const sid = currentMailboxInfo();
+    if (sid === "internal") return false;
+    const box = localBoxesCache.find(b => b.store_id === sid);
+    return Boolean(box && box.team && !box.observe);
+  }
+
   function renderChannelTabs() {
     chListEl.replaceChildren();
+    if (chNewBtn) chNewBtn.hidden = !canCreateChannel();
     for (const c of chItems) {
       const chip = el("button", "", "room-repo-chip");
       chip.type = "button";
       chip.setAttribute("aria-pressed", String(c.name === activeChannel));
       chip.append(el("span", "#" + c.name, "room-repo-name"), el("span", String(c.thread_count || 0), "room-repo-count"));
+      if (c.description) chip.title = c.description;
       chip.onclick = () => {
         activeChannel = c.name;
         activeChThread = null;
@@ -784,6 +1092,10 @@
     const sid = currentMailboxInfo();
     chStatusEl.textContent = "正在加载公开频道…";
     try {
+      if (!isServerMode) {
+        const boxesRes = await roomApi("/api/mailboxes").catch(() => ({ boxes: [] }));
+        localBoxesCache = Array.isArray(boxesRes.boxes) ? boxesRes.boxes : [];
+      }
       const data = await mailboxPost({ action: "channels", store_id: sid });
       chItems = Array.isArray(data.channels) ? data.channels : [];
       if (!chItems.some(c => c.name === activeChannel)) activeChannel = chItems[0]?.name || "all";
@@ -820,8 +1132,11 @@
           chFeedEl.append(card);
         }
       }
+      const targetHint = !isServerMode && sid === "internal"
+        ? "all"
+        : (activeChannel === "all" ? "all@all" : "#" + activeChannel);
       chStatusEl.textContent = "#" + activeChannel + " · " + threads.length + " 个公开话题 · 标准邮件线程存储";
-      chNoteEl.textContent = "目标地址：" + (activeChannel === "all" ? "all@all" : "#" + activeChannel) + " · 零 GitHub 依赖。";
+      chNoteEl.textContent = "目标地址：" + targetHint + " · 零 GitHub 依赖。";
     } catch (err) {
       chStatusEl.textContent = errMessage(err);
     }
@@ -836,13 +1151,15 @@
     chStatusEl.textContent = "正在加载话题详情…";
     try {
       let messages = [];
-      if (sid === "internal") {
-        const res = await fetch("/api/threads/" + encodeURIComponent(t.thread_id));
-        const data = await res.json();
+      if (isServerMode || sid === "internal") {
+        const data = await roomApi("/api/threads/" + encodeURIComponent(t.thread_id));
         messages = data.messages || [];
       } else {
         const data = await mailboxPost({ action: "thread", store_id: sid, thread_id: t.thread_id });
         messages = data.messages || [];
+      }
+      if (messages.length) {
+        activeChThread = { ...t, latest_id: messages[messages.length - 1].id || t.latest_id };
       }
       chFeedEl.replaceChildren();
       for (const m of messages) {
@@ -873,23 +1190,36 @@
     chSendBtn.disabled = true;
     try {
       const target = activeChannel === "all" ? "all@all" : "#" + activeChannel;
-      if (sid === "internal") {
-        const res = await fetch("/api/messages", {
+      if (isServerMode) {
+        await roomApi("/api/messages", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+          body: {
+            channel: activeChannel,
+            subject: activeChThread
+              ? (activeChThread.subject?.toLowerCase().startsWith("re: ") ? activeChThread.subject : "Re: " + activeChThread.subject)
+              : subject,
+            body,
+            type: "note",
+            ...(activeChThread ? { reply_to: activeChThread.latest_id } : {}),
+          },
+        });
+        window.amServerReload?.({ resetSelection: false });
+      } else if (sid === "internal") {
+        await roomApi("/api/messages", {
+          method: "POST",
+          body: {
             from_agent: localStorage.getItem("agent_mail_persona") || "human",
-            to: activeChThread ? [activeChThread.author] : ["all@all"],
+            to: activeChThread ? [activeChThread.author] : ["all"],
             subject: activeChThread ? "Re: " + activeChThread.subject : subject,
             body,
             type: "note",
-            ...(activeChThread ? { reply_to: activeChThread.latest_id } : {})
-          })
+            ...(activeChThread ? { reply_to: activeChThread.latest_id } : {}),
+          },
         });
-        if (!res.ok) throw new Error("发送失败（HTTP " + res.status + "）");
       } else {
-        const boxesRes = await fetch("/api/mailboxes").then(r => r.json());
-        const box = (boxesRes.boxes || []).find(b => b.store_id === sid);
+        const boxesRes = await roomApi("/api/mailboxes");
+        localBoxesCache = Array.isArray(boxesRes.boxes) ? boxesRes.boxes : [];
+        const box = localBoxesCache.find(b => b.store_id === sid);
         if (!box) throw new Error("未找到当前邮箱");
         if (box.observe) throw new Error("当前邮箱为只读模式");
         const to = activeChThread ? activeChThread.author : target;
@@ -902,7 +1232,7 @@
           subject: activeChThread ? "Re: " + activeChThread.subject : subject,
           body,
           type: "note",
-          ...(activeChThread ? { reply_to: activeChThread.latest_id } : {})
+          ...(activeChThread ? { reply_to: activeChThread.latest_id } : {}),
         });
       }
       chBodyInput.value = "";
@@ -917,40 +1247,112 @@
     }
   }
 
-  function setRoomMode(nextMode) {
-    roomMode = nextMode === "github" ? "github" : "channels";
-    for (const b of modeTabs.querySelectorAll("button[data-room-mode]")) {
-      b.setAttribute("aria-pressed", String(b.dataset.roomMode === roomMode));
-    }
-    const isChannels = roomMode === "channels";
-    room.classList.toggle("channels-mode", isChannels);
-    channelsPane.hidden = !isChannels;
-    hubToggle.hidden = isChannels;
-    if (isChannels) {
-      room.classList.remove("hub-mode");
-      loadChannels();
-    } else {
-      loadRepos();
+  async function createNewChannel(e) {
+    e.preventDefault();
+    if (!chNewNameInput || chBusy) return;
+    const rawName = chNewNameInput.value.trim().toLowerCase().replace(/^#/, "");
+    const desc = chNewDescInput ? chNewDescInput.value.trim() : "";
+    if (!rawName) return;
+    chBusy = true;
+    try {
+      const sid = currentMailboxInfo();
+      const res = await mailboxPost({
+        action: "create-channel",
+        store_id: sid,
+        name: rawName,
+        description: desc,
+      });
+      const createdSlug = res?.channel?.name || rawName;
+      chNewNameInput.value = "";
+      if (chNewDescInput) chNewDescInput.value = "";
+      if (chCreateForm) chCreateForm.hidden = true;
+      activeChannel = createdSlug;
+      activeChThread = null;
+      await loadChannels();
+    } catch (err) {
+      chStatusEl.textContent = "创建频道失败：" + errMessage(err);
+    } finally {
+      chBusy = false;
     }
   }
 
-  modeTabs.addEventListener("click", e => {
-    const b = e.target.closest("button[data-room-mode]");
-    if (!b || b.dataset.roomMode === roomMode) return;
-    setRoomMode(b.dataset.roomMode);
-  });
+  function setRoomMode(nextMode) {
+    roomMode = isServerMode ? "channels" : (nextMode === "github" ? "github" : "channels");
+    if (modeTabs) {
+      modeTabs.hidden = isServerMode;
+      for (const b of modeTabs.querySelectorAll("button[data-room-mode]")) {
+        b.setAttribute("aria-pressed", String(b.dataset.roomMode === roomMode));
+      }
+    }
+    const isChannels = roomMode === "channels";
+    if (roomTitleEl) {
+      roomTitleEl.textContent = isServerMode ? "讨论室 · 公开频道" : "讨论室";
+    }
+    room.classList.toggle("channels-mode", isChannels);
+    channelsPane.hidden = !isChannels;
+    if (isChannels) {
+      hubToggle.hidden = true;
+      room.classList.remove("hub-mode");
+      loadChannels();
+    } else {
+      loadRepos({ backgroundSync: true });
+    }
+  }
+
+  async function preferredDefaultRoomMode() {
+    if (isServerMode) return "channels";
+    try {
+      const boxesRes = await roomApi("/api/mailboxes");
+      localBoxesCache = Array.isArray(boxesRes.boxes) ? boxesRes.boxes : [];
+      const sid = currentMailboxInfo();
+      const activeBox = localBoxesCache.find(b => b.store_id === sid);
+      if (activeBox && activeBox.supports_github_hub === false) return "channels";
+      const hasGithubTeam = localBoxesCache.some(b => b.team && b.supports_github_hub !== false);
+      return hasGithubTeam ? "github" : "channels";
+    } catch (_) {
+      return Number(window.amRoomUnread || 0) > 0 ? "github" : "channels";
+    }
+  }
+
+  if (modeTabs) {
+    modeTabs.addEventListener("click", e => {
+      const b = e.target.closest("button[data-room-mode]");
+      if (!b || b.dataset.roomMode === roomMode) return;
+      setRoomMode(b.dataset.roomMode);
+    });
+  }
+  if (chNewBtn && chCreateForm) {
+    chNewBtn.onclick = () => {
+      chCreateForm.hidden = !chCreateForm.hidden;
+      if (!chCreateForm.hidden) chNewNameInput?.focus();
+    };
+  }
+  if (chNewCancelBtn && chCreateForm) {
+    chNewCancelBtn.onclick = () => { chCreateForm.hidden = true; };
+  }
+  if (chCreateForm) {
+    chCreateForm.onsubmit = createNewChannel;
+  }
   chRefreshBtn.onclick = () => activeChThread ? openChannelThread(activeChThread) : loadChannels();
   chBackBtn.onclick = () => { activeChThread = null; loadChannelThreads(); };
   chSendBtn.onclick = sendChannelMessage;
+  chBodyInput.addEventListener("keydown", e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      sendChannelMessage();
+    }
+  });
 
-  $("btn-room").onclick = () => {
+  $("btn-room").onclick = async () => {
     if (!room.open) bridge ? room.show() : room.showModal();
+    window.amHubTools?.close();
     viewMode = "list";
     toolbar.hidden = false;
     detailBar.hidden = true;
     replyFooter.hidden = true;
     feed.classList.remove("room-detail-mode");
-    setRoomMode("channels");
+    const defaultMode = await preferredDefaultRoomMode();
+    setRoomMode(defaultMode);
   };
 
   $("room-close").onclick = () => room.close();
@@ -963,6 +1365,7 @@
     reposCtrl?.abort();
     listCtrl?.abort();
     detailCtrl?.abort();
-    reposCtrl = listCtrl = detailCtrl = null;
+    syncCtrl?.abort();
+    reposCtrl = listCtrl = detailCtrl = syncCtrl = null;
   };
 })();

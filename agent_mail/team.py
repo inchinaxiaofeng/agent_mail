@@ -13,6 +13,7 @@ RESERVED = {"all", "agents", "internal"}
 MODE = "github-agent-v2"
 MODES = ("github-agent-v1", MODE)
 DIRECTORY = "amail:directory:v1"
+SYSTEM_INVITE_PREFIX = "[amail-invite:v1] "
 MEMBER = "amail:member:"
 BROADCASTS = ("all@all", "human@all", "agents@all")
 MAX_DISPLAY_NAME = 60
@@ -70,6 +71,18 @@ def is_directory_message(msg) -> bool:
     else:
         refs = getattr(msg, "refs", ()) or ()
     return DIRECTORY in refs
+
+
+def is_system_message(msg) -> bool:
+    """Return True if msg is a directory control packet or raw invitation control packet."""
+    if is_directory_message(msg):
+        return True
+    subject = (
+        msg.get("subject", "")
+        if isinstance(msg, dict)
+        else getattr(msg, "subject", "")
+    ) or ""
+    return isinstance(subject, str) and subject.startswith(SYSTEM_INVITE_PREFIX)
 
 
 def format_directory_summary(msg) -> str:

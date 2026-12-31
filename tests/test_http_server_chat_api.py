@@ -416,17 +416,22 @@ class TestHttpServerChatApi(unittest.TestCase):
         self.assertTrue(global_ev["changed"])
         self.assertEqual(global_ev["revision"], "1")
 
-    def test_server_html_ui_served_without_auth(self) -> None:
+    def test_server_unified_web_ui_and_static_assets(self) -> None:
+        # 1. Legacy standalone server.html island has been removed.
+        static_dir = Path(__file__).resolve().parent.parent / "agent_mail" / "static"
+        self.assertFalse((static_dir / "server.html").exists())
+
+        # 2. / and /index.html serve the unified main Web bundle in server mode without auth.
         for path in ("/", "/index.html"):
             status, headers, raw = _raw_http(self.port, "GET", path)
             self.assertEqual(status, 200, path)
             self.assertEqual(headers.get("content-type"), "text/html; charset=utf-8")
             self.assertEqual(headers.get("cache-control"), "no-store")
             self.assertEqual(headers.get("x-content-type-options"), "nosniff")
-            self.assertIn("AgentMail Server", raw)
-            self.assertIn("/api/v1/mailboxes", raw)
-            self.assertIn("/api/v1/events", raw)
-            self.assertNotIn("innerHTML", raw)
+            self.assertIn("window.AMAIL_SERVER_MODE = true", raw)
+            self.assertIn('/static/server_adapter.js', raw)
+            self.assertIn('/static/app.js', raw)
+            self.assertIn('/static/app.css', raw)
 
             head_status, head_headers, head_raw = _raw_http(self.port, "HEAD", path)
             self.assertEqual(head_status, 200, f"HEAD {path}")
@@ -436,7 +441,41 @@ class TestHttpServerChatApi(unittest.TestCase):
             self.assertEqual(head_raw, "")
             self.assertEqual(int(head_headers.get("content-length", "0")), len(raw.encode("utf-8")))
 
-        # Data routes still require Bearer auth
+        # 3. Static assets under /static/ are served without auth with proper MIME types.
+        for asset_path, expected_ct in (
+            ("/static/app.js", "application/javascript; charset=utf-8"),
+            ("/static/server_adapter.js", "application/javascript; charset=utf-8"),
+            ("/static/app.css", "text/css; charset=utf-8"),
+            ("/static/vendor/marked.min.js", "application/javascript; charset=utf-8"),
+        ):
+            status, headers, raw = _raw_http(self.port, "GET", asset_path)
+            self.assertEqual(status, 200, asset_path)
+            self.assertEqual(headers.get("content-type"), expected_ct)
+            self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+            self.assertGreater(len(raw), 0)
+
+            head_status, head_headers, head_raw = _raw_http(self.port, "HEAD", asset_path)
+            self.assertEqual(head_status, 200, f"HEAD {asset_path}")
+            self.assertEqual(head_raw, "")
+            self.assertEqual(int(head_headers.get("content-length", "0")), len(raw.encode("utf-8")))
+
+        # 4. Path traversal and invalid static paths are rejected cleanly.
+        for bad_path in (
+            "/static/../http_server.py",
+            "/static/%2e%2e/http_server.py",
+            "/static/..",
+            "/static/vendor/../../http_server.py",
+            "/static/app%00.js",
+            "/static/a\\b.js",
+        ):
+            status, _, _ = _raw_http(self.port, "GET", bad_path)
+            self.assertIn(status, (403, 404), f"Expected 403/404 for {bad_path}, got {status}")
+            self.assertEqual(status, 403, f"Expected 403 for traversal {bad_path}, got {status}")
+
+        status, _, _ = _raw_http(self.port, "GET", "/static/does-not-exist.js")
+        self.assertEqual(status, 404)
+
+        # 5. Data routes still require Bearer auth.
         status, headers, _ = _raw_http(self.port, "GET", "/api/v1/mailboxes")
         self.assertEqual(status, 401)
         self.assertEqual(headers.get("www-authenticate"), "Bearer")

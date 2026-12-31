@@ -34,14 +34,24 @@ from .store import (
     message_requires_reply,
 )
 from .sync import SyncError, _find_git, sync_store
-from .team import is_directory_message
+from .team import is_directory_message, is_system_message
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_AGENT = "human"
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
 
-ATTENTION_TYPES: Set[str] = {"blocker", "question", "review.request"}
+SYSTEM_CONTROL_REF = "amail:directory:v1"
+SYSTEM_INVITE_PREFIX = "[amail-invite:v1] "
+ATTENTION_TYPES: Set[str] = {
+    "blocker",
+    "question",
+    "review.request",
+    "review_request",
+    "approval",
+    "task",
+}
+ATTENTION_PRIORITIES: Set[str] = {"high", "urgent"}
 VALID_VIEWS: Tuple[str, ...] = ("all", "inbox", "attention", "sent", "archived")
 VALID_SCOPES: Tuple[str, ...] = ("mine", "repo", "system")
 
@@ -433,6 +443,21 @@ def _message_flags(
     return is_read, is_acked, is_archived
 
 
+def _is_system_message(msg: Message) -> bool:
+    return is_system_message(msg)
+
+
+def _is_actionable_message(msg: Message) -> bool:
+    if _is_system_message(msg):
+        return False
+    priority = str(getattr(msg, "priority", "") or "").lower()
+    return (
+        bool(msg.expects_reply)
+        or msg.type in ATTENTION_TYPES
+        or priority in ATTENTION_PRIORITIES
+    )
+
+
 def _needs_attention(
     msg: Message,
     agent_id: str,
@@ -442,15 +467,13 @@ def _needs_attention(
     is_archived: bool,
     replies=None,
 ) -> bool:
-    if is_archived or (replies is not None and replies.is_replied(msg, agent_id)):
+    if _is_system_message(msg):
+        return False
+    if is_archived or is_acked or (replies is not None and replies.is_replied(msg, agent_id)):
         return False
     if not _is_addressed_to(msg, agent_id, agent_plans):
         return False
-    if not is_read:
-        return True
-    if (msg.expects_reply or msg.type in ATTENTION_TYPES) and not is_acked:
-        return True
-    return False
+    return _is_actionable_message(msg)
 
 
 def _matches_search(msg: Message, q_lower: str) -> bool:
@@ -512,8 +535,11 @@ def _mail_counts(store, agent_id, messages, replies):
     resolved = store._resolved_reviews(agent_id, messages)
     unread = attention = pending_ack = 0
     total_messages = 0
+    system_notice_count = 0
     for msg in messages:
-        if is_directory_message(msg):
+        if _is_system_message(msg):
+            if msg.id not in archived and _is_addressed_to(msg, agent_id, plans):
+                system_notice_count += 1
             continue
         if _is_team_relevant(msg, agent_id, plans):
             total_messages += 1
@@ -523,10 +549,15 @@ def _mail_counts(store, agent_id, messages, replies):
         unread += int(not seen)
         if replies.is_replied(msg, agent_id):
             pending_ack += int(not done)
-        elif msg.id not in resolved and (not seen or (not done and (msg.expects_reply or msg.type in ATTENTION_TYPES))):
+        elif msg.id not in resolved and not done and _is_actionable_message(msg):
             attention += 1
-    return {"unread": unread, "attention": attention, "awaiting_ack": pending_ack,
-            "total_messages": total_messages}
+    return {
+        "unread": unread,
+        "attention": attention,
+        "awaiting_ack": pending_ack,
+        "total_messages": total_messages,
+        "system_notice_count": system_notice_count,
+    }
 
 
 def mark_all_read(store: MailStore, agent_id: str) -> Dict[str, Any]:
@@ -536,7 +567,7 @@ def mark_all_read(store: MailStore, agent_id: str) -> Dict[str, Any]:
     agent_plans = store._plan_ids_for_agent(clean_agent)
     unread_ids: List[str] = []
     for msg in store._iter_messages(reverse=False):
-        if is_directory_message(msg):
+        if _is_system_message(msg):
             continue
         if msg.id in archived_ids or not _is_addressed_to(msg, clean_agent, agent_plans):
             continue
@@ -603,7 +634,8 @@ class AgentMailWebAPI:
 
         all_msgs = list(self.store._iter_messages(reverse=True))
         counts = _mail_counts(self.store, agent_id, all_msgs, _build_reply_lookup(all_msgs))
-        counts.pop("awaiting_ack")  # Only the mailbox list exposes this separate counter.
+        counts.pop("awaiting_ack", None)  # Only the mailbox list exposes this separate counter.
+        counts.pop("system_notice_count", None)
         active_plans = self.store.list_plans(status="active")
         active_claims = self.store.list_claims(include_inactive=False)
         claim_conflicts = self.store.detect_claim_conflicts()
@@ -678,12 +710,44 @@ class AgentMailWebAPI:
         q_lower = q.strip().lower() if q and q.strip() else None
 
         matched: List[Dict[str, Any]] = []
+        system_notices: List[Dict[str, Any]] = []
         total = 0
 
         for msg in all_msgs:
             is_dir = is_directory_message(msg)
-            if is_dir and not show_system:
+            is_system = is_dir or _is_system_message(msg)
+            if is_system and not show_system:
+                if clean_view in ("inbox", "all"):
+                    if plan_id and msg.plan_id != plan_id:
+                        continue
+                    if from_agent and msg.from_agent != from_agent:
+                        continue
+                    addressed = _is_addressed_to(msg, agent_id, agent_plans)
+                    is_read, is_acked, is_archived = _message_flags(
+                        msg, agent_id, read_ids, acked_ids, archived_ids, addressed=addressed
+                    )
+                    if is_archived:
+                        continue
+                    if clean_view == "inbox" and not addressed:
+                        continue
+                    if clean_view == "all" and clean_scope != "repo" and not _is_team_relevant(msg, agent_id, agent_plans):
+                        continue
+                    if q_lower and not _matches_search(msg, q_lower):
+                        continue
+                    notice = self.store._message_summary(
+                        msg,
+                        is_read=True if is_dir else is_read,
+                        is_acked=is_acked,
+                        is_archived=is_archived,
+                        is_replied=False,
+                        needs_reply=False,
+                        include_body=True,
+                    )
+                    if not is_dir:
+                        notice["body_preview"] = msg.body_preview(max_chars=180)
+                    system_notices.append(notice)
                 continue
+
             if plan_id and msg.plan_id != plan_id:
                 continue
             if msg_type and msg.type != msg_type:
@@ -691,10 +755,12 @@ class AgentMailWebAPI:
             if from_agent and msg.from_agent != from_agent:
                 continue
 
-            addressed = False if is_dir else _is_addressed_to(msg, agent_id, agent_plans)
+            addressed = _is_addressed_to(msg, agent_id, agent_plans)
             is_read, is_acked, is_archived = _message_flags(
                 msg, agent_id, read_ids, acked_ids, archived_ids, addressed=addressed
             )
+            if is_dir:
+                is_read = True
 
             if clean_view == "all":
                 if is_archived:
@@ -742,6 +808,8 @@ class AgentMailWebAPI:
             "total": total,
             "agent": agent_id,
             "view": clean_view,
+            "system_notice_count": len(system_notices),
+            "system_notices": system_notices,
         }
 
     def get_message(
@@ -1100,6 +1168,7 @@ class AgentMailWebServer(ThreadingHTTPServer):
 
     def owner_badges(self, reviews: bool = False) -> Dict[str, int]:
         """Expose counts only. Review text, participants and IDs stay out of the badge API."""
+        from . import github_rooms
         from . import mailboxes as mb
         from .mailbox_api import revision
 
@@ -1107,7 +1176,7 @@ class AgentMailWebServer(ThreadingHTTPServer):
             read, _, archived = store._load_merged_cursor(owner)
             plans = store._plan_ids_for_agent(owner)
             return sum(
-                not is_directory_message(msg)
+                not _is_system_message(msg)
                 and msg.id not in read
                 and msg.id not in archived
                 and _is_addressed_to(msg, owner, plans)
@@ -1126,17 +1195,24 @@ class AgentMailWebServer(ThreadingHTTPServer):
                     for box in mb.entries().values():
                         if box["enabled"]:
                             total += count(mb.open_box(box), box["me"])
-                self._unread_cache = (stamp, time.monotonic() + 60, total)
+                room_unread = github_rooms.unread_count() if default_home else 0
+                self._unread_cache = (stamp, time.monotonic() + 60, total, room_unread)
                 self._review_cache = None
             else:
                 total = cached[2]
+                room_unread = cached[3] if len(cached) > 3 else 0
             if not reviews:
-                return {"unread": total}
+                return {"unread": total, "room_unread": room_unread}
             # A snoozed item can become due without any write to the mailbox.
             if not self._review_cache or time.time() >= self._review_cache[0]:
                 self._review_cache = self._owner_reviews() if default_home else (float("inf"), 0, 0)
             _, active, confirmations = self._review_cache
-            return {"unread": total, "reviews": active, "confirmations": confirmations}
+            return {
+                "unread": total,
+                "room_unread": room_unread,
+                "reviews": active,
+                "confirmations": confirmations,
+            }
 
     def _owner_reviews(self) -> Tuple[float, int, int]:
         from . import mailboxes as mb
@@ -1611,6 +1687,9 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                 ["api", "room", "detail"],
                 ["api", "room", "membership"],
                 ["api", "room", "comment"],
+                ["api", "room", "mark-read"],
+                ["api", "room", "sync"],
+                ["api", "room", "settings"],
             ) and method == "POST":
                 from .issue_room import preview
                 host = self.headers.get("Host", "")
@@ -1666,14 +1745,42 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         raise _HTTPError(403, str(exc)) from None
                     self._send_json(200, result)
                     return
-                if segments[-1] in ("repos", "list", "detail", "membership", "comment"):
+                if segments[-1] in ("repos", "list", "detail", "membership", "comment", "mark-read", "sync", "settings"):
                     from . import github_rooms
+                    from . import mailboxes as mb
                     from .hub import PermissionDenied
                     owner = (self.web_server.store.home == (Path.home()/".agent_mail").resolve()
                              and self.web_server.default_agent == "human")
                     try:
                         if segments[-1] == "repos":
-                            self._send_json(200, {"repos": github_rooms.list_mounted_repos()})
+                            self._send_json(200, {
+                                "repos": github_rooms.list_mounted_repos(),
+                                "room_unread": github_rooms.unread_count(),
+                            })
+                            return
+                        if segments[-1] == "sync":
+                            repo_arg = str(body.get("repo") or "").strip()
+                            if repo_arg:
+                                _, box = github_rooms.resolve_repo_or_alias(repo_arg)
+                                if not box:
+                                    raise _HTTPError(400, "请指定已挂载的团队仓库或别名")
+                                synced = github_rooms.sync_repo(box)
+                                self._send_json(200, {
+                                    "ok": True,
+                                    "results": [synced],
+                                    "room_unread": github_rooms.unread_count(),
+                                })
+                                return
+                            synced_all = []
+                            for b in mb.entries().values():
+                                if b.get("enabled") and not b.get("mounting") and mb.team(b) and b.get("repository"):
+                                    if github_rooms.readable_kinds(b):
+                                        synced_all.append(github_rooms.sync_repo(b))
+                            self._send_json(200, {
+                                "ok": True,
+                                "results": synced_all,
+                                "room_unread": github_rooms.unread_count(),
+                            })
                             return
                         if segments[-1] == "list":
                             if not isinstance(body.get("repo"), str) or not body["repo"].strip():
@@ -1685,6 +1792,8 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                                 cursor=str(body.get("cursor") or ""),
                                 focus=str(body.get("focus") or ""),
                                 status=str(body.get("status") or "all"),
+                                cached_only=bool(body.get("cached_only")),
+                                force_remote=bool(body.get("force_remote")),
                                 local_owner=owner,
                             )
                             self._send_json(200, result)
@@ -1699,7 +1808,42 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                         else:
                             raise _HTTPError(400, "请提供 url 或 repo、kind、number")
                         if segments[-1] == "detail":
-                            self._send_json(200, github_rooms.get_room_detail(r_repo, r_kind, r_num, local_owner=owner))
+                            detail = github_rooms.get_room_detail(
+                                r_repo, r_kind, r_num,
+                                local_owner=owner,
+                                cached_only=bool(body.get("cached_only")),
+                                force_refresh=bool(body.get("force_refresh")),
+                                preview=bool(body.get("preview")),
+                            )
+                            detail["room_unread"] = github_rooms.unread_count()
+                            self._send_json(200, detail)
+                            return
+                        if segments[-1] == "mark-read":
+                            membership = github_rooms.mark_room_read(
+                                r_repo, r_kind, r_num,
+                                activity_key=str(body.get("activity_key") or ""),
+                            )
+                            self._send_json(200, {
+                                "ok": True,
+                                "membership": membership,
+                                "room_unread": github_rooms.unread_count(),
+                            })
+                            return
+                        if segments[-1] == "settings":
+                            assigned_sid = body["assigned_sid"] if "assigned_sid" in body else None
+                            notify_mode = body["notify_mode"] if "notify_mode" in body else None
+                            if assigned_sid is None and notify_mode is None:
+                                raise _HTTPError(400, "请提供 assigned_sid 或 notify_mode")
+                            membership = github_rooms.set_room_settings(
+                                r_repo, r_kind, r_num,
+                                assigned_sid=assigned_sid,
+                                notify_mode=notify_mode,
+                            )
+                            self._send_json(200, {
+                                "ok": True,
+                                "membership": membership,
+                                "room_unread": github_rooms.unread_count(),
+                            })
                             return
                         if segments[-1] == "membership":
                             if not isinstance(body.get("status"), str):
@@ -1715,7 +1859,11 @@ class AgentMailRequestHandler(BaseHTTPRequestHandler):
                                 title=str(body.get("title") or ""),
                                 url=str(body.get("url") or ""),
                             )
-                            self._send_json(200, {"ok": True, "membership": membership})
+                            self._send_json(200, {
+                                "ok": True,
+                                "membership": membership,
+                                "room_unread": github_rooms.unread_count(),
+                            })
                             return
                         if not isinstance(body.get("body"), str):
                             raise _HTTPError(400, "请提供评论正文")

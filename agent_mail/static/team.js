@@ -34,29 +34,32 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   }
   function refresh() {
     const box = mail.id === "internal" || mail.id === "all" ? null : mail.context(mail.id);
-    $("team-tools").hidden = !box?.team;
+    if ($("team-tools")) $("team-tools").hidden = true;
     document.documentElement.classList.toggle("mb-team", !!box?.team);
     if (!box?.team) return;
     const options = box.identities.map(id => {
-      const unread = box.counts_by_identity?.[id]?.unread;
       const role = id.split("@")[0];
-      return new Option(unread ? role + " · " + unread + " 未读" : role, id);
+      return new Option(role, id);
     });
-    if (options.length !== picker.options.length || options.some((o, i) =>
-      o.value !== picker.options[i].value || o.text !== picker.options[i].text)) {
+    if (picker && (options.length !== picker.options.length || options.some((o, i) =>
+      o.value !== picker.options[i].value || o.text !== picker.options[i].text))) {
       picker.replaceChildren(...options);
     }
-    picker.value = box.me;
-    picker.title = [box.me, backendLabel(box), box.autosync ? "自动同步" : "手动同步"].join(" · ");
-    picker.title += "\n默认仅显示与你相关的对话，需要时可在全部邮件中开启「全仓」。";
-    if (box.observe) picker.title += " · 本机只读";
-    picker.disabled = box.identities.length < 2;
+    if (picker) {
+      picker.value = box.me;
+      picker.title = [box.me, backendLabel(box), box.autosync ? "自动同步" : "手动同步"].join(" · ");
+      picker.title += "\n默认仅显示与你相关的对话，需要时可在全部邮件中开启「全仓」。";
+      if (box.observe) picker.title += " · 本机只读";
+      picker.disabled = box.identities.length < 2;
+    }
   }
-  picker.onchange = () => {
-    const selected = picker.value;
-    picker.value = mail.context(mail.id).me;
-    if (selected !== picker.value) switchMailbox(mail.id, selected);
-  };
+  if (picker) {
+    picker.onchange = () => {
+      const selected = picker.value;
+      picker.value = mail.context(mail.id).me;
+      if (selected !== picker.value) switchMailbox(mail.id, selected);
+    };
+  }
 
   // An empty choice is intentional. Never substitute a broadcast, even when
   // the original contact of a saved draft is no longer in the directory.
@@ -854,18 +857,51 @@ function teamControls(mail, { switchMailbox, openModal, closeModal, openComposeM
   };
   query.oninput = renderRows;
   function directorySummary(message) {
-    if (!message.refs.includes("amail:directory:v1")) return "";
+    const refs = message.refs || [];
+    if (typeof message.subject === "string" && message.subject.startsWith("[amail-invite:v1] ")) {
+      return "讨论室邀请 · " + message.subject.slice("[amail-invite:v1] ".length);
+    }
+    if (!refs.includes("amail:directory:v1")) return "";
     try {
       const d = JSON.parse(message.body);
       if (d.kind === "profile") {
         const header = [d.display_name, d.bio].filter(Boolean).join(" · ");
-        const lines = d.agents.map(a => [a.name + "@" + d.username, a.type,
-          ...a.capabilities, a.enabled ? "" : "已停用"].filter(Boolean).join(" · "));
-        return header ? [header, ...lines].join("\n") : lines.join("\n");
+        const lines = (d.agents || []).map(a => [a.name + "@" + d.username, a.type,
+          ...(a.capabilities || []), a.enabled === false ? "已停用" : ""].filter(Boolean).join(" · "));
+        const summary = header ? [header, ...lines].join("\n") : lines.join("\n");
+        return summary || ("成员名片 · @" + (d.username || ""));
       }
-      if (d.kind === "group") return groupName(d.name) + " · " + d.members.join("、");
+      if (d.kind === "group") return "群组变更 · " + groupName(d.name) + " · " + (d.members || []).join("、");
     } catch (_) { /* Keep the original text when a card is unavailable. */ }
     return "";
   }
-  return { refresh, renderTargets, groupTarget, canReply, directorySummary, mount: () => open("mount"), busy: () => pending };
+  function openProfile() {
+    if (mail.id === "internal" || mail.id === "all") return;
+    if (mail.sending.size || document.querySelector(".modal-overlay:not([hidden])")) return;
+    ctx = mail.context(mail.id);
+    if (!ctx?.team) return;
+    if (!canEdit()) return open("register-agent");
+    const ownUser = ctx.me.split("@")[1];
+    const ownMember = memberByUser(ctx, ownUser);
+    query.value = "";
+    renderScope();
+    mail.picker.disabled = true;
+    openModal("modal-team");
+    editProfile(ownMember);
+  }
+  function openHub() {
+    if (mail.id === "internal" || mail.id === "all") return;
+    const box = mail.context(mail.id);
+    if (!box?.team) return;
+    open("hub-settings");
+  }
+  return {
+    refresh, renderTargets, groupTarget, canReply, directorySummary,
+    mount: () => open("mount"),
+    openDirectory: () => open("register-agent"),
+    openGroups: () => open("group"),
+    openProfile,
+    openHub,
+    busy: () => pending,
+  };
 }

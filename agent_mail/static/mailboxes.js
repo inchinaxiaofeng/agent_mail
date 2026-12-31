@@ -8,6 +8,8 @@ function createMailboxes(api, onSelect, onMount) {
   const labels = { internal: "内部", all: "所有邮箱" };
   const mb = {
     picker, id: "internal", source: "internal", drafts: new Map(), sending: new Set(),
+    internalContactNotes: {}, roomUnread: 0,
+    allBoxes() { return boxes; },
     observed(id = mb.id) {
       return !!boxes.find(b => b.store_id === id)?.observe;
     },
@@ -69,6 +71,7 @@ function createMailboxes(api, onSelect, onMount) {
       const previous = boxes.find(b => b.store_id === mb.id);
       const previousMe = previous && mb.context(mb.id).me;
       boxes = data.boxes;
+      mb.internalContactNotes = data.internal_contact_notes || {};
       mb.inviteAlerts = data.invite_alerts || [];
       internalReviews = data.internal_reviews;
       internalHistory = data.internal_history || [];
@@ -77,6 +80,9 @@ function createMailboxes(api, onSelect, onMount) {
         onSelect(mb.id, mb.context(mb.id).me);
       }
       window.amExternalUnread = boxes.reduce((n, b) => n + b.unread, 0);
+      mb.roomUnread = Math.max(0, Number(data.room_unread || 0));
+      window.amRoomUnread = mb.roomUnread;
+      window.amUpdateRoomBadge?.(mb.roomUnread);
       if (mb.id !== "internal" && mb.id !== "all" && !boxes.some(b => b.store_id === mb.id)) {
         picker.disabled = false;
         onSelect("internal");

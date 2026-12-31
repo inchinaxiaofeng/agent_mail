@@ -728,11 +728,11 @@ class TestWebSessionAddressingAndReplyFlags(unittest.TestCase):
             body="Remember me.",
         )
 
-        # Overview counts both in unread and attention for agy
+        # Overview counts both in unread, and only the actionable question in attention for agy
         status, ov = self._req("GET", "/api/overview", params={"agent": "agy"})
         self.assertEqual(status, 200)
         self.assertEqual(ov["counts"]["unread"], 2)
-        self.assertEqual(ov["counts"]["attention"], 2)
+        self.assertEqual(ov["counts"]["attention"], 1)
 
         # Inbox view includes session-addressed messages with is_replied / needs_reply
         status, inbox = self._req("GET", "/api/messages", params={"agent": "agy", "view": "inbox"})

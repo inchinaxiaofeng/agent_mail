@@ -241,7 +241,8 @@ class TestWakeupSNRAndCoalescing(unittest.TestCase):
 
     def test_room_router_batches_multiple_items_into_one_wake(self) -> None:
         sent_prompts: list[str] = []
-        notified: list[tuple] = []
+        dispatched_keys: list[tuple] = []
+        updated_dispatches: list[tuple] = []
         box = {
             "alias": "demo",
             "enabled": True,
@@ -249,31 +250,76 @@ class TestWakeupSNRAndCoalescing(unittest.TestCase):
             "observe": False,
             "me": "human@alice",
             "repository": "org/demo",
-            "agy_router": {"identity": "agy@alice"},
+            "agy_router": {"identity": "agy@alice", "router": "sid1"},
         }
+        fake_candidates = [
+            {
+                "repo": "org/demo",
+                "kind": "discussions",
+                "number": 1,
+                "title": "Topic 1",
+                "author": "a",
+                "url": "u1",
+                "status": "discovered",
+                "assigned_sid": "",
+                "last_comment_body": "Hi @agy please triage",
+                "activity_key": "k1",
+            },
+            {
+                "repo": "org/demo",
+                "kind": "discussions",
+                "number": 2,
+                "title": "Topic 2",
+                "author": "b",
+                "url": "u2",
+                "status": "discovered",
+                "assigned_sid": "",
+                "last_comment_body": "@agy check topic 2",
+                "activity_key": "k2",
+            },
+            {
+                "repo": "org/demo",
+                "kind": "issues",
+                "number": 3,
+                "title": "Issue 3",
+                "author": "c",
+                "url": "u3",
+                "status": "joined",
+                "assigned_sid": "sid1",
+                "comment_count": 4,
+                "updated_at": "now",
+                "activity_key": "k3",
+            },
+        ]
         fake_synced = {
             "repo": "org/demo",
-            "newly_discovered": [
-                {"repo": "org/demo", "kind": "discussions", "number": 1, "title": "Topic 1", "author": "a", "url": "u1", "activity_key": "k1"},
-                {"repo": "org/demo", "kind": "discussions", "number": 2, "title": "Topic 2", "author": "b", "url": "u2", "activity_key": "k2"},
-            ],
-            "joined_updates": [
-                {"repo": "org/demo", "kind": "issues", "number": 3, "title": "Issue 3", "author": "c", "url": "u3", "comment_count": 4, "updated_at": "now", "activity_key": "k3"},
-            ],
+            "human_unread_updates": [],
+            "agent_candidates": fake_candidates,
+            "unread": 3,
             "errors": [],
         }
+        fake_pending = [
+            {"id": 101, "kind": "discussions", "number": 1, "activity_key": "k1", "target_sid": "sid1", "trigger_reason": "mention:@agy", "attempts": 0},
+            {"id": 102, "kind": "discussions", "number": 2, "activity_key": "k2", "target_sid": "sid1", "trigger_reason": "mention:@agy", "attempts": 0},
+            {"id": 103, "kind": "issues", "number": 3, "activity_key": "k3", "target_sid": "sid1", "trigger_reason": "assigned_sid", "attempts": 0},
+        ]
         scheduler = room_router.RoomRouterScheduler(interval=1.0)
         with (
+            patch.object(room_router, "_can_sync", return_value=True),
             patch.object(room_router, "_resolve_router", return_value=("agy", "sid1", {"workspace": "/tmp"})),
+            patch.object(room_router, "_resolve_assigned_session", return_value=("agy", "sid1", {"workspace": "/tmp"})),
             patch.object(room_router.github_rooms, "sync_repo", return_value=fake_synced),
+            patch.object(room_router.github_rooms, "enqueue_dispatch"),
+            patch.object(room_router.github_rooms, "pending_dispatches", return_value=fake_pending),
+            patch.object(room_router.github_rooms, "update_dispatch", side_effect=lambda *a, **kw: updated_dispatches.append((a, kw))),
+            patch.object(room_router.github_rooms, "mark_agent_dispatched", side_effect=lambda *args: dispatched_keys.append(args)),
             patch.object(room_router, "_send_to_router", side_effect=lambda _a, _s, _e, p: sent_prompts.append(p) or "completed"),
-            patch.object(room_router.github_rooms, "mark_notified", side_effect=lambda *args: notified.append(args)),
         ):
             res = scheduler.tick(box, force=True)
         self.assertEqual(len(sent_prompts), 1)
         self.assertEqual(res["triage"], 2)
         self.assertEqual(res["updates"], 1)
-        self.assertEqual(len(notified), 3)
+        self.assertEqual(len(dispatched_keys), 3)
 
     def test_watch_filters_directory_and_receipt_always_trigger(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

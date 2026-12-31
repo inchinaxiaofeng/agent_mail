@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from . import channels as ch
-from . import contact_notes
+from . import contact_notes, github_rooms
 from . import mailboxes as mb
 from . import team, team_client
 from .platform_compat import read_json_safe, read_json_strict
@@ -37,7 +37,7 @@ def revision(store):
     paths = [store.home / x for x in ("messages", "cursors", "plans", "registry", "claims", "tmp/afk.json")]
     paths.append(contact_notes.notes_path())
     if store.home == (Path.home() / ".agent_mail").resolve():
-        paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3",
+        paths.extend((mb.config(), mb.config().parent / "receivers.sqlite3", github_rooms.db_path(),
                       store.home / "tmp/web-reviewed", store.home / "tmp/review-decisions", store.home / "tmp/desktop/desktop.sqlite3"))
         for box in mb.entries().values():
             if box["enabled"]:
@@ -165,6 +165,7 @@ def request(server, body, method):
         active, history = lists(internal) if enabled else ([], [])
         return {
             "boxes": data,
+            "room_unread": github_rooms.unread_count() if enabled else 0,
             "invite_alerts": alerts,
             "can_mount": enabled,
             "internal_reviews": active,
@@ -189,15 +190,34 @@ def request(server, body, method):
     if action in ACTIONS and sid == "internal":
         mb.require(enabled and body.get("identity") == "human", "请选择本机 human 身份")
         return review_action(internal, body)
+    if action in ("channels", "channel-threads", "create-channel") and sid == "internal":
+        extra_file = internal.home / "channels.json"
+        raw_extra = read_json_safe(extra_file, default=[], expected_type=list, logger=LOGGER)
+        extra_channels = [c for c in (raw_extra or []) if isinstance(c, dict)]
+        if action == "create-channel":
+            from .platform_compat import atomic_write_text
+
+            slug = ch.normalize_channel_name(body.get("name"), allow_default=False)
+            desc = str(body.get("description") or "").strip()[:200]
+            created_by = str(body.get("identity") or server.default_agent or "human").strip()
+            existing = next((c for c in extra_channels if c.get("name") == slug), None)
+            if existing is None:
+                extra_channels.append({"name": slug, "description": desc, "created_by": created_by})
+            elif desc:
+                existing["description"] = desc
+            atomic_write_text(extra_file, json.dumps(extra_channels, ensure_ascii=False, indent=2), mode=0o600)
+            return {"mailbox": "internal", "channel": {"name": slug, "target": f"#{slug}", "kind": "channel", "description": desc}, "delivery": "verified"}
+        normalized = [m.to_dict(include_body=True) for m in internal._iter_messages()]
+        if action == "channels":
+            return {"mailbox": "internal", "channels": ch.build_channels(normalized, extra_channels=extra_channels)}
+        slug = ch.normalize_channel_name(body.get("channel") or "all")
+        threads = ch.list_channel_threads(normalized, slug)
+        return {"mailbox": "internal", "channel": slug, "threads": threads, "count": len(threads)}
     if action in ("channels", "channel-threads"):
-        if sid == "internal":
-            store = internal
-            groups = []
-        else:
-            target_box = next((b for b in boxes if b["store_id"] == sid), None)
-            mb.require(target_box, "Unknown mailbox")
-            store = mb.open_box(target_box)
-            groups = list(team.directory(store._iter_messages())[1].values()) if mb.team(target_box) else []
+        target_box = next((b for b in boxes if b["store_id"] == sid), None)
+        mb.require(target_box, "Unknown mailbox")
+        store = mb.open_box(target_box)
+        groups = list(team.directory(store._iter_messages())[1].values()) if mb.team(target_box) else []
         normalized = [m.to_dict(include_body=True) for m in store._iter_messages()]
         if action == "channels":
             return {"mailbox": sid, "channels": ch.build_channels(normalized, groups=groups)}
@@ -292,7 +312,7 @@ def request(server, body, method):
             bio=bio,
         )
     if action == "list":
-        rows, quarantine = [], []
+        rows, quarantine, system_notices = [], [], []
         opts = {
             "view": body.get("view", "all"),
             "q": body.get("q", ""),
@@ -303,9 +323,14 @@ def request(server, body, method):
             "include_system": bool(body.get("include_system")),
         }
         if sid == "all":
+            internal_res = server.api.list_messages(agent="human", **opts)
             rows.extend(
                 dict(m, mailbox="internal", store_id="internal")
-                for m in server.api.list_messages(agent="human", **opts)["messages"]
+                for m in internal_res["messages"]
+            )
+            system_notices.extend(
+                dict(n, mailbox="internal", store_id="internal")
+                for n in internal_res.get("system_notices", [])
             )
         for box in boxes:
             if sid not in ("all", box["store_id"]):
@@ -316,16 +341,25 @@ def request(server, body, method):
             api = AgentMailWebAPI(store, me)
             queue = store.tmp_dir / "outbox.json"
             pending = read_json_safe(queue, default={}, logger=LOGGER) if queue.exists() else {}
+            box_res = api.list_messages(agent=me, **opts)
             rows.extend(
                 dict(mb.tag(box, m), pending=m["id"] in pending)
-                for m in api.list_messages(agent=me, **opts)["messages"]
+                for m in box_res["messages"]
+            )
+            system_notices.extend(
+                mb.tag(box, n)
+                for n in box_res.get("system_notices", [])
             )
             if opts["view"] == "archived" and not opts["unread"] and mb.team(box):
                 quarantine.extend(_quarantine(box, store, q=opts["q"], msg_type=opts["msg_type"]))
         mb.require(
             sid == "all" or any(sid == b["store_id"] for b in boxes), "Unknown mailbox"
         )
-        result = {"messages": sorted(rows, key=lambda x: x["created_at"], reverse=True)}
+        result = {
+            "messages": sorted(rows, key=lambda x: x["created_at"], reverse=True),
+            "system_notice_count": len(system_notices),
+            "system_notices": sorted(system_notices, key=lambda x: x["created_at"], reverse=True),
+        }
         if quarantine:
             result["quarantined"] = sorted(quarantine, key=lambda x: x["created_at"], reverse=True)
         return result

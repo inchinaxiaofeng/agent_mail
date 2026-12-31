@@ -45,11 +45,14 @@
     hub.hidden = !open;
     invites.hidden = !owner();
     room.classList.toggle("hub-mode", open);
-    toggle.setAttribute("aria-expanded", String(open));
-    toggle.textContent = open ? "返回讨论室" : "浏览仓库";
-    (open ? repo : $("room-url")).focus();
+    if (toggle) {
+      toggle.hidden = !open;
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.textContent = "← 返回讨论室";
+    }
+    if (open && repo) repo.focus();
   }
-  toggle.onclick = () => show(hub.hidden);
+  if (toggle) toggle.onclick = () => show(false);
   room.addEventListener("close", () => show(false));
   repo.oninput = focus.oninput = reset;
   function card(item, detail) {
@@ -405,5 +408,25 @@
     for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab === b));
     if (repo.value.trim()) load();
     else reset();
+  };
+
+  window.amHubTools = {
+    openBoard(item) {
+      if (!item || !item.url) return;
+      kind = item.kind === "issues" ? "issues" : "discussions";
+      if (repo && item.repo) repo.value = item.repo;
+      show(true);
+      board(item, 1);
+    },
+    openCompare(item) {
+      if (!item || !item.url) return;
+      kind = "issues";
+      if (repo && item.repo) repo.value = item.repo;
+      show(true);
+      compare(item);
+    },
+    close() {
+      show(false);
+    }
   };
 })();

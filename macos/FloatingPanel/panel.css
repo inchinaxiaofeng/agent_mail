@@ -90,7 +90,7 @@ html.am-enlarged #app .list-pane {border-right:1px solid var(--am-stroke)}
 .am-folded #am-fold svg {transform:rotate(180deg)}
 .am-folded body>:not(#am-bar):not(script) {visibility:hidden!important}
 .am-folded #am-bar {border:none}
-.topbar,.sidebar,#sidebar-backdrop,#global-claim-conflicts-banner,.pane-title-row,.filter-bar {display:none!important}
+.topbar,#primary-nav,.sidebar,#sidebar-backdrop,#global-claim-conflicts-banner,.pane-title-row,.filter-bar,#team-tools {display:none!important}
 #am-nav {display:flex;align-items:center;gap:1px;margin:0 14px;padding:3px;height:31px;flex:none;
   background:var(--am-segment);border-radius:11px;-webkit-user-select:none}
 #am-nav button {flex:1;height:25px;font-size:12px;font-weight:500;padding:0 4px;min-width:fit-content;gap:4px}
@@ -185,8 +185,7 @@ html.am-enlarged #am-bar:has(.mb-pick) .mb-pick {max-width:160px}
 #reply-form.mb-external .reply-dock-footer {gap:4px}
 #reply-form.mb-external .reply-as-hint {display:none}
 #am-bar #am-compose {flex-shrink:0}
-#am-bar #btn-policy-open {display:none;padding:0 6px}
-html.am-enlarged #am-bar #btn-policy-open {display:flex}
+#more-menu-popover {top:50px;right:12px;background:var(--am-segment);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--am-stroke)}
 
 /* The room covers the mail pane, keeping the island controls accessible. */
 #am-bar ~ #room[open] {

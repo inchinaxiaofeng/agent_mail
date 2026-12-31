@@ -357,12 +357,17 @@ class TestHttpServerDecoupledFeatures(unittest.TestCase):
         self.assertTrue(ev["changed"])
         self.assertEqual(len(ev["events"]), 2)
 
-        # Built-in server.html exposes decoupled UI without innerHTML
+        # Option A: GET / serves the unified 2-row Web UI bundle with server_adapter.js (standalone server.html deleted)
+        static_dir = Path(__file__).resolve().parent.parent / "agent_mail" / "static"
+        self.assertFalse((static_dir / "server.html").exists())
         st, _, html = _raw_http(self.port, "GET", "/")
         self.assertEqual(st, 200)
-        self.assertNotIn("innerHTML", html)
-        for marker in ("newMailboxBtn", "profileBtn", "channelBar", "markAllReadBtn", "noteModal"):
+        for marker in ("window.AMAIL_SERVER_MODE = true", "/static/server_adapter.js", "mail-channels-pane", "ch-new-btn", "menu-mark-all-read"):
             self.assertIn(marker, html)
+        st, _, adapter_js = _raw_http(self.port, "GET", "/static/server_adapter.js")
+        self.assertEqual(st, 200)
+        for marker in ("/api/v1/mailboxes", "/channels", "/profile", "/mark-all-read", "modal-server-create-mailbox"):
+            self.assertIn(marker, adapter_js)
 
 
 class TestDualBackendMountAndWebV1Parity(unittest.TestCase):

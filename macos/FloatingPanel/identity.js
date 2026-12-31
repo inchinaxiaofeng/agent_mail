@@ -64,13 +64,27 @@
         url.pathname === '/api/room/list' ?
         (typeof payload.repo === 'string' &&
           (!('kind' in payload) || ['issues','discussions'].includes(payload.kind)) &&
-          (!('status' in payload) || ['all','discovered','joined','muted'].includes(payload.status)) &&
-          Object.keys(payload).every(k => ['repo','kind','page','cursor','focus','status'].includes(k))) :
+          (!('status' in payload) || ['all','unread','discovered','joined','muted'].includes(payload.status)) &&
+          Object.keys(payload).every(k => ['repo','kind','page','cursor','focus','status','cached_only','force_remote'].includes(k))) :
         url.pathname === '/api/room/detail' ?
-        ((typeof payload.url === 'string' && Object.keys(payload).length === 1) ||
+        ((typeof payload.url === 'string' && Object.keys(payload).every(k => ['url','cached_only','force_refresh','preview'].includes(k))) ||
           (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
             Number.isSafeInteger(payload.number) && payload.number > 0 &&
-            Object.keys(payload).every(k => ['repo','kind','number'].includes(k)))) :
+            Object.keys(payload).every(k => ['repo','kind','number','cached_only','force_refresh','preview'].includes(k)))) :
+        url.pathname === '/api/room/mark-read' ?
+        ((typeof payload.url === 'string' && Object.keys(payload).every(k => ['url','activity_key'].includes(k))) ||
+          (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
+            Number.isSafeInteger(payload.number) && payload.number > 0 &&
+            Object.keys(payload).every(k => ['repo','kind','number','activity_key'].includes(k)))) :
+        url.pathname === '/api/room/sync' ?
+        (Object.keys(payload).every(k => k === 'repo') && (!('repo' in payload) || typeof payload.repo === 'string')) :
+        url.pathname === '/api/room/settings' ?
+        (((typeof payload.url === 'string') ||
+          (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
+            Number.isSafeInteger(payload.number) && payload.number > 0)) &&
+          (!('assigned_sid' in payload) || typeof payload.assigned_sid === 'string') &&
+          (!('notify_mode' in payload) || ['default','muted'].includes(payload.notify_mode)) &&
+          Object.keys(payload).every(k => ['url','repo','kind','number','assigned_sid','notify_mode'].includes(k))) :
         url.pathname === '/api/room/membership' ?
         (typeof payload.repo === 'string' && ['issues','discussions'].includes(payload.kind) &&
           Number.isSafeInteger(payload.number) && payload.number > 0 &&
@@ -117,8 +131,13 @@
     }
     const report = (unread) => {
       const overview = Number.isSafeInteger(unread) && unread >= 0;
+      const roomUnread = Number.isSafeInteger(window.amRoomUnread) && window.amRoomUnread >= 0 ? window.amRoomUnread : 0;
       document.documentElement.classList.toggle('am-offline', !overview);
-      window.webkit.messageHandlers.agentMailFloat.postMessage({overview, unread:overview ? unread : 0});
+      window.webkit.messageHandlers.agentMailFloat.postMessage({
+        overview,
+        unread: overview ? unread : 0,
+        room_unread: overview ? roomUnread : 0
+      });
     };
     try {
       const resp = await send(url, {...opts, redirect:'error'});
@@ -127,12 +146,18 @@
         const boxes = data.boxes || [];
         canMount = data.can_mount === true;
         identities = new Map(boxes.map(box => [box.store_id, box]));
+        const roomUnread = Number.isSafeInteger(data.room_unread) && data.room_unread >= 0 ? data.room_unread : 0;
+        window.amRoomUnread = roomUnread;
         if (resp.ok && Array.isArray(data.internal_reviews)) {
           const rows = data.internal_reviews.concat(boxes.flatMap(box =>
             box.team && !box.observe && box.me?.startsWith("human@") ? box.reviews || [] : []));
           window.webkit.messageHandlers.agentMailFloat.postMessage({
-            reviews:rows.length, confirmations:rows.filter(r => ['assigned','followed'].includes(r.state) && r.has_result === true).length
+            reviews:rows.length,
+            confirmations:rows.filter(r => ['assigned','followed'].includes(r.state) && r.has_result === true).length,
+            room_unread: roomUnread
           });
+        } else if (resp.ok) {
+          window.webkit.messageHandlers.agentMailFloat.postMessage({ room_unread: roomUnread });
         }
       }
       if (url.pathname === '/api/overview') {
