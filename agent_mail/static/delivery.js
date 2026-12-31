@@ -185,15 +185,40 @@ function deliveryControls(mail, {
     return label;
   }
 
+  const EFFORT_LABELS = {
+    low: "低 (low · 快速省额)",
+    medium: "中 (medium · 均衡)",
+    high: "高 (high · 深度思考)",
+    xhigh: "超高 (xhigh)",
+    max: "极高 (max)",
+    ultra: "极限 (ultra)",
+    persistent: "持久 (persistent)",
+  };
+  const EFFORT_SHORT = {
+    low: "低",
+    medium: "中",
+    high: "高",
+    xhigh: "超高",
+    max: "极高",
+    ultra: "极限",
+    persistent: "持久",
+  };
+
   function receiverCard(scope, row) {
     const card = element("section", "live-receiver");
     card.dataset.client = "cli";
     card.dataset.receiver = row.identity;
     card.dataset.session = row.session;
+    const currentEffort = row.reasoning_effort || "low";
     const header = element("div", "delivery-row");
     const title = element("div", "delivery-info");
     title.append(element("strong", "", "CLI 自动问答 · " + row.identity),
-      element("small", "", [mail.name(scope.id), row.session, row.model].join(" · ")));
+      element("small", "", [
+        mail.name(scope.id),
+        row.session,
+        row.model,
+        "推理: " + (EFFORT_SHORT[currentEffort] || currentEffort),
+      ].join(" · ")));
     const toggle = choice("checkbox", "live-enabled", "enabled", "开启", row.enabled && !row.expired);
     const enabled = toggle.firstChild;
     enabled.setAttribute("role", "switch");
@@ -204,7 +229,7 @@ function deliveryControls(mail, {
     const wildcard = row.peers.includes("*");
     const summary = element("div", "delivery-row");
     const selected = wildcard ? "全部启用成员，含新增成员" : row.peers.join("、");
-    const edit = button("编辑白名单", "live-edit", () => {
+    const edit = button("编辑配置", "live-edit", () => {
       editor.hidden = !editor.hidden;
       edit.setAttribute("aria-expanded", String(!editor.hidden));
     });
@@ -213,6 +238,64 @@ function deliveryControls(mail, {
     summary.append(element("span", "live-summary", row.expired ? "登记已过期" : selected), edit);
     const editor = element("form", "live-editor");
     editor.hidden = true;
+
+    const modelsList = Array.isArray(row.available_models) && row.available_models.length
+      ? row.available_models
+      : [{ id: row.model, efforts: row.available_efforts || ["low", "medium", "high", "xhigh"] }];
+    const effortMap = new Map(modelsList.map(item => [item.id, item.efforts || []]));
+    const fallbackEfforts = Array.isArray(row.available_efforts) && row.available_efforts.length
+      ? row.available_efforts
+      : ["low", "medium", "high", "xhigh"];
+
+    const configGrid = element("div", "live-config-grid");
+    const modelField = element("label", "live-field");
+    modelField.append(element("span", "live-field-label", "接入模型"));
+    const modelSelect = element("select", "live-select live-model-select");
+    for (const item of modelsList) {
+      const opt = element("option", "", item.id);
+      opt.value = item.id;
+      modelSelect.append(opt);
+    }
+    const customOpt = element("option", "", "自定义模型…");
+    customOpt.value = "__custom__";
+    modelSelect.append(customOpt);
+    const hasModel = modelsList.some(item => item.id === row.model);
+    modelSelect.value = hasModel ? row.model : "__custom__";
+    const customModelInput = element("input", "live-input live-custom-model");
+    customModelInput.type = "text";
+    customModelInput.placeholder = "输入模型名，如 gpt-6.3-astra";
+    customModelInput.value = hasModel ? "" : (row.model || "");
+    customModelInput.hidden = hasModel;
+    modelField.append(modelSelect, customModelInput);
+
+    const effortField = element("label", "live-field");
+    effortField.append(element("span", "live-field-label", "推理强度"));
+    const effortSelect = element("select", "live-select live-effort-select");
+    function populateEfforts(selectedModel, preferred) {
+      const supported = effortMap.get(selectedModel);
+      const list = supported && supported.length ? supported : fallbackEfforts;
+      effortSelect.replaceChildren();
+      for (const lv of list) {
+        const opt = element("option", "", EFFORT_LABELS[lv] || lv);
+        opt.value = lv;
+        effortSelect.append(opt);
+      }
+      if (list.includes(preferred)) effortSelect.value = preferred;
+      else if (list.includes("medium")) effortSelect.value = "medium";
+      else effortSelect.value = list[0] || "low";
+    }
+    populateEfforts(modelSelect.value, currentEffort);
+    effortField.append(effortSelect);
+    configGrid.append(modelField, effortField);
+
+    modelSelect.onchange = () => {
+      const isCustom = modelSelect.value === "__custom__";
+      customModelInput.hidden = !isCustom;
+      if (isCustom) customModelInput.focus();
+      populateEfforts(modelSelect.value, effortSelect.value);
+    };
+
+    const scopeLabel = element("span", "live-field-label", "发件人白名单");
     const all = choice("radio", "live-scope", "all", "全部启用成员，含新增成员", wildcard);
     const specific = choice("radio", "live-scope", "selected", "仅指定发件人", !wildcard);
     all.firstChild.name = specific.firstChild.name = "scope";
@@ -223,13 +306,19 @@ function deliveryControls(mail, {
     }
     if (!row.available.length) members.append(element("p", "delivery-hint", "通讯录暂无可选发件人"));
     all.onchange = specific.onchange = () => { members.hidden = all.firstChild.checked; };
-    const save = element("button", "btn btn-primary btn-sm live-save", "保存白名单");
+    const save = element("button", "btn btn-primary btn-sm live-save", "保存设置");
     save.type = "submit";
-    editor.append(all, specific, members, save);
+    editor.append(configGrid, scopeLabel, all, specific, members, save);
     card.append(header, summary, editor);
 
-    async function update(activate, peers) {
-      const result = await request(scope, "live-settings", row, { client: "cli", session: row.session, enabled: activate, peers });
+    async function update(activate, peers, extra = {}) {
+      const result = await request(scope, "live-settings", row, {
+        client: "cli",
+        session: row.session,
+        enabled: activate,
+        peers,
+        ...extra,
+      });
       if (!result) {
         enabled.checked = row.enabled;
         return;
@@ -237,15 +326,21 @@ function deliveryControls(mail, {
       Object.assign(row, result);
       card.replaceWith(receiverCard(scope, row));
       refresh();
-      showToast("已保存 · " + row.identity, "success");
+      showToast(
+        "已保存 · " + row.identity + " (" + row.model + " · " + (EFFORT_SHORT[row.reasoning_effort] || row.reasoning_effort || "低") + ")",
+        "success",
+      );
     }
     enabled.onchange = () => update(enabled.checked, row.peers);
     editor.onsubmit = event => {
       event.preventDefault();
+      const model = (modelSelect.value === "__custom__" ? customModelInput.value : modelSelect.value).trim();
+      if (!model) return error("live", "请输入有效的接入模型名称");
+      const effort = effortSelect.value || "low";
       const peers = all.firstChild.checked ? ["*"] :
         Array.from(members.querySelectorAll("input:checked"), input => input.value);
       if (!peers.length) return error("live", "请至少选择一名发件人，或关闭自动问答");
-      update(row.enabled, peers);
+      update(row.enabled, peers, { model, reasoning_effort: effort });
     };
     return card;
   }
